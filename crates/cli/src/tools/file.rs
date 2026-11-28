@@ -2191,28 +2191,38 @@ mod tests {
         assert_eq!(pages_in(&result.content), [1], "{}", result.content);
     }
 
-    /// Serialises tests that mutate `CODESMITH_CONFIG_PATH` so they don't
-    /// race against each other — env vars are process-global and the
-    /// settings loader inspects this var on every call.
-    static DS_CONFIG_PATH_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    /// A throwaway config dir for `CODESMITH_CONFIG_PATH`, held with the
+    /// process-wide env lock for as long as it lives. The module used to
+    /// keep a private mutex here, which excluded none of the other tests
+    /// in this binary that set the same variable under the shared lock.
+    /// Field order is drop order: the variable is restored, then the lock
+    /// released, only then is the directory removed.
+    struct ScopedConfigPath {
+        _path: codesmith_agent_runtime::test_support::EnvVarGuard,
+        _lock: std::sync::MutexGuard<'static, ()>,
+        _dir: tempfile::TempDir,
+    }
 
-    struct ConfigPathEnvGuard {
-        prior: Option<std::ffi::OsString>,
-    }
-    impl ConfigPathEnvGuard {
-        fn capture() -> Self {
-            Self {
-                prior: std::env::var_os("CODESMITH_CONFIG_PATH"),
-            }
+    /// `settings` is written as the sibling `settings.toml` `Settings::load()`
+    /// reads; `None` leaves it absent, so the compiled defaults apply.
+    fn scoped_config(settings: Option<&str>) -> ScopedConfigPath {
+        let dir = tempdir().expect("config tempdir");
+        let config_dir = dir.path().join("cfg");
+        fs::create_dir_all(&config_dir).expect("config dir");
+        let config_path = config_dir.join("config.toml");
+        fs::write(&config_path, "").expect("config.toml");
+        if let Some(settings) = settings {
+            fs::write(config_dir.join("settings.toml"), settings).expect("settings.toml");
         }
-    }
-    impl Drop for ConfigPathEnvGuard {
-        fn drop(&mut self) {
-            // Safety: scoped to test process; reverts to the captured value.
-            match &self.prior {
-                Some(v) => unsafe { std::env::set_var("CODESMITH_CONFIG_PATH", v) },
-                None => unsafe { std::env::remove_var("CODESMITH_CONFIG_PATH") },
-            }
+        let lock = codesmith_agent_runtime::test_support::lock_test_env();
+        let path = codesmith_agent_runtime::test_support::EnvVarGuard::set(
+            "CODESMITH_CONFIG_PATH",
+            config_path,
+        );
+        ScopedConfigPath {
+            _path: path,
+            _lock: lock,
+            _dir: dir,
         }
     }
 
@@ -2222,30 +2232,14 @@ mod tests {
         // the dispatch must (a) call pdftotext when present, and (b) return
         // the structured `binary_unavailable` response when pdftotext is
         // missing.
-        // Holds the env-var lock across the single `.await` (the pdftotext
-        // child spawn); the runtime is current-thread and the other users of
-        // this lock are separate test threads, so they block rather than
-        // deadlock.
+        // Holds the shared env lock across the single `.await` (the
+        // pdftotext child spawn); the runtime is current-thread and the
+        // other users of the lock are separate test threads, so they block
+        // rather than deadlock.
         #![allow(clippy::await_holding_lock)]
-        let _lock = DS_CONFIG_PATH_LOCK.lock().unwrap();
-        let _guard = ConfigPathEnvGuard::capture();
+        let _config = scoped_config(Some("prefer_external_pdftotext = true\n"));
 
         let tmp = tempdir().expect("tempdir");
-        let config_dir = tmp.path().join("cfg");
-        fs::create_dir_all(&config_dir).unwrap();
-        let config_path = config_dir.join("config.toml");
-        fs::write(&config_path, "").unwrap();
-        // The sibling settings.toml is what Settings::load() reads.
-        fs::write(
-            config_dir.join("settings.toml"),
-            "prefer_external_pdftotext = true\n",
-        )
-        .unwrap();
-        // Safety: serialised by DS_CONFIG_PATH_LOCK; reverted by guard.
-        unsafe {
-            std::env::set_var("CODESMITH_CONFIG_PATH", &config_path);
-        }
-
         let pdf_path = tmp.path().join("doc.pdf");
         fs::write(&pdf_path, b"%PDF-1.7\n%%EOF").unwrap();
         let outcome = read_pdf(&pdf_path, None, None).await;
