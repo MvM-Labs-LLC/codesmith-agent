@@ -1963,9 +1963,26 @@ mod coverage_tests {
             state.settings.statusline_command.as_deref(),
             Some("echo hi")
         );
+        assert_eq!(
+            crate::settings::Settings::load()
+                .unwrap()
+                .statusline_command
+                .as_deref(),
+            Some("echo hi"),
+            "the command is persisted"
+        );
+        // The cached output of the command being turned off.
+        state.statusline_text = Some("stale output".to_string());
         statusline_command(&mut state, "OFF");
         assert_eq!(state.settings.statusline_command, None);
-        assert_eq!(state.statusline_text, None);
+        assert_eq!(state.statusline_text, None, "off drops the cached output");
+        assert!(
+            crate::settings::Settings::load()
+                .unwrap()
+                .statusline_command
+                .is_none(),
+            "off is persisted"
+        );
     }
 
     #[test]
