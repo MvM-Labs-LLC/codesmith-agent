@@ -9556,54 +9556,100 @@ mod dispatch_helper_tests {
         }
     }
 
+    /// The JSON `execpolicy check` prints for `command` against `rules`,
+    /// built from the seams its `run` is made of. `run` prints it and returns
+    /// only `Ok`, so the decision cannot be read off the command itself.
+    fn execpolicy_check_json(
+        rules: &[PathBuf],
+        command: &[String],
+        pretty: bool,
+    ) -> serde_json::Value {
+        use codesmith_agent_runtime::execpolicy::execpolicycheck::{
+            format_matches_json, load_policies,
+        };
+
+        let policy = load_policies(rules).expect("the rule file parses");
+        let matched_rules = policy.matches_for_command(command, None);
+        let json = format_matches_json(&matched_rules, pretty).expect("the matches serialize");
+        serde_json::from_str(&json).expect("the output is JSON")
+    }
+
     #[test]
     fn features_preset_and_execpolicy_commands_run_table() {
-        // `codesmith features list`
+        // `codesmith features list`: what it prints is the renderer's table
+        // for the config's features.
+        let config = Config::default();
         run_features_command(
-            &Config::default(),
+            &config,
             FeaturesCli {
                 command: FeaturesSubcommand::List,
             },
         )
         .expect("features list must run");
+        let table = render_feature_table(&config.features());
+        assert!(
+            table.lines().any(|line| line.starts_with("shell_tool\t")),
+            "the table lists the feature flags:\n{table}"
+        );
 
-        // `codesmith preset show`
+        // `codesmith preset show`: what it prints is one line per row of the
+        // built-in tier matrix.
         run_preset_command(
-            &Config::default(),
+            &config,
             PresetCli {
                 command: PresetSubcommand::Show,
             },
         )
         .expect("preset show must run");
+        let matrix = codesmith_config::presets::builtin_tier_matrix();
+        assert!(
+            matrix.iter().any(|(key, _)| *key == "[sandbox].enabled"),
+            "the tier table has a row per governed switch: {:?}",
+            matrix.iter().map(|(key, _)| key).collect::<Vec<_>>()
+        );
 
-        // `codesmith execpolicy check` with a matching rule and with a
-        // rule file that matches nothing.
+        // `codesmith execpolicy check`: a rule that matches `ls -l` decides,
+        // an empty rule file matches nothing.
         let tmp = TempDir::new().unwrap();
         let rules = tmp.path().join("rules.policy");
         std::fs::write(&rules, r#"prefix_rule(pattern=["ls"], decision="allow")"#).unwrap();
+        let ls = ["ls".to_string(), "-l".to_string()];
         run_execpolicy_command(ExecpolicyCommand {
             command: ExecpolicySubcommand::Check(
                 codesmith_agent_runtime::execpolicy::ExecPolicyCheckCommand {
-                    rules: vec![rules],
+                    rules: vec![rules.clone()],
                     pretty: true,
-                    command: vec!["ls".to_string(), "-l".to_string()],
+                    command: ls.to_vec(),
                 },
             ),
         })
         .expect("execpolicy check with a match must run");
+        let matched = execpolicy_check_json(&[rules], &ls, true);
+        assert_eq!(matched["decision"], "allow", "{matched}");
+        assert!(
+            !matched["matchedRules"].as_array().unwrap().is_empty(),
+            "the `ls` rule matches `ls -l`: {matched}"
+        );
 
         let empty_rules = tmp.path().join("empty.policy");
         std::fs::write(&empty_rules, "").unwrap();
+        let anything = ["anything".to_string()];
         run_execpolicy_command(ExecpolicyCommand {
             command: ExecpolicySubcommand::Check(
                 codesmith_agent_runtime::execpolicy::ExecPolicyCheckCommand {
-                    rules: vec![empty_rules],
+                    rules: vec![empty_rules.clone()],
                     pretty: false,
-                    command: vec!["anything".to_string()],
+                    command: anything.to_vec(),
                 },
             ),
         })
         .expect("execpolicy check without matches must run");
+        let unmatched = execpolicy_check_json(&[empty_rules], &anything, false);
+        assert!(unmatched["decision"].is_null(), "{unmatched}");
+        assert!(
+            unmatched["matchedRules"].as_array().unwrap().is_empty(),
+            "{unmatched}"
+        );
     }
 
     #[test]
