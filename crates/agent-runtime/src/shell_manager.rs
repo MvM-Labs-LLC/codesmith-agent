@@ -2475,11 +2475,16 @@ impl ShellManager {
 
     /// List all live and known-stale background shell jobs for the host UI.
     pub fn list_jobs(&mut self) -> Vec<ShellJobSnapshot> {
+        self.list_jobs_at(Instant::now())
+    }
+
+    /// [`Self::list_jobs`] against an explicit `now`, for the retention sweep.
+    fn list_jobs_at(&mut self, now: Instant) -> Vec<ShellJobSnapshot> {
         for shell in self.processes.values_mut() {
             shell.poll();
         }
         // Evict completed processes older than 1 hour to bound memory growth.
-        self.cleanup(Duration::from_secs(3600));
+        self.cleanup_at(now, Duration::from_secs(3600));
 
         let mut jobs = self
             .processes
@@ -2529,11 +2534,20 @@ impl ShellManager {
 
     /// Clean up completed processes older than the given duration
     pub fn cleanup(&mut self, max_age: Duration) {
+        self.cleanup_at(Instant::now(), max_age);
+    }
+
+    /// [`Self::cleanup`] against an explicit `now`. A test cannot build an
+    /// `Instant` from before the monotonic clock's epoch (boot), so it moves
+    /// `now` forward rather than a finish time backward.
+    fn cleanup_at(&mut self, now: Instant, max_age: Duration) {
         self.processes.retain(|_, shell| {
             if shell.status == ShellStatus::Running {
                 true
             } else {
-                shell.finished_at.is_none_or(|t| t.elapsed() < max_age)
+                shell
+                    .finished_at
+                    .is_none_or(|t| now.saturating_duration_since(t) < max_age)
             }
         });
     }
@@ -3248,8 +3262,10 @@ mod manager_tests {
     }
 
     /// `list_jobs` is the host UI's poll, and where a completed job older
-    /// than an hour is evicted. Only here can that age be set: the shell's
-    /// finish time is back-dated directly.
+    /// than an hour is evicted. The sweep's `now` is moved forward instead of
+    /// the finish time backward: an `Instant` from before the monotonic
+    /// clock's epoch (boot) cannot be built, so a back-dated finish time
+    /// needs a host that has been up for an hour. The job keeps its real one.
     #[cfg(unix)] // spawns /bin/echo; `settle` is unix-only
     #[test]
     fn list_jobs_evicts_a_completed_job_older_than_an_hour() {
@@ -3266,18 +3282,28 @@ mod manager_tests {
             manager.list_jobs().iter().any(|job| job.id == task_id),
             "a job that has just finished is still listed"
         );
-        let finished = manager
-            .processes
-            .get_mut(&task_id)
-            .expect("the finished job is tracked until it ages out");
-        finished.finished_at = Some(
-            Instant::now()
-                .checked_sub(Duration::from_secs(3601))
-                .expect("the host has been up for more than the hour this test back-dates"),
+        assert!(
+            manager
+                .processes
+                .get(&task_id)
+                .and_then(|shell| shell.finished_at)
+                .is_some(),
+            "a finished job carries its finish time"
+        );
+        let hour = Duration::from_secs(3600);
+        let just_inside = Instant::now() + hour - Duration::from_secs(1);
+        assert!(
+            manager
+                .list_jobs_at(just_inside)
+                .iter()
+                .any(|job| job.id == task_id),
+            "an hour minus one second is still inside the retention"
         );
         assert!(
-            manager.list_jobs().is_empty(),
-            "a completed job older than an hour is evicted by list_jobs"
+            manager
+                .list_jobs_at(just_inside + Duration::from_secs(2))
+                .is_empty(),
+            "a completed job older than an hour is evicted by the list_jobs sweep"
         );
     }
 
