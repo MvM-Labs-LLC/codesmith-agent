@@ -573,7 +573,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn write_creates_project_mod_files() {
+    async fn write_in_an_untrusted_workspace_is_refused() {
         let tool = ManageModsTool { reload: None };
         let tmp = tempfile::tempdir().unwrap();
         // The project mods root sits under the temp workspace; write_mod
