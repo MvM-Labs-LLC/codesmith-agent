@@ -743,6 +743,29 @@ mod tests {
 
         let (_, pairs) = helper.complete("plain text", 10, &ctx).expect("none");
         assert!(pairs.is_empty());
+
+        // The fall-through itself: a word that is no command candidate but
+        // an `@` mention is answered by the path index, and a path without
+        // the marker is not.
+        let dir = tempfile::tempdir().expect("temp workspace");
+        std::fs::create_dir_all(dir.path().join("src")).unwrap();
+        std::fs::write(dir.path().join("src/main.rs"), "").unwrap();
+        let helper = ReplHelper::new(
+            Vec::new(),
+            Vec::new(),
+            None,
+            PathIndex::new(dir.path().to_path_buf(), 6, 128),
+            Bindings::shared(),
+            None,
+        );
+        let line = "read @src/ma";
+        let (start, pairs) = helper.complete(line, line.len(), &ctx).expect("mention");
+        assert_eq!(start, "read ".len());
+        assert_eq!(displays(&pairs), ["@src/main.rs"]);
+        let (_, pairs) = helper
+            .complete("read src/ma", 11, &ctx)
+            .expect("no candidates");
+        assert!(pairs.is_empty(), "{:?}", displays(&pairs));
     }
 
     /// Found in the review: the command-name word carries the `!`, so the
