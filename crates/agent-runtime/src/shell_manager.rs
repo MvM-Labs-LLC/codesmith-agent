@@ -3294,11 +3294,19 @@ mod manager_tests {
         manager
             .write_stdin(&task_id, "abc", false)
             .expect("write stdin");
-        let delta = manager.get_output_delta(&task_id, false, 0).expect("delta");
-        assert!(
-            delta.result.stdout.contains("abc") || delta.result.status == ShellStatus::Running,
-            "echoed input or still draining: {delta:?}"
-        );
+        // `cat` echoes a partial read at once. The job is Running until its
+        // stdin closes, so "still running" says nothing about the write:
+        // poll the deltas, bounded, until the written bytes come back.
+        let mut echoed = false;
+        for _ in 0..250 {
+            let delta = manager.get_output_delta(&task_id, false, 0).expect("delta");
+            if delta.result.stdout.contains("abc") {
+                echoed = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(echoed, "the stdin write must reach the job and come back");
 
         let err = manager
             .write_stdin("shell_missing", "x", false)
