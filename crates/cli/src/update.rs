@@ -155,9 +155,7 @@ fn run_update_impl(beta: bool, check_only: bool, proxy_arg: Option<String>) -> R
             })?;
 
         {
-            let expected = checksum_manifest
-                .get(&asset.name)
-                .with_context(|| format!("checksum manifest is missing {}", asset.name))?;
+            let expected = expected_sha256_from_manifest(&checksum_manifest, &asset.name)?;
             let actual = sha256_hex(&bytes);
             if !actual.eq_ignore_ascii_case(expected) {
                 bail!(
@@ -322,12 +320,16 @@ fn parse_checksum_manifest(text: &str) -> Result<HashMap<String, String>> {
     Ok(checksums)
 }
 
-#[cfg(test)]
-fn expected_sha256_from_manifest(text: &str, asset_name: &str) -> Result<String> {
-    let checksums = parse_checksum_manifest(text)?;
+/// The manifest's SHA256 for one asset — `Err` when the manifest does not
+/// list it. Takes the parsed manifest: a malformed one is refused once, by
+/// `parse_checksum_manifest`, before any asset downloads.
+fn expected_sha256_from_manifest<'a>(
+    checksums: &'a HashMap<String, String>,
+    asset_name: &str,
+) -> Result<&'a str> {
     checksums
         .get(asset_name)
-        .cloned()
+        .map(String::as_str)
         .with_context(|| format!("checksum manifest is missing {asset_name}"))
 }
 
@@ -846,14 +848,21 @@ E3B0C44298FC1C149AFBF4C8996FB92427AE41E4649B934CA495991B7852B855  *codesmith-win
 
     #[test]
     fn expected_sha256_from_manifest_requires_matching_asset() {
+        // The lookup `run_update_impl` makes for every asset it downloads.
         let manifest =
             "2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824  other-asset\n";
-        let err = expected_sha256_from_manifest(manifest, "codesmith-macos-arm64")
+        let checksums = parse_checksum_manifest(manifest).expect("valid manifest");
+        let err = expected_sha256_from_manifest(&checksums, "codesmith-macos-arm64")
             .expect_err("missing asset should fail");
         assert!(
             err.to_string()
                 .contains("checksum manifest is missing codesmith-macos-arm64"),
             "unexpected error: {err:#}"
+        );
+        // The asset the manifest does list is found, with its parsed hash.
+        assert_eq!(
+            expected_sha256_from_manifest(&checksums, "other-asset").expect("listed asset"),
+            "2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824"
         );
     }
 
