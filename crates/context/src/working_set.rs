@@ -1951,35 +1951,30 @@ mod tests {
     }
 
     /// Regression for #1921 — `completions("/", N)` must return without
-    /// invoking `local_reference_paths`, even on a workspace large enough
-    /// to expose the original 4096-path walk. We can't assert "doesn't
-    /// touch the disk", but we can assert the call completes promptly and
-    /// stays within the requested limit.
+    /// invoking `local_reference_paths`, which scans up to
+    /// `LOCAL_REFERENCE_SCAN_LIMIT` paths on the UI thread. The walk is the
+    /// only source of hidden entries outside the AI-tool dot-dirs (the main
+    /// walk is `hidden(true)`), so one hidden file makes a run observable in
+    /// the result — 40 flat files and a 2 s bound could not tell a held gate
+    /// from a removed one.
     #[test]
     fn completions_for_bare_slash_does_not_trigger_local_reference_walk() {
         let tmp = TempDir::new().unwrap();
         let root = tmp.path();
-        // Lay out enough files that a runaway walk would be visibly slow,
-        // but the bounded path returns near-instantly. Depth-1 entries are
-        // enough; we don't need to stress the filesystem.
-        for i in 0..40 {
-            std::fs::write(root.join(format!("file_{i}.txt")), "x").unwrap();
-        }
+        std::fs::create_dir_all(root.join(".generated")).unwrap();
+        std::fs::write(root.join(".generated/x.md"), "x").unwrap();
         let ws = Workspace::with_cwd(root.to_path_buf(), None);
 
-        let start = std::time::Instant::now();
+        // Held gate: no walk, and the main walk skips hidden entries. A run
+        // lists `.generated/x.md` (hidden filter and gitignore off), where
+        // `/` is a substring hit.
         let entries = ws.completions("/", 64);
-        let elapsed = start.elapsed();
-
-        // Behavioral assertions:
-        // 1. The call returns within a generous bound. Real freezes on
-        //    WSL2 were tens of seconds; a 2s budget is comfortable for a
-        //    40-file tmp dir on any CI host.
         assert!(
-            elapsed < std::time::Duration::from_secs(2),
-            "completions(\"/\") took too long: {elapsed:?} (likely re-introduced #1921)"
+            entries.is_empty(),
+            "a bare `/` must not surface hidden entries (re-introduced #1921): {entries:?}"
         );
-        // 2. Results stay within the requested cap.
-        assert!(entries.len() <= 64);
+        // Control: the same entry is surfaced once the needle is actionable
+        // (a leading dot passes the gate), so only the walk could produce it.
+        assert_eq!(ws.completions(".generated/x.md", 64), [".generated/x.md"]);
     }
 }
