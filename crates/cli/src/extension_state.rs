@@ -311,8 +311,8 @@ mod tests {
         let (_dir, mut store) = fresh();
         store.add_installed("zeta", "git:z@1").unwrap();
         store.add_installed("alpha", "git:a@2").unwrap();
-        let mut ids = store.installed_ids();
-        ids.sort();
+        // Not sorted here: the order is the store's own.
+        let ids = store.installed_ids();
         assert_eq!(ids, vec!["alpha".to_string(), "zeta".to_string()]);
     }
 }
