@@ -621,9 +621,19 @@ mod tests {
 
     #[test]
     fn backend_kind_as_str_roundtrip() {
-        assert_eq!(BackendKind::InProcess.as_str(), "in_process");
-        assert_eq!(BackendKind::Tmux.as_str(), "tmux");
-        assert_eq!(BackendKind::Iter.as_str(), "iterm");
+        // One spelling per variant everywhere: `as_str()`, the serde form,
+        // and the variant the serde form decodes back to.
+        for (kind, name) in [
+            (BackendKind::InProcess, "in_process"),
+            (BackendKind::Tmux, "tmux"),
+            (BackendKind::Iter, "iterm"),
+        ] {
+            assert_eq!(kind.as_str(), name);
+            let wire = serde_json::to_value(kind).expect("BackendKind serializes");
+            assert_eq!(wire, name, "the serde form must agree with as_str()");
+            let back = serde_json::from_value::<BackendKind>(wire).expect("decodes back");
+            assert_eq!(back, kind, "the serde form must decode to the same variant");
+        }
     }
 
     #[test]
