@@ -921,13 +921,19 @@ mod tests {
 
     #[test]
     fn precedence_rate_limit_beats_authentication() {
-        // 429 messages sometimes mention "api" or "auth" tokens, but
-        // RateLimit's retry semantics (back off + retry) are what the
-        // operator actually wants.
-        assert_eq!(
-            classify("Rate limit on your API quota exceeded"),
-            ErrorCategory::RateLimit,
-        );
+        // A 429 can name the key or an auth token, so it matches both
+        // branches: RateLimit's retry semantics (back off + retry) are what
+        // the operator actually wants, not an auth failure.
+        for msg in [
+            "Rate limit reached for API key tier 1",
+            "429 Too Many Requests for oauth client",
+        ] {
+            assert_eq!(
+                classify(msg),
+                ErrorCategory::RateLimit,
+                "expected RateLimit for `{msg}`",
+            );
+        }
     }
 
     #[test]
