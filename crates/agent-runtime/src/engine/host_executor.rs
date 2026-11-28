@@ -19108,8 +19108,12 @@ mod tests {
         assert_eq!(*seen.lock().unwrap(), vec!["echo"]);
     }
 
-    /// An around veto never invokes `next`: the tool does not run, and a
-    /// permission-denied error feeds back through the tool-result path.
+    /// An around veto never invokes `next`: the veto's permission-denied error
+    /// feeds back through the tool-result path in place of the tool's own
+    /// output. Known limitation: this does not prove `execute` never ran —
+    /// `echo` is read-only, so `reduce_stream` may already have started it
+    /// speculatively at `ContentBlockStop`, before the around chain was
+    /// consulted; that run's result is what the veto discards.
     #[tokio::test]
     async fn around_veto_denies_without_execution() {
         let runner = tool_chain_runner(ToolChainExt {
@@ -19156,7 +19160,10 @@ mod tests {
                     content.contains("not on my watch"),
                     "veto denial feeds back: {content}"
                 );
-                assert!(!content.contains("echo:world"), "the tool never ran");
+                assert!(
+                    !content.ends_with("|world"),
+                    "the tool's own output is not what feeds back: {content}"
+                );
                 assert_eq!(*is_error, Some(true));
             }
             other => panic!("expected ToolResult, got {other:?}"),
@@ -19164,7 +19171,9 @@ mod tests {
     }
 
     /// `Ask` on a parallel-batch (read-only) call with NO approval channel
-    /// is fail-closed: the call is denied and never dispatched.
+    /// is fail-closed: the denial, not the tool's output, feeds back. Same
+    /// limitation as `around_veto_denies_without_execution`: the read-only
+    /// tool's speculative early-start is not observed here.
     #[tokio::test]
     async fn ask_fail_closed_without_channel_denies_parallel_call() {
         let asked = Arc::new(Mutex::new(Vec::new()));
@@ -19214,7 +19223,10 @@ mod tests {
                     content.contains("fail-closed"),
                     "the denial names the fail-closed gate: {content}"
                 );
-                assert!(!content.contains("echo:world"), "the tool never ran");
+                assert!(
+                    !content.ends_with("|world"),
+                    "the tool's own output is not what feeds back: {content}"
+                );
                 assert_eq!(*is_error, Some(true));
             }
             other => panic!("expected ToolResult, got {other:?}"),
@@ -19858,8 +19870,10 @@ mod tests {
     }
 
     /// §F2b T1 — a handler returning `Block` on `ToolCall` must short-circuit
-    /// dispatch: the echo tool never runs, and the fed-back `ToolResult` is the
-    /// extension's blocked (failed) result, not echo's success.
+    /// dispatch: the fed-back `ToolResult` is the extension's blocked (failed)
+    /// result, not echo's output. Same limitation as
+    /// `around_veto_denies_without_execution`: the read-only tool's speculative
+    /// early-start is not observed here.
     #[tokio::test]
     async fn f2b_block_at_toolcall_skips_dispatch() {
         let runner = Arc::new(ExtensionRunner::new());
@@ -19913,8 +19927,8 @@ mod tests {
             .expect("run");
         assert_eq!(reason, StopReason::NoToolCalls);
 
-        // Block honored → the tool never ran; the fed-back ToolResult is the
-        // extension's blocked (failed) result, not echo's "world" success.
+        // Block honored → the fed-back ToolResult is the extension's blocked
+        // (failed) result, not echo's output.
         let (content, is_error) = last_tool_result_block(&history);
         assert!(
             is_error.unwrap_or(false),
@@ -19923,6 +19937,10 @@ mod tests {
         assert!(
             content.contains("blocked"),
             "blocked tool result must surface the block reason: {content}"
+        );
+        assert!(
+            !content.ends_with("|world"),
+            "echo's own output must not feed back: {content}"
         );
     }
 
