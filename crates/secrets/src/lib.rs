@@ -850,6 +850,10 @@ mod tests {
             .unwrap_or_else(|p| p.into_inner())
     }
 
+    /// The module's isolation boundary: clears every variable `env_for`
+    /// reads, so an assertion sees only what its test set. A name missing
+    /// here fails its test on a machine that exports the variable — and
+    /// the `assert_eq!` panic prints the live key.
     fn clear_known_envs() {
         for var in [
             "CODESMITH_HOME",
@@ -874,6 +878,11 @@ mod tests {
             "XIAOMI_MIMO_API_KEY",
             "XIAOMI_API_KEY",
             "MIMO_API_KEY",
+            "KIMI_API_KEY",
+            "MOONSHOT_API_KEY",
+            "VOLCENGINE_API_KEY",
+            "VOLCENGINE_ARK_API_KEY",
+            "ARK_API_KEY",
             SECRET_BACKEND_ENV,
         ] {
             // Safety: tests serialise on env_lock(); the broader
