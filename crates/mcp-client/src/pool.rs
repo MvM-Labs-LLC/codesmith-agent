@@ -5534,16 +5534,12 @@ mod tests {
 
         let _guard = env_lock();
         let home = tempfile::tempdir().unwrap();
-        // `codesmith_home()` is `<HOME>/.codesmith`: its parent is a file,
-        // so the cache directory cannot be created.
+        // `codesmith_home()` is CODESMITH_HOME — the variable production
+        // reads before it falls back to the home directory. Set to a file,
+        // the cache directory cannot be created.
         let blocker = home.path().join("not-a-directory");
         std::fs::write(&blocker, "x").unwrap();
-        let previous_home = std::env::var_os("HOME");
-        let previous_userprofile = std::env::var_os("USERPROFILE");
-        unsafe {
-            std::env::set_var("HOME", &blocker);
-            std::env::set_var("USERPROFILE", &blocker);
-        }
+        let _scoped = crate::test_support::EnvVarGuard::set("CODESMITH_HOME", &blocker);
         let _lock = lock_mcp_loopback_tests().await;
 
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -5580,18 +5576,17 @@ mod tests {
             Ok(_) => panic!("the server refuses the connection"),
         };
         let err = format!("{err:#}");
+        // The needs-auth error carries the original chain as its reason, so
+        // `401` is on both branches: the wrapper is what tells them apart.
         assert!(err.contains("401"), "the connect error is returned: {err}");
-
-        unsafe {
-            match previous_home {
-                Some(value) => std::env::set_var("HOME", value),
-                None => std::env::remove_var("HOME"),
-            }
-            match previous_userprofile {
-                Some(value) => std::env::set_var("USERPROFILE", value),
-                None => std::env::remove_var("USERPROFILE"),
-            }
-        }
+        assert!(
+            !err.contains("needs-auth"),
+            "the original connect error, not a cached refusal: {err}"
+        );
+        assert!(
+            !blocker.join("mcp-needs-auth-cache.json").exists(),
+            "precondition: the cache must not be writable"
+        );
         server.await.unwrap();
     }
 
