@@ -505,11 +505,13 @@ mod tests {
 
     use codesmith_agent_runtime::test_support::{EnvVarGuard, lock_test_env};
 
+    /// Element order is load-bearing: the guards restore the variables while
+    /// the lock is still held, and the scratch dir goes last.
     fn scratch_env() -> (
-        tempfile::TempDir,
+        EnvVarGuard,
+        EnvVarGuard,
         std::sync::MutexGuard<'static, ()>,
-        EnvVarGuard,
-        EnvVarGuard,
+        tempfile::TempDir,
     ) {
         let lock = lock_test_env();
         let home = tempfile::tempdir().expect("tempdir");
@@ -518,7 +520,7 @@ mod tests {
         let home_guard = EnvVarGuard::set("CODESMITH_HOME", &codesmith_home);
         let config_guard =
             EnvVarGuard::set("CODESMITH_CONFIG_PATH", codesmith_home.join("config.toml"));
-        (home, lock, home_guard, config_guard)
+        (home_guard, config_guard, lock, home)
     }
 
     #[tokio::test]
@@ -548,7 +550,7 @@ mod tests {
     #[tokio::test]
     async fn enabling_or_disabling_an_unknown_extension_id_is_refused() {
         #![allow(clippy::await_holding_lock)]
-        let (home, _lock, _home_guard, _config_guard) = scratch_env();
+        let (_home_guard, _config_guard, _lock, home) = scratch_env();
         let tmp = tempfile::tempdir().expect("tempdir");
         let state = test_state_in(tmp.path());
         let state_file = home.path().join(".codesmith").join("extensions_state.toml");

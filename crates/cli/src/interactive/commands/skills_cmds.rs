@@ -744,11 +744,13 @@ mod tests {
     /// (which scans the `~/.agents/skills` global layer via the real
     /// `$HOME`) and the usage scanner stay off the developer's machine.
     struct ScratchEnv {
-        _home: tempfile::TempDir,
-        _lock: std::sync::MutexGuard<'static, ()>,
+        // Field order is load-bearing: the guards restore the variables
+        // while `_lock` is still held; the scratch dir goes last.
         _home_guard: EnvVarGuard,
         _codesmith_home_guard: EnvVarGuard,
         _config_guard: EnvVarGuard,
+        _lock: std::sync::MutexGuard<'static, ()>,
+        _home: tempfile::TempDir,
     }
 
     fn scratch_env() -> ScratchEnv {
@@ -761,11 +763,11 @@ mod tests {
         let config_guard =
             EnvVarGuard::set("CODESMITH_CONFIG_PATH", codesmith_home.join("config.toml"));
         ScratchEnv {
-            _home: home,
-            _lock: lock,
             _home_guard: home_guard,
             _codesmith_home_guard: codesmith_home_guard,
             _config_guard: config_guard,
+            _lock: lock,
+            _home: home,
         }
     }
 

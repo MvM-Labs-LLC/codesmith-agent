@@ -883,11 +883,13 @@ mod tests {
     /// CODESMITH_CONFIG_PATH (settings) into a scratch dir. Every test that
     /// can reach a persist path must hold the env lock for the whole test.
     struct ScratchEnv {
-        _home: tempfile::TempDir,
-        _lock: std::sync::MutexGuard<'static, ()>,
+        // Field order is load-bearing: the guards restore the variables
+        // while `_lock` is still held; the scratch dir goes last.
         _home_guard: EnvVarGuard,
         _smith_home_guard: EnvVarGuard,
         _config_guard: EnvVarGuard,
+        _lock: std::sync::MutexGuard<'static, ()>,
+        _home: tempfile::TempDir,
     }
 
     fn scratch_env() -> ScratchEnv {
@@ -900,11 +902,11 @@ mod tests {
         let config_guard =
             EnvVarGuard::set("CODESMITH_CONFIG_PATH", codesmith_home.join("config.toml"));
         ScratchEnv {
-            _home: home,
-            _lock: lock,
             _home_guard: home_guard,
             _smith_home_guard: smith_home_guard,
             _config_guard: config_guard,
+            _lock: lock,
+            _home: home,
         }
     }
 

@@ -1724,11 +1724,13 @@ mod tests {
     use super::*;
     use codesmith_agent_runtime::test_support::{EnvVarGuard, lock_test_env};
 
+    /// Element order is load-bearing: the guards restore the variables while
+    /// the lock is still held, and the scratch dir goes last.
     fn scratch_env() -> (
-        tempfile::TempDir,
+        EnvVarGuard,
+        EnvVarGuard,
         std::sync::MutexGuard<'static, ()>,
-        EnvVarGuard,
-        EnvVarGuard,
+        tempfile::TempDir,
     ) {
         let lock = lock_test_env();
         let home = tempfile::tempdir().expect("tempdir");
@@ -1737,7 +1739,7 @@ mod tests {
         let home_guard = EnvVarGuard::set("CODESMITH_HOME", &codesmith_home);
         let config_guard =
             EnvVarGuard::set("CODESMITH_CONFIG_PATH", codesmith_home.join("config.toml"));
-        (home, lock, home_guard, config_guard)
+        (home_guard, config_guard, lock, home)
     }
 
     /// `/init` must not clobber a hand-maintained AGENTS.md — the memory
