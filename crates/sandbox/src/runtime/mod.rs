@@ -1818,34 +1818,57 @@ mod tests {
         ));
     }
 
+    /// `prefer_bwrap` is deprecated and ignored: it must not change the
+    /// backend a policy gets, on any host.
     #[test]
-    fn test_parity_manager_default_no_bwrap() {
-        let manager = SandboxManager::default();
-        let spec = CommandSpec::shell("true", PathBuf::from("/tmp"), Duration::from_secs(5))
-            .with_policy(SandboxPolicy::default());
-        let env = manager.prepare(&spec).expect("prepare");
-        #[cfg(target_os = "linux")]
-        {
-            let marker = env.env.get("DEEPSEEK_SANDBOX");
-            assert!(marker.is_none_or(|v| v != "bwrap"));
+    fn bwrap_preference_does_not_change_the_selected_backend() {
+        let policy = SandboxPolicy::default();
+        let selected = SandboxManager::default().select_sandbox(&policy);
+        for prefer in [true, false] {
+            assert_eq!(
+                SandboxManager::with_bwrap_preference(prefer).select_sandbox(&policy),
+                selected,
+                "prefer_bwrap = {prefer} must not change the backend"
+            );
         }
-        let _ = env;
+        let mut manager = SandboxManager::default();
+        manager.set_prefer_bwrap(true);
+        assert_eq!(manager.select_sandbox(&policy), selected);
     }
 
+    /// bwrap is selected whenever it is installed — whatever the deprecated
+    /// preference says. "Installed" is read from the disk, not from the
+    /// detection under test: a detector answering `false` on a host that has
+    /// bubblewrap would otherwise agree with the selection it broke, and the
+    /// host would silently fall back to Landlock (no network denial). Without
+    /// bubblewrap the backend is Landlock on a Landlock kernel, none on a
+    /// kernel without it.
     #[test]
-    fn test_parity_manager_with_bwrap() {
-        let manager = SandboxManager::with_bwrap_preference(true);
-        let spec = CommandSpec::shell("true", PathBuf::from("/tmp"), Duration::from_secs(5))
-            .with_policy(SandboxPolicy::default());
-        let env = manager.prepare(&spec).expect("prepare");
-        #[cfg(target_os = "linux")]
-        {
-            if crate::runtime::bwrap::is_available() {
-                let marker = env.env.get("DEEPSEEK_SANDBOX");
-                assert_eq!(marker.map(String::as_str), Some("bwrap"));
-            }
+    #[cfg(target_os = "linux")]
+    fn bwrap_is_selected_whenever_installed_whatever_the_preference() {
+        let installed = std::path::Path::new(bwrap::BWRAP_PATH).exists();
+        let expected = if installed {
+            (SandboxType::LinuxBwrap, Some("bwrap"))
+        } else if landlock::is_available() {
+            (SandboxType::LinuxLandlock, Some("landlock"))
+        } else {
+            (SandboxType::None, None)
+        };
+        for manager in [
+            SandboxManager::default(),
+            SandboxManager::with_bwrap_preference(true),
+        ] {
+            let spec = CommandSpec::shell("true", PathBuf::from("/tmp"), Duration::from_secs(5))
+                .with_policy(SandboxPolicy::default());
+            let env = manager.prepare(&spec).expect("prepare");
+            assert_eq!(
+                (
+                    env.sandbox_type,
+                    env.env.get("DEEPSEEK_SANDBOX").map(String::as_str)
+                ),
+                expected
+            );
         }
-        let _ = env;
     }
 
     #[test]
