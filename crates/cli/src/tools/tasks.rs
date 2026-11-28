@@ -1374,7 +1374,13 @@ mod tests {
     #[tokio::test]
     async fn gate_run_executes_through_shell_manager() {
         let tmp = tempfile::tempdir().expect("tempdir");
-        let context = ToolContext::new(tmp.path().to_path_buf());
+        let mut context = ToolContext::new(tmp.path().to_path_buf());
+        // The manager decides from its own policy (workspace-write by
+        // default) and the runtime installed here — never from
+        // `context.sandbox_policy`. Switched off, every host decides the
+        // same; on the default the answer depends on the sandbox backends
+        // the host has.
+        context.sandbox_runtime.enabled = false;
         let input = json!({
             "gate": "test",
             "command": "echo gate-routed",
@@ -1392,9 +1398,11 @@ mod tests {
             result.content.contains("gate-routed"),
             "gate stdout must be captured"
         );
-        // Routing through ShellManager carries sandbox metadata.
+        // Routing through ShellManager carries the manager's decision: the
+        // value, not merely a `sandboxed` key (the metadata literal always
+        // has one).
         let metadata = result.metadata.expect("metadata");
-        assert!(metadata.get("sandboxed").is_some());
+        assert_eq!(metadata.get("sandboxed"), Some(&json!(false)), "{metadata}");
     }
 
     #[tokio::test]
