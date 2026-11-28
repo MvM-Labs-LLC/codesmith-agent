@@ -102,6 +102,11 @@ mod tests {
         // from `$CODESMITH_HOME` (the environment being scrubbed can set it
         // too), and must never be relative — a relative hooksPath resolves
         // inside the sandboxed workspace.
+        let _guard = crate::test_support::lock_test_env();
+        // A decoy `CODESMITH_HOME`: a path built on `codesmith_home()` — the
+        // resolver every other state path uses — would land under it.
+        let decoy = tempfile::tempdir().expect("decoy tempdir");
+        let _set = crate::test_support::EnvVarGuard::set("CODESMITH_HOME", decoy.path());
         let path = hooks_disabled_path();
         let parsed = std::path::Path::new(&path);
         assert!(
@@ -112,6 +117,10 @@ mod tests {
         assert!(
             parsed.starts_with(&home),
             "hooksPath must anchor under the real home, got {path:?}"
+        );
+        assert!(
+            !parsed.starts_with(decoy.path()),
+            "CODESMITH_HOME must be ignored, got {path:?}"
         );
     }
 
