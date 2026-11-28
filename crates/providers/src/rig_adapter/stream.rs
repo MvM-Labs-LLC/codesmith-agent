@@ -354,10 +354,11 @@ where
     /// - current delta block, already started → its fragments delivered the
     ///   same payload (rig assembles the complete call from those exact
     ///   fragments); close it;
-    /// - closed delta block that never received argument deltas → back-fill
-    ///   the authoritative arguments as a synthetic `InputJsonDelta` on the
-    ///   closed block's index (the engine keeps the build alive after
-    ///   `ContentBlockStop` and prefers `input_buf` at finalize time);
+    /// - closed delta block that never received argument deltas (or one
+    ///   re-opened mid-stream) → re-issue the Start with the authoritative
+    ///   name+input on the closed block's index, followed by a new Stop: this
+    ///   carries the Stop-time announce and early dispatch, which the retired
+    ///   synthetic `InputJsonDelta` back-fill did not;
     /// - no delta block for this id → open a fresh block carrying the
     ///   complete payload (Start + immediate Stop).
     fn open_complete_tool_use(&mut self, id: String, name: String, input: serde_json::Value) {
