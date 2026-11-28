@@ -436,17 +436,16 @@ mod tests {
     use super::*;
     use std::path::PathBuf;
 
+    /// `is_available` and `get_abi_version` issue the same probe syscall,
+    /// so they must answer alike. This cannot tell a kernel without Landlock
+    /// from broken detection; `from_policy_agrees_with_is_available` can.
     #[test]
-    fn test_is_available() {
-        // This test will pass regardless of platform
-        let _ = is_available();
-    }
-
-    #[test]
-    #[cfg(target_os = "linux")]
-    fn test_get_abi_version() {
-        // May or may not be available depending on kernel
-        let _ = get_abi_version();
+    fn availability_and_abi_version_agree() {
+        let abi = get_abi_version();
+        assert_eq!(abi.is_some(), is_available());
+        if let Some(abi) = abi {
+            assert!(abi >= 1, "landlock ABI versions start at 1, got {abi}");
+        }
     }
 
     #[test]
@@ -462,19 +461,27 @@ mod tests {
     }
 
     /// Rule translation builds (and drops) a real ruleset on kernels that
-    /// expose Landlock. Kernel-behavior enforcement (a confined child
-    /// actually being denied) is NOT covered here — that evidence requires
-    /// a Linux environment running confined children.
+    /// expose Landlock. `from_policy` asks the kernel directly and never
+    /// consults `is_available`, so the two must agree: a kernel without
+    /// Landlock fails both, while broken detection makes them disagree.
+    /// Kernel-behavior enforcement (a confined child actually being denied)
+    /// is NOT covered here — that evidence requires a Linux environment
+    /// running confined children.
     #[test]
     #[cfg(target_os = "linux")]
-    fn from_policy_builds_ruleset_when_landlock_available() {
-        if !is_available() {
+    fn from_policy_agrees_with_is_available() {
+        let built = LandlockSandbox::from_policy(&SandboxPolicy::ReadOnly, Path::new("/tmp"));
+        assert_eq!(
+            built.is_ok(),
+            is_available(),
+            "availability must agree with what the kernel accepts: {:?}",
+            built.as_ref().err()
+        );
+        let Ok(sandbox) = built else {
             // Kernel without Landlock: unavailability is the honest answer
             // and `decide_sandbox` refuses sandboxed policies.
             return;
-        }
-        let sandbox = LandlockSandbox::from_policy(&SandboxPolicy::ReadOnly, Path::new("/tmp"))
-            .expect("ruleset construction succeeds on an available kernel");
+        };
         drop(sandbox);
 
         let workspace = LandlockSandbox::from_policy(
