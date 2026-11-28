@@ -1331,16 +1331,27 @@ mod tests {
         assert_eq!(metadata["task_updates"]["github_event"]["action"], "close");
     }
 
+    /// A dry run never reaches `gh` — on any host: the binary is pointed
+    /// at nothing, so a call that reached it would fail "gh CLI not found".
+    /// The `git` half of the old name was carried by the fixture's
+    /// `allow_dirty: true`, not by `dry_run`: the worktree check runs
+    /// BEFORE the dry-run return, so with the default `allow_dirty` a dry
+    /// run in this non-git workspace is refused ("unverified worktree").
     #[tokio::test]
-    async fn close_tools_dry_run_skips_gh_and_git_entirely() {
+    async fn close_tools_dry_run_skips_gh() {
+        let _guard = codesmith_agent_runtime::test_support::lock_test_env();
         let workspace = std::env::temp_dir().join(format!("gh-close-{}", Uuid::new_v4()));
         std::fs::create_dir_all(&workspace).expect("dirs");
+        let _gh = codesmith_agent_runtime::test_support::EnvVarGuard::set(
+            "CODESMITH_GH_BIN",
+            workspace.join("gh-not-on-this-path"),
+        );
         let ctx = gh_ctx(&workspace);
 
         let result = GithubCloseIssueTool
             .execute(closing_input(7, true), &ctx)
             .await
-            .expect("dry run succeeds without gh/git");
+            .expect("a dry run needs no gh");
         assert!(
             result.content.contains("Dry run: would close issue #7."),
             "{}",
@@ -1350,7 +1361,7 @@ mod tests {
         let result = GithubClosePrTool
             .execute(closing_input(8, true), &ctx)
             .await
-            .expect("dry run succeeds without gh/git");
+            .expect("a dry run needs no gh");
         assert!(
             result.content.contains("Dry run: would close PR #8."),
             "{}",
