@@ -1764,27 +1764,48 @@ mod tests {
         }
     }
 
+    /// A command that exited 0 is never a sandbox denial, even when its
+    /// stderr reads like one. Each case pairs denial-shaped stderr with exit
+    /// code 0; the control beside it shows the same text at a non-zero exit
+    /// is a denial, so it is the exit code that flips the answer.
     #[test]
     fn test_parity_denial_zero_exit_never_denied() {
+        // Reads as a denial to the Seatbelt and Landlock detectors.
+        const DENIAL_TEXT: &str = "Operation not permitted";
+
+        // No sandbox, no denial — at any exit code.
         assert!(!SandboxManager::was_denied(
             SandboxType::None,
-            0,
-            "anything"
+            1,
+            DENIAL_TEXT
         ));
+
         #[cfg(target_os = "macos")]
-        assert!(!SandboxManager::was_denied(
-            SandboxType::MacosSeatbelt,
-            0,
-            ""
-        ));
+        {
+            assert!(SandboxManager::was_denied(
+                SandboxType::MacosSeatbelt,
+                1,
+                DENIAL_TEXT
+            ));
+            assert!(!SandboxManager::was_denied(
+                SandboxType::MacosSeatbelt,
+                0,
+                DENIAL_TEXT
+            ));
+        }
         #[cfg(target_os = "linux")]
-        assert!(!SandboxManager::was_denied(
-            SandboxType::LinuxLandlock,
-            0,
-            ""
-        ));
+        {
+            for backend in [SandboxType::LinuxLandlock, SandboxType::LinuxBwrap] {
+                assert!(SandboxManager::was_denied(backend, 1, DENIAL_TEXT));
+                assert!(!SandboxManager::was_denied(backend, 0, DENIAL_TEXT));
+            }
+        }
         #[cfg(target_os = "windows")]
-        assert!(!SandboxManager::was_denied(SandboxType::Windows, 0, ""));
+        {
+            const DENIED: &str = "Access is denied";
+            assert!(SandboxManager::was_denied(SandboxType::Windows, 1, DENIED));
+            assert!(!SandboxManager::was_denied(SandboxType::Windows, 0, DENIED));
+        }
     }
 
     #[test]
