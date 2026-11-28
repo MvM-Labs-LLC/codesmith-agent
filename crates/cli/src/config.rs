@@ -11639,33 +11639,58 @@ context_window = 200000
         let req = tmp.path().join("requirements.toml");
         std::fs::write(
             &req,
-            "allowed_approval_policies = [\"never\"]\nallowed_sandbox_modes = [\"read\"]\n",
+            "allowed_approval_policies = [\"never\"]\nallowed_sandbox_modes = [\"read-only\"]\n",
         )
         .unwrap();
 
+        // Values `validate()` accepts, as the load path hands them to this
+        // check: "yolo" and "write" are not postures the product can hold.
         let mut config = Config {
-            approval_policy: Some("yolo".to_string()),
+            approval_policy: Some("on-request".to_string()),
             requirements_path: Some(req.display().to_string()),
             ..Config::default()
         };
-        let err = apply_requirements(&mut config);
-        assert!(err.is_err());
-        assert!(err.unwrap_err().to_string().contains("not allowed"));
+        // The rejection names the value and the allowlist it missed.
+        let err = apply_requirements(&mut config).expect_err("policy outside the allowlist");
+        assert!(err.to_string().contains("on-request"), "{err}");
+        assert!(err.to_string().contains("never"), "{err}");
 
+        // Matched against the allowlist case-insensitively.
         config.approval_policy = Some("NEVER".to_string());
-        config.sandbox_mode = Some("write".to_string());
+        config.sandbox_mode = Some("workspace-write".to_string());
         // Still fails on the sandbox allowlist.
-        assert!(apply_requirements(&mut config).is_err());
+        let err = apply_requirements(&mut config).expect_err("sandbox mode outside the allowlist");
+        assert!(err.to_string().contains("workspace-write"), "{err}");
+        assert!(err.to_string().contains("read-only"), "{err}");
 
-        config.sandbox_mode = Some("read".to_string());
+        config.approval_policy = Some("never".to_string());
+        config.sandbox_mode = Some("read-only".to_string());
         apply_requirements(&mut config).expect("both policies allowed");
+        config
+            .validate()
+            .expect("the allowed values are ones the config can hold");
+    }
 
-        // No requirements file → no-op.
-        let mut bare = Config {
-            requirements_path: Some(tmp.path().join("nope.toml").display().to_string()),
+    /// A `requirements_path` naming no file enforces nothing — for a path
+    /// the operator configured explicitly, exactly as for the absent
+    /// built-in default. Pinned as what the code does today; whether an
+    /// explicit path should fail loud instead is an open product question
+    /// (`apply_managed_overrides` reads its `managed_config_path` the same
+    /// way), and this assertion changes with the answer.
+    #[test]
+    fn apply_requirements_enforces_nothing_for_a_missing_file() {
+        let tmp = tempfile::tempdir().unwrap();
+        let missing = tmp.path().join("nope.toml");
+        assert!(!missing.exists());
+
+        // A posture a host allowlist commonly forbids, left exactly as set.
+        let mut config = Config {
+            approval_policy: Some("on-request".to_string()),
+            requirements_path: Some(missing.display().to_string()),
             ..Config::default()
         };
-        apply_requirements(&mut bare).expect("missing requirements file is a no-op");
+        apply_requirements(&mut config).expect("missing requirements file is a no-op");
+        assert_eq!(config.approval_policy.as_deref(), Some("on-request"));
     }
 
     #[test]
