@@ -508,11 +508,29 @@ mod tests {
         assert!(message.contains("bad toml"), "{message}");
     }
 
+    /// The timed-out child is killed, not left running: the same script,
+    /// given the time, writes its marker; cut off at the timeout it never
+    /// does.
     #[cfg(unix)]
     #[tokio::test]
     async fn headless_provider_times_out_and_kills_child() {
         let dir = tempfile::tempdir().unwrap();
-        let script = write_script(dir.path(), "sleep 30\necho '{\"output\": \"late\"}'\n");
+        let marker = dir.path().join("late.txt");
+        let script = write_script(
+            dir.path(),
+            &format!("sleep 1\necho late > {}\n", marker.display()),
+        );
+
+        // Control: not cut off, the script does write its marker.
+        let _ = HeadlessSelfProvider::with_program(script.clone())
+            .with_timeout(Duration::from_secs(10))
+            .run(request(dir.path().to_path_buf(), true))
+            .await;
+        assert!(
+            marker.exists(),
+            "control: given the time, the script writes its marker"
+        );
+        std::fs::remove_file(&marker).unwrap();
 
         let started = std::time::Instant::now();
         let provider =
@@ -526,6 +544,14 @@ mod tests {
             started.elapsed() < Duration::from_secs(10),
             "timeout must fire promptly, took {:?}",
             started.elapsed()
+        );
+
+        // Had the child survived, its marker would be there about 0.7 s
+        // after the timeout fired.
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        assert!(
+            !marker.exists(),
+            "the timed-out child kept running after the provider reported it killed"
         );
     }
 
