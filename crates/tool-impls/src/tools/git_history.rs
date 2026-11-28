@@ -586,6 +586,10 @@ mod tests {
         fs::write(tmp.path().join("sub").join("inside.txt"), "a\n").expect("write");
         commit_all(tmp.path(), "init");
         fs::write(tmp.path().join("outside-secret.txt"), "token\n").expect("write");
+        // HEAD changes a file inside the workspace and one outside it: git
+        // prints nothing at all for a path the commit does not touch, so
+        // only a commit with both can show the scoping.
+        fs::write(tmp.path().join("sub").join("inside.txt"), "b\n").expect("write");
         commit_all(tmp.path(), "second");
 
         let ctx = ToolContext::new(tmp.path().join("sub"));
@@ -593,8 +597,16 @@ mod tests {
             .execute(json!({"rev": "HEAD"}), &ctx)
             .await
             .expect("execute");
+        // Positive control: a scoped show that failed outright, or that
+        // showed nothing, used to satisfy the absence below as well.
+        assert!(result.success, "{}", result.content);
         assert!(
-            !result.content.contains("outside-secret.txt"),
+            result.content.contains("inside.txt"),
+            "the workspace's own change is shown: {}",
+            result.content
+        );
+        assert!(
+            !result.content.contains("outside-secret.txt") && !result.content.contains("token"),
             "{}",
             result.content
         );
