@@ -1,7 +1,7 @@
 #![allow(unsafe_code)]
 // Tests mutate the process environment (`std::env::set_var`) which is
-// `unsafe` in edition 2024. Env-mutating tests are serialized by `env_lock`
-// and run single-threaded; see SAFETY notes at each call site.
+// `unsafe` in edition 2024. Env-mutating tests are serialized by the test
+// binary's process-wide `lock_test_env`; see SAFETY notes at each call site.
 use super::*;
 
 use codesmith_agent_runtime::tools::spec::ToolContext;
@@ -9,17 +9,12 @@ use serde_json::{Value, json};
 use std::process::Command;
 use tempfile::tempdir;
 
-// `env_lock` exists only to serialize Unix-only env-mutating tests.
-// Windows builds gate that test out, so the helper would be dead code
-// under `-Dwarnings` if the import + helper were unconditional.
+// Env mutation is Unix-only here (Windows builds gate those tests out), and
+// it serializes on the runtime's process-wide `lock_test_env`: the one mutex
+// every env mutator in this test binary takes. A mutex private to this module
+// excluded none of the others.
 #[cfg(unix)]
-use std::sync::{Mutex, OnceLock};
-
-#[cfg(unix)]
-fn env_lock() -> &'static Mutex<()> {
-    static LOCK: OnceLock<Mutex<()>> = OnceLock::new();
-    LOCK.get_or_init(|| Mutex::new(()))
-}
+use codesmith_agent_runtime::test_support::lock_test_env;
 
 /// Snapshot the named env vars and restore them on drop — including during
 /// unwind, so a panicking test can't leak its scrubbed/overridden env into
@@ -41,7 +36,7 @@ impl EnvRestore {
 #[cfg(unix)]
 impl Drop for EnvRestore {
     fn drop(&mut self) {
-        // SAFETY: EnvRestore values are always created while the env_lock
+        // SAFETY: EnvRestore values are always created while the lock_test_env
         // guard is held and drop before it (reverse declaration order), so
         // env access stays serialized.
         for (name, value) in &self.snapshots {
@@ -257,12 +252,10 @@ fn exec_shell_auto_allows_only_when_sandbox_would_enforce() {
 #[tokio::test]
 #[allow(clippy::await_holding_lock)]
 async fn execpolicy_ask_user_is_enforced_not_recorded() {
-    let _guard = env_lock()
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let _guard = lock_test_env();
     let _restore = EnvRestore::new(&["CODESMITH_HOME"]);
     let home = tempdir().expect("tempdir");
-    // SAFETY: held under env_lock; restored by EnvRestore on drop.
+    // SAFETY: held under lock_test_env; restored by EnvRestore on drop.
     unsafe { std::env::set_var("CODESMITH_HOME", home.path()) };
     // No allow rules: every command evaluates to AskUser.
     std::fs::write(
@@ -337,9 +330,7 @@ async fn shell_result_metadata_reports_sandbox_effective_state() {
 #[test]
 #[cfg(unix)]
 fn shell_execution_scrubs_git_fsmonitor_and_hookspath() {
-    let _guard = env_lock()
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let _guard = lock_test_env();
     let _env = EnvRestore::new(&[
         "GIT_CONFIG_COUNT",
         "GIT_CONFIG_KEY_0",
@@ -347,7 +338,7 @@ fn shell_execution_scrubs_git_fsmonitor_and_hookspath() {
         "GIT_CONFIG_KEY_1",
         "GIT_CONFIG_VALUE_1",
     ]);
-    // SAFETY: the env_lock guard serializes env access; no other test reads
+    // SAFETY: the lock_test_env guard serializes env access; no other test reads
     // these vars while held.
     unsafe {
         std::env::remove_var("GIT_CONFIG_COUNT");
@@ -392,11 +383,9 @@ fn shell_execution_scrubs_git_fsmonitor_and_hookspath() {
 #[test]
 #[cfg(unix)]
 fn shell_execution_scrubs_parent_env_and_keeps_explicit_env() {
-    let _guard = env_lock()
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let _guard = lock_test_env();
     let _env = EnvRestore::new(&["DEEPSEEK_CHILD_ENV_SHELL_SECRET"]);
-    // SAFETY: the env_lock guard serializes env access; no other test reads
+    // SAFETY: the lock_test_env guard serializes env access; no other test reads
     // this var while held.
     unsafe {
         std::env::set_var("DEEPSEEK_CHILD_ENV_SHELL_SECRET", "parent-secret");
@@ -2650,12 +2639,10 @@ async fn shell_delta_failed_empty_output_carries_the_exit_note() {
 #[tokio::test]
 #[allow(clippy::await_holding_lock)]
 async fn exec_shell_failure_surfaces_exit_code_semantics() {
-    let _guard = env_lock()
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let _guard = lock_test_env();
     let _env = EnvRestore::new(&["CODESMITH_HOME"]);
     let home = tempdir().expect("tempdir");
-    // SAFETY: held under env_lock; restored by EnvRestore on drop.
+    // SAFETY: held under lock_test_env; restored by EnvRestore on drop.
     unsafe { std::env::set_var("CODESMITH_HOME", home.path()) };
 
     let tmp = tempdir().expect("tempdir");
@@ -2679,12 +2666,10 @@ async fn exec_shell_failure_surfaces_exit_code_semantics() {
 #[tokio::test]
 #[allow(clippy::await_holding_lock)]
 async fn exec_shell_surfaces_execpolicy_load_failure() {
-    let _guard = env_lock()
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let _guard = lock_test_env();
     let _env = EnvRestore::new(&["CODESMITH_HOME"]);
     let home = tempdir().expect("tempdir");
-    // SAFETY: held under env_lock; restored by EnvRestore on drop.
+    // SAFETY: held under lock_test_env; restored by EnvRestore on drop.
     unsafe { std::env::set_var("CODESMITH_HOME", home.path()) };
     std::fs::write(home.path().join("execpolicy.toml"), "not valid toml [[[")
         .expect("write broken policy");
@@ -2707,12 +2692,10 @@ async fn exec_shell_surfaces_execpolicy_load_failure() {
 #[tokio::test]
 #[allow(clippy::await_holding_lock)]
 async fn exec_shell_records_execpolicy_decision_in_metadata() {
-    let _guard = env_lock()
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let _guard = lock_test_env();
     let _env = EnvRestore::new(&["CODESMITH_HOME"]);
     let home = tempdir().expect("tempdir");
-    // SAFETY: held under env_lock; restored by EnvRestore on drop.
+    // SAFETY: held under lock_test_env; restored by EnvRestore on drop.
     unsafe { std::env::set_var("CODESMITH_HOME", home.path()) };
     // No allow rules: every command evaluates to AskUser, which (attended)
     // is recorded in the result metadata rather than blocking the run.
