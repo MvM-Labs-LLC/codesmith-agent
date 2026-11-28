@@ -2941,7 +2941,12 @@ impl RuntimeThreadManager {
         apply: impl FnOnce(&mut ThreadRecord) -> T,
     ) -> Result<(ThreadRecord, T)> {
         let active = self.active.lock().await;
-        let mut thread = self.store.load_thread(thread_id)?;
+        // The same context `get_thread` adds: `map_thread_err` maps it to
+        // 404, where the bare read error became a 400.
+        let mut thread = self
+            .store
+            .load_thread(thread_id)
+            .with_context(|| format!("Thread not found: {thread_id}"))?;
         if let Some(queue) = active.engines.get(thread_id).map(|state| &state.queue) {
             thread.queue = queue.clone();
         }
