@@ -274,10 +274,15 @@ mod split_marker_tests {
     #[test]
     fn clean_text_passes_through_and_flush_releases_carry() {
         let mut filter = ToolCallDeltaFilter::new();
-        let out = filter.push("plain text with [ bracket");
-        assert!(out.contains("plain text"));
-        let rest = filter.flush();
-        let all = format!("{out}{rest}");
-        assert!(all.contains("[ bracket"), "held-back tail lost: {all:?}");
+        // Clean text comes back whole and holds nothing back for `flush`.
+        assert_eq!(
+            filter.push("plain text with [ bracket"),
+            "plain text with [ bracket"
+        );
+        assert_eq!(filter.flush(), "");
+        // Text ending inside a marker prefix holds that tail back — and
+        // `flush` is what releases it.
+        assert_eq!(filter.push("plain text with [TOOL"), "plain text with ");
+        assert_eq!(filter.flush(), "[TOOL", "held-back tail lost");
     }
 }
