@@ -952,6 +952,12 @@ mod tests {
         assert!(matches!(err, ToolError::Timeout { .. }));
     }
 
+    /// `timeout_ms` is the budget for the whole quote-then-chart sequence and
+    /// each attempt gets half of it (at least 100 ms). The quote answers after
+    /// its share, the chart says not-found, and the budget has outlived both:
+    /// the timeout-vs-not-found rule is what decides. With `timeout_ms: 1`
+    /// (clamped to 100) the outer deadline fired first and this classification
+    /// was never reached.
     #[tokio::test]
     async fn finance_prefers_timeout_over_unknown_symbol_when_any_attempt_times_out() {
         let server = MockServer::start().await;
@@ -960,7 +966,8 @@ mod tests {
             .and(query_param("symbols", "AAPL"))
             .respond_with(
                 ResponseTemplate::new(200)
-                    .set_delay(Duration::from_millis(250))
+                    // Past its 200 ms attempt share, inside the 400 ms budget.
+                    .set_delay(Duration::from_millis(300))
                     .set_body_json(json!({
                         "quoteResponse": {
                             "result": [{
@@ -982,7 +989,8 @@ mod tests {
 
         let tool = tool_with_server(&server);
         let err = tool
-            .execute(json!({"ticker": "AAPL", "timeout_ms": 1}), &context().0)
+            // 400 ms budget: 200 ms for each attempt.
+            .execute(json!({"ticker": "AAPL", "timeout_ms": 400}), &context().0)
             .await
             .expect_err("timeout should win over a later chart not-found");
 
