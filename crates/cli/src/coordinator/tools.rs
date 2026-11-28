@@ -535,7 +535,8 @@ mod tests {
 
     #[tokio::test]
     async fn report_tool_records_state_and_rejects_unknown_state() {
-        let tool = TicketReportTool::new(shared_store(), "agent_w".to_string(), None);
+        let store = shared_store();
+        let tool = TicketReportTool::new(store.clone(), "agent_w".to_string(), None);
         let result = tool
             .execute(
                 json!({ "state": "ready", "summary": "fixed; tests green" }),
@@ -543,6 +544,15 @@ mod tests {
             )
             .await
             .expect("execute");
+        // The reply echoes the parsed input; the record is the store's.
+        let ticket = store
+            .lock()
+            .expect("ticket store")
+            .get("agent_w")
+            .expect("the worker's ticket");
+        assert_eq!(ticket.reports.len(), 1);
+        assert_eq!(ticket.reports[0].state, ReportState::Ready);
+        assert_eq!(ticket.reports[0].summary, "fixed; tests green");
         assert!(format!("{result:?}").contains("recorded ready"));
 
         let err = tool
