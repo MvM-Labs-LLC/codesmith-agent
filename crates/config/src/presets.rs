@@ -828,50 +828,39 @@ mod tests {
             .include
             .clone()
             .unwrap();
-        // Cross-check against the default active native tool names so the
-        // built-in stays valid when the registry evolves.
+        // Cross-check against the engine's default active native tool
+        // names, read from their one definition, so the built-in stays
+        // valid when the registry evolves.
         let known = codesmith_agent_runtime_tool_names();
+        assert!(!known.is_empty(), "no default active tool names were read");
         for name in &include {
             assert!(
-                known.contains(&name.as_str()),
+                known.contains(name),
                 "simple preset includes unknown tool '{name}'"
             );
         }
     }
 
-    /// Mirror of the engine's default-active tool list for the cross-check
-    /// above. Kept local to the test so the config crate does not depend on
-    /// agent-runtime.
-    fn codesmith_agent_runtime_tool_names() -> Vec<&'static str> {
-        vec![
-            "agent_open",
-            "apply_patch",
-            "checklist_write",
-            "edit_file",
-            "exec_interact",
-            "exec_shell",
-            "exec_shell_interact",
-            "exec_shell_wait",
-            "exec_wait",
-            "fetch_url",
-            "file_search",
-            "find_references",
-            "git_diff",
-            "git_status",
-            "grep_files",
-            "list_dir",
-            "read_file",
-            "run_tests",
-            "symbol_search",
-            "task_create",
-            "task_list",
-            "task_read",
-            "task_shell_start",
-            "task_shell_wait",
-            "update_plan",
-            "web_search",
-            "write_file",
-        ]
+    /// The engine's default-active tool names, read from their one
+    /// definition (`DEFAULT_ACTIVE_NATIVE_TOOLS` in the prompts crate).
+    /// `codesmith-prompts` depends on this crate, so the list cannot be
+    /// imported here, and a hand-kept mirror of it drifted.
+    fn codesmith_agent_runtime_tool_names() -> Vec<String> {
+        let source = std::fs::read_to_string(
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("../prompts/src/assembly.rs"),
+        )
+        .expect("the prompts crate sits beside this one in the workspace");
+        let (_, rest) = source
+            .split_once("pub const DEFAULT_ACTIVE_NATIVE_TOOLS")
+            .expect("the one definition still exists");
+        let (_, list) = rest
+            .split_once("= &[")
+            .expect("the definition is an array literal");
+        let (list, _) = list.split_once("];").expect("the array literal closes");
+        list.split(',')
+            .map(|item| item.trim().trim_matches('"').to_string())
+            .filter(|name| !name.is_empty())
+            .collect()
     }
 
     #[test]
