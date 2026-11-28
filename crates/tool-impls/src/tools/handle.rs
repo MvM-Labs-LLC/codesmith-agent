@@ -664,12 +664,14 @@ mod tests {
         }
     }
 
+    /// The slice is over chars, not bytes: every offset here means something
+    /// different in the two units ("aé文cd" is five chars and eight bytes).
     #[tokio::test]
     async fn handle_read_slices_text_by_chars() {
         let ctx = ctx();
         let handle = {
             let mut store = ctx.runtime.handle_store.lock().await;
-            store.insert_text("rlm:test", "matches", "abcdef")
+            store.insert_text("rlm:test", "matches", "a\u{e9}\u{6587}cd")
         };
 
         let result = HandleReadTool
@@ -680,7 +682,8 @@ mod tests {
             .await
             .expect("execute");
         let body: Value = serde_json::from_str(&result.content).expect("json");
-        assert_eq!(body["content"], "bcd");
+        assert_eq!(body["content"], "\u{e9}\u{6587}c");
+        assert_eq!(body["meta"]["total_chars"], 5);
         assert_eq!(body["truncated"], false);
     }
 
