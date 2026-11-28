@@ -523,9 +523,14 @@ mod tests {
         fs::create_dir_all(&subdir).expect("mkdir");
         let file = subdir.join("lib.rs");
         fs::write(&file, "pub fn one() -> i32 { 1 }\n").expect("write");
+        let readme = tmp.path().join("README.md");
+        fs::write(&readme, "one\n").expect("write");
         commit_all(tmp.path(), "init");
 
         fs::write(&file, "pub fn one() -> i32 { 2 }\n").expect("modify");
+        // A tracked change outside the scope: only its absence shows the
+        // `path` argument was honoured.
+        fs::write(&readme, "two\n").expect("modify");
 
         let ctx = ToolContext::new(tmp.path());
         let tool = GitDiffTool;
@@ -537,6 +542,11 @@ mod tests {
         assert!(uncached.success);
         assert!(uncached.content.contains("diff --git"));
         assert!(uncached.content.contains("lib.rs"));
+        assert!(
+            !uncached.content.contains("README.md"),
+            "the `path` scope must leave a change outside `src` out: {}",
+            uncached.content
+        );
 
         let _ =
             codesmith_agent_runtime::dependencies::Git::status(&["add", "src/lib.rs"], tmp.path())
