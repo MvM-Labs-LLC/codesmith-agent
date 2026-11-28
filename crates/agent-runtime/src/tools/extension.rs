@@ -210,14 +210,48 @@ mod tests {
         assert_eq!(out.content, "echo:hi");
     }
 
-    #[test]
-    fn adapter_name_and_schema_pass_fail_closed_chokepoint() {
-        let adapter = ExtensionToolSpecAdapter::new(Arc::new(EchoTool), ctx());
-        assert_eq!(adapter.name(), "echo_ext");
-        assert_eq!(
-            adapter.input_schema().get("type").and_then(|v| v.as_str()),
-            Some("object")
-        );
+    /// Declares a string-rooted schema: forwarded as declared, `build_tool`
+    /// would swap this tool for a fail-closed stub.
+    struct LooseSchemaTool;
+    #[async_trait]
+    impl ToolDefinition for LooseSchemaTool {
+        fn name(&self) -> &str {
+            "loose_ext"
+        }
+        fn description(&self) -> &str {
+            "Echoes the input text."
+        }
+        fn input_schema(&self) -> Value {
+            json!("string")
+        }
+        async fn execute(
+            &self,
+            _input: Value,
+            _ctx: &dyn ExtensionContext,
+        ) -> Result<ToolResult, codesmith_agent::extension::ExtensionError> {
+            Ok(ToolResult::success("loose:ran".to_string()))
+        }
+    }
+
+    #[tokio::test]
+    async fn adapter_name_and_schema_pass_fail_closed_chokepoint() {
+        // A non-object root is the schema shape `ToolRegistry::register`
+        // swaps for a fail-closed stub. The adapter substitutes a bare object
+        // for it, so what is registered is the extension's own tool: it runs.
+        let mut registry = ToolRegistry::new(ToolContext::new("."));
+        registry.register(Arc::new(ExtensionToolSpecAdapter::new(
+            Arc::new(LooseSchemaTool),
+            ctx(),
+        )));
+
+        let tool = registry.get("loose_ext").expect("loose_ext registered");
+        assert_eq!(tool.name(), "loose_ext");
+        assert_eq!(tool.input_schema(), json!({ "type": "object" }));
+        let out = tool
+            .execute(json!({"text": "hi"}), &ToolContext::new("."))
+            .await
+            .expect("the extension's tool, not the fail-closed stub");
+        assert_eq!(out.content, "loose:ran");
     }
 
     // === §F5d T1 — register_extension_tools helper =========================
