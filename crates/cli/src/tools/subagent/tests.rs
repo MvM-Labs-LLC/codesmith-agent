@@ -2693,10 +2693,10 @@ async fn delegated_write_role_still_blocks_required_tools() {
     );
 }
 
+/// An auto-approved parent's approval gate is off for a `Suggest`-level
+/// tool: the write runs and lands.
 #[tokio::test]
-async fn auto_approved_parent_runs_required_tools_in_subagent() {
-    // Baseline: when the parent runtime IS auto-approved, every approval
-    // class is permitted (same as before the delegation hardening).
+async fn auto_approved_parent_runs_write_tools_in_subagent() {
     let tmp = tempdir().expect("tempdir");
     let mut runtime = stub_runtime();
     runtime.context = ToolContext::new(tmp.path().to_path_buf());
@@ -2709,9 +2709,6 @@ async fn auto_approved_parent_runs_required_tools_in_subagent() {
         Arc::new(Mutex::new(PlanState::default())),
     );
 
-    // Calling exec_shell with interactive=true is what we block via the
-    // separate terminal-takeover guard; pick the simpler write-file path
-    // to assert that approval gating is off when auto_approve is set.
     delegated_call(
         registry,
         "agent_test",
@@ -2720,6 +2717,41 @@ async fn auto_approved_parent_runs_required_tools_in_subagent() {
     )
     .await
     .expect("auto-approved parent should allow writes");
+}
+
+/// A `Required`-level tool (`exec_shell`) is refused in a sub-agent unless
+/// the parent is auto-approved. Here it really runs, through the delegated
+/// surface.
+#[tokio::test]
+async fn auto_approved_parent_runs_required_tools_in_subagent() {
+    let tmp = tempdir().expect("tempdir");
+    let mut runtime = stub_runtime();
+    runtime.context = ToolContext::new(tmp.path().to_path_buf());
+    runtime.context.auto_approve = true;
+    // With the exec policy on, the run resolves `CODESMITH_HOME` (the real
+    // `~/.codesmith` here) for `execpolicy.toml`; this is about the
+    // delegation gate, so the policy stays out of it.
+    runtime
+        .context
+        .features
+        .disable(codesmith_agent_runtime::features::Feature::ExecPolicy);
+    let registry = SubAgentToolRegistry::new(
+        runtime,
+        SubAgentType::General,
+        None,
+        Arc::new(Mutex::new(TodoList::new())),
+        Arc::new(Mutex::new(PlanState::default())),
+    );
+
+    let output = delegated_call(
+        registry,
+        "agent_test",
+        "exec_shell",
+        json!({"command": "echo from-the-sub-agent"}),
+    )
+    .await
+    .expect("an auto-approved parent lets a sub-agent run a Required-level tool");
+    assert!(output.contains("from-the-sub-agent"), "{output}");
 }
 
 #[test]
