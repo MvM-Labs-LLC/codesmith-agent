@@ -419,15 +419,17 @@ mod tests {
     use super::*;
     use serde_json::json;
 
-    fn tmp_sink_path() -> PathBuf {
-        let dir =
-            std::env::temp_dir().join(format!("codesmith-telemetry-test-{}", uuid::Uuid::new_v4()));
-        dir.join("events.jsonl")
+    /// A private tempdir and the event-sink path inside it; the guard comes
+    /// back so the directory is removed when the test ends.
+    fn tmp_sink() -> (tempfile::TempDir, PathBuf) {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("events.jsonl");
+        (dir, path)
     }
 
     #[test]
     fn pre_attach_events_are_queued_not_written() {
-        let path = tmp_sink_path();
+        let (_tmp, path) = tmp_sink();
         let sink = LocalJsonlSink::new_skeleton(true, Some(path.clone()));
         assert!(!sink.is_attached());
         sink.emit_event(json!({"e": 1}));
@@ -441,7 +443,7 @@ mod tests {
 
     #[test]
     fn attach_drains_queue_to_jsonl() {
-        let path = tmp_sink_path();
+        let (_tmp, path) = tmp_sink();
         let sink = LocalJsonlSink::new_skeleton(true, Some(path.clone()));
         sink.emit_event(json!({"i": 1}));
         sink.emit_event(json!({"i": 2}));
@@ -462,7 +464,7 @@ mod tests {
 
     #[test]
     fn emit_after_attach_writes_directly() {
-        let path = tmp_sink_path();
+        let (_tmp, path) = tmp_sink();
         let sink = LocalJsonlSink::new_skeleton(true, Some(path.clone()));
         sink.attach();
         sink.emit_event(json!({"i": 10}));
@@ -479,7 +481,7 @@ mod tests {
 
     #[test]
     fn disabled_sink_drops_events() {
-        let path = tmp_sink_path();
+        let (_tmp, path) = tmp_sink();
         let sink = LocalJsonlSink::new_skeleton(false, Some(path.clone()));
         sink.emit_event(json!({"x": 1}));
         sink.attach();
@@ -514,7 +516,7 @@ mod tests {
     fn set_enabled_toggles_emission_post_attach() {
         // Plan 06 / 6.2: the host re-applies the merged `telemetry` flag via
         // `set_enabled`; the Arc-shared flag is what the engine clone reads.
-        let path = tmp_sink_path();
+        let (_tmp, path) = tmp_sink();
         let sink = LocalJsonlSink::new_skeleton(false, Some(path.clone()));
         sink.attach();
         // Disabled at construction: emit is a no-op (no file created).
@@ -529,7 +531,7 @@ mod tests {
 
     #[test]
     fn session_log_channel_writes_a_capped_side_file() {
-        let path = tmp_sink_path();
+        let (_tmp, path) = tmp_sink();
         let session_log = path.with_file_name("session-log.jsonl");
         let sink = LocalJsonlSink::new_skeleton(true, Some(path));
         sink.attach();
@@ -566,7 +568,7 @@ mod tests {
 
     #[test]
     fn session_log_channel_follows_the_disabled_flag_and_pre_attach_gate() {
-        let path = tmp_sink_path();
+        let (_tmp, path) = tmp_sink();
         let session_log = path.with_file_name("session-log.jsonl");
         // Disabled: no session-log writes even after attach.
         let sink = LocalJsonlSink::new_skeleton(false, Some(path.clone()));
@@ -583,10 +585,8 @@ mod tests {
 
     #[test]
     fn fanout_routes_both_channels_to_every_sink() {
-        let a = tmp_sink_path();
-        let b_dir =
-            std::env::temp_dir().join(format!("codesmith-telemetry-test-{}", uuid::Uuid::new_v4()));
-        let b = b_dir.join("events.jsonl");
+        let (_tmp_a, a) = tmp_sink();
+        let (_tmp_b, b) = tmp_sink();
         let sink_a = Arc::new(LocalJsonlSink::new_skeleton(true, Some(a.clone())));
         let sink_b = Arc::new(LocalJsonlSink::new_skeleton(true, Some(b.clone())));
         let fanout = TelemetryFanout(vec![
