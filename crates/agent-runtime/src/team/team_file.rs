@@ -414,7 +414,10 @@ mod tests {
         };
         create_team_file(&team).expect("create");
 
-        with_team_file("lock-err", |_tf| -> anyhow::Result<()> {
+        // Mutate before bailing: a persist-then-propagate regression would
+        // write this member, and only then does the assertion below bite.
+        with_team_file("lock-err", |tf| -> anyhow::Result<()> {
+            tf.members.push(member("ghost"));
             anyhow::bail!("mutator refused")
         })
         .expect_err("error propagates");
