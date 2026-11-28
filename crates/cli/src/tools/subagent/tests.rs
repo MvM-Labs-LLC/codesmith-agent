@@ -796,11 +796,19 @@ fn subagent_auto_route_respects_explicit_or_role_model() {
     );
 }
 
+/// A `tool_agent` child takes the light tier of the configured pair, with
+/// thinking off whatever effort the parent runs — not the main model, and
+/// not a DeepSeek id hardcoded for every provider.
 #[tokio::test]
-async fn tool_agent_route_forces_flash_with_thinking_off() {
-    let runtime = stub_runtime()
+async fn tool_agent_route_takes_the_light_tier_with_thinking_off() {
+    let mut runtime = stub_runtime()
         .with_auto_model(false)
         .with_reasoning_effort(Some("max".to_string()), false);
+    runtime.model = "deepseek-v4-pro".to_string();
+    runtime.auto_route.tier_models = Some(crate::config::TierModels {
+        heavy: "deepseek-v4-pro".to_string(),
+        light: "deepseek-v4-flash".to_string(),
+    });
 
     let route = resolve_subagent_assignment_route(
         &runtime,
@@ -812,6 +820,24 @@ async fn tool_agent_route_forces_flash_with_thinking_off() {
 
     assert_eq!(route.model, "deepseek-v4-flash");
     assert_eq!(route.reasoning_effort.as_deref(), Some("off"));
+}
+
+/// With no tier pair configured the route is the main model as it is: a
+/// non-DeepSeek provider's own id passes through unchanged.
+#[tokio::test]
+async fn tool_agent_route_without_a_tier_pair_is_the_main_model() {
+    let mut runtime = stub_runtime();
+    runtime.model = "kimi-k2-0905-preview".to_string();
+
+    let route = resolve_subagent_assignment_route(
+        &runtime,
+        None,
+        "run OCR on this screenshot",
+        &SubAgentType::ToolAgent,
+    )
+    .await;
+
+    assert_eq!(route.model, "kimi-k2-0905-preview");
 }
 
 #[test]
