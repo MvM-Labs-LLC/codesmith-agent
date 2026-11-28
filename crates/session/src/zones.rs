@@ -860,11 +860,28 @@ mod tests {
         let sys = SystemPrompt::Text("system".to_string());
         let tool_a = make_tool("a");
         let mut tool_a_v2 = make_tool("a");
+        tool_a_v2.input_schema =
+            serde_json::json!({"type": "object", "properties": {"path": {"type": "string"}}});
+
+        let frozen = PinnedPrefix::new(Some(&sys), vec![tool_a]).freeze();
+        let drift = frozen.verify("system", &[tool_a_v2]).unwrap_err();
+        // Same name and description, different schema: only the schema
+        // bytes can tell the two catalogs apart.
+        assert!(!drift.system_changed);
+        assert!(drift.tools_changed);
+    }
+
+    #[test]
+    fn verify_detects_description_change() {
+        let sys = SystemPrompt::Text("system".to_string());
+        let tool_a = make_tool("a");
+        let mut tool_a_v2 = make_tool("a");
         tool_a_v2.description = "updated desc".to_string();
 
         let frozen = PinnedPrefix::new(Some(&sys), vec![tool_a]).freeze();
         let drift = frozen.verify("system", &[tool_a_v2]).unwrap_err();
-        // Same name, different schema — should detect the change.
+        // Same name and schema, different description.
+        assert!(!drift.system_changed);
         assert!(drift.tools_changed);
     }
 
