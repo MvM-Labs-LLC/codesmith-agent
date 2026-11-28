@@ -818,15 +818,20 @@ mod tests {
             .unwrap_err();
         assert!(matches!(err, ToolError::InvalidInput { .. }));
 
-        save_session(&home, "sess-cap", ws.path(), &[("user", "zebra content")]);
+        // More matching messages than the hard cap — one hit could never
+        // show the cap binds.
+        let notes: Vec<String> = (0..20).map(|i| format!("zebra note {i}")).collect();
+        let msgs: Vec<(&str, &str)> = notes.iter().map(|note| ("user", note.as_str())).collect();
+        save_session(&home, "sess-cap", ws.path(), &msgs);
         let result = tool
             .execute(json!({"query": "zebra", "max_results": 999}), &ctx)
             .await
             .expect("search runs");
         let payload = payload_of(&result);
-        assert!(
-            payload["hits"].as_array().expect("hits").len() <= HARD_MAX_RESULTS,
-            "{payload}"
+        assert_eq!(
+            payload["hits"].as_array().expect("hits").len(),
+            HARD_MAX_RESULTS,
+            "the cap binds: {payload}"
         );
     }
 
