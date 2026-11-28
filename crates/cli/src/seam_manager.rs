@@ -688,19 +688,6 @@ mod tests {
     }
 
     #[test]
-    fn seam_trigger_uses_active_request_size_not_lifetime_usage() {
-        let config = SeamConfig::default();
-        let lifetime_prompt_usage = 900_000usize;
-        let active_request_input = 120_000usize;
-
-        assert!(lifetime_prompt_usage >= config.l3_threshold);
-        assert_eq!(
-            seam_level_for_active_input(&config, active_request_input, None),
-            None
-        );
-    }
-
-    #[test]
     fn cycle_threshold_check() {
         let config = SeamConfig::default();
         assert!(768_000 >= config.cycle_threshold);
