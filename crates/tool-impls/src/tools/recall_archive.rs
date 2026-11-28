@@ -581,8 +581,13 @@ mod tests {
     /// lifetime and restores the original on drop. On Unix this means
     /// `HOME`; on Windows it means `USERPROFILE`. We set both so the same
     /// guard works portably. Holds process-wide lock to serialize.
+    /// `CODESMITH_HOME` is scoped too: `archive_cycle` resolves the archive
+    /// root through `codesmith_home()`, which reads it before the home
+    /// directory — an exported `CODESMITH_HOME` used to take the archives
+    /// written here into the real state tree.
     struct HomeGuard {
         _tmp: TempDir,
+        original_codesmith_home: Option<String>,
         original_home: Option<String>,
         original_userprofile: Option<String>,
         _lock: std::sync::MutexGuard<'static, ()>,
@@ -591,16 +596,19 @@ mod tests {
         fn new() -> Self {
             let lock = codesmith_agent_runtime::test_support::lock_test_env();
             let tmp = TempDir::new().expect("tempdir");
+            let original_codesmith_home = std::env::var("CODESMITH_HOME").ok();
             let original_home = std::env::var("HOME").ok();
             let original_userprofile = std::env::var("USERPROFILE").ok();
             // SAFETY: serialized by process-wide lock; only this thread mutates the
             // env vars for the duration of the guard.
             unsafe {
+                std::env::set_var("CODESMITH_HOME", tmp.path().join(".codesmith"));
                 std::env::set_var("HOME", tmp.path());
                 std::env::set_var("USERPROFILE", tmp.path());
             }
             Self {
                 _tmp: tmp,
+                original_codesmith_home,
                 original_home,
                 original_userprofile,
                 _lock: lock,
@@ -611,6 +619,10 @@ mod tests {
         fn drop(&mut self) {
             // SAFETY: still holding HOME_LOCK.
             unsafe {
+                match self.original_codesmith_home.take() {
+                    Some(v) => std::env::set_var("CODESMITH_HOME", v),
+                    None => std::env::remove_var("CODESMITH_HOME"),
+                }
                 match self.original_home.take() {
                     Some(v) => std::env::set_var("HOME", v),
                     None => std::env::remove_var("HOME"),

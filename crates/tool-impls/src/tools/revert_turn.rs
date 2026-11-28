@@ -191,16 +191,22 @@ mod tests {
     use std::sync::MutexGuard;
     use tempfile::tempdir;
 
-    /// Pins HOME to a tempdir for the duration of the test under the
+    /// Pins HOME — and `CODESMITH_HOME`, which the snapshot root resolves
+    /// through first — to a tempdir for the duration of the test under the
     /// process-wide env mutex (`codesmith_agent_runtime::test_support::lock_test_env`).
     struct HomeGuard {
         prev: Option<std::ffi::OsString>,
+        prev_codesmith_home: Option<std::ffi::OsString>,
         _lock: MutexGuard<'static, ()>,
     }
     impl Drop for HomeGuard {
         fn drop(&mut self) {
             // SAFETY: process-wide lock still held.
             unsafe {
+                match self.prev_codesmith_home.take() {
+                    Some(v) => std::env::set_var("CODESMITH_HOME", v),
+                    None => std::env::remove_var("CODESMITH_HOME"),
+                }
                 match self.prev.take() {
                     Some(v) => std::env::set_var("HOME", v),
                     None => std::env::remove_var("HOME"),
@@ -211,11 +217,17 @@ mod tests {
     fn scoped_home(home: &std::path::Path) -> HomeGuard {
         let lock = lock_test_env();
         let prev = std::env::var_os("HOME");
+        let prev_codesmith_home = std::env::var_os("CODESMITH_HOME");
         // SAFETY: serialised by the global env lock.
         unsafe {
             std::env::set_var("HOME", home);
+            std::env::set_var("CODESMITH_HOME", home.join(".codesmith"));
         }
-        HomeGuard { prev, _lock: lock }
+        HomeGuard {
+            prev,
+            prev_codesmith_home,
+            _lock: lock,
+        }
     }
 
     #[tokio::test]
