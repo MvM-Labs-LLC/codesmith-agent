@@ -62,6 +62,29 @@ fn make_shared_shell_manager(workspace: std::path::PathBuf) -> SharedShellManage
     )))
 }
 
+/// Wait for the manager's job list to satisfy `predicate`, or panic after
+/// 10 s. For wherever a test must not act before a job exists.
+async fn wait_for_jobs(
+    shell_manager: &SharedShellManager,
+    predicate: impl Fn(&[ShellJobSnapshot]) -> bool,
+) -> Vec<ShellJobSnapshot> {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        let jobs = shell_manager
+            .lock()
+            .expect("shell manager lock")
+            .list_jobs();
+        if predicate(&jobs) {
+            return jobs;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "the shell job never started: {jobs:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
 /// Minimal [`SandboxBackend`] stub for approval-path tests that only need
 /// `context.sandbox_backend` to be `Some` — `exec` is never called.
 /// (The real `OpenSandboxBackend` lives in the CLI binary's `sandbox`
@@ -1084,8 +1107,11 @@ async fn dropped_foreground_wait_kills_its_job() {
         .await
     });
 
-    // Let the wait reach its poll loop, then drop it as a cancelled caller does.
-    tokio::time::sleep(Duration::from_millis(300)).await;
+    // The job must exist first. Its kill-on-drop guard is armed one
+    // scheduler step after the job is listed — when the spawn hop comes back
+    // to the wait — so yield once more, then drop it as a cancelled caller does.
+    wait_for_jobs(&shell_manager, |jobs| !jobs.is_empty()).await;
+    tokio::time::sleep(Duration::from_millis(100)).await;
     wait.abort();
     assert!(wait.await.is_err(), "the wait was dropped, not completed");
 
@@ -1159,7 +1185,10 @@ async fn test_exec_shell_foreground_can_move_to_background() {
             .expect("execute")
     });
 
-    tokio::time::sleep(Duration::from_millis(150)).await;
+    // The foreground mark is set in the same manager hop as the spawn,
+    // strictly after the wait's clear of any stale detach request: once a
+    // foreground job is listed, a request is not wiped by that clear.
+    wait_for_jobs(&shell_manager, |jobs| jobs.iter().any(|job| job.foreground)).await;
     shell_manager
         .lock()
         .expect("shell manager lock")
