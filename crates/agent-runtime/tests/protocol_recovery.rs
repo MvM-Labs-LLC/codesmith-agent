@@ -15,7 +15,9 @@
 //! still strip it and emit a status notice), not silently turned into tool
 //! execution. Asserted on the code rather than on source text: the
 //! closing-marker list staying as long as the start-marker list (in
-//! `engine::streaming::split_marker_tests`, next to the private constants).
+//! `engine::streaming::split_marker_tests`, next to the private constants) and
+//! the notice that accompanies suppressed text (the reducer tests in
+//! `engine::turn::stream`).
 //!
 //! These tests live in `codesmith-agent-runtime` because the engine body (and
 //! the scrubbing markers/constants it asserts on) moved here from `codesmith-tui`.
@@ -98,18 +100,6 @@ fn engine_keeps_known_fake_wrapper_end_markers() {
              across engine/mod.rs and engine/* submodules."
         );
     }
-}
-
-#[test]
-fn engine_emits_compact_fake_wrapper_notice() {
-    assert!(
-        any_engine_source_contains("FAKE_WRAPPER_NOTICE"),
-        "no engine source file references the protocol-recovery notice constant"
-    );
-    assert!(
-        any_engine_source_contains("API tool channel"),
-        "the protocol-recovery notice should mention the API tool channel"
-    );
 }
 
 #[test]
