@@ -637,6 +637,14 @@ fn main() {
 
     #[test]
     fn tsx_uses_tsx_grammar() {
+        // The grammar selection itself: a symbol list shows the outcome,
+        // not which grammar produced it.
+        let tsx = grammar_for(Path::new("app.tsx"), Language::TypeScript);
+        assert_ne!(
+            tsx,
+            grammar_for(Path::new("app.ts"), Language::TypeScript),
+            "a .tsx file must not be parsed with the plain TypeScript grammar"
+        );
         let source = "\nexport function App() {\n  return <div>hi</div>;\n}\n";
         let ex = extract(source, "app.tsx");
         assert_eq!(names(&ex), ["App"]);
