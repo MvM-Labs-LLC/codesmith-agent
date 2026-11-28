@@ -409,9 +409,15 @@ mod tests {
 
     #[test]
     fn missing_translation_falls_back_to_english() {
+        // The English strings themselves, not `english(id)` once more: only
+        // a literal makes "falls back to English" a claim about the text.
         assert_eq!(
             fallback_translation(None, MessageId::SettingsTitle),
-            english(MessageId::SettingsTitle)
+            "Settings:"
+        );
+        assert_eq!(
+            fallback_translation(None, MessageId::SettingsConfigFile),
+            "Config file:"
         );
     }
 
