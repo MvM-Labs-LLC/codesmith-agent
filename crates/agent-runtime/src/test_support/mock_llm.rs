@@ -21,6 +21,9 @@
 //!
 //! # Example
 //!
+//! Illustrative only — the request and the stream draining are elided — so
+//! the block is neither compiled nor run:
+//!
 //! ```ignore
 //! use codesmith_agent::llm_client::LlmClient;
 //! use codesmith_agent_runtime::test_support::mock_llm::{MockLlmClient, canned};
