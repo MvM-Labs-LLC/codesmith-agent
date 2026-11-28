@@ -8997,17 +8997,22 @@ mod pr_prompt_tests {
 
     #[test]
     fn format_pr_prompt_truncates_oversize_diff_at_a_codepoint_boundary() {
-        // 300 KiB of `X` bytes with a multibyte char near the cap.
-        let mut diff = "X".repeat(190 * 1024);
+        // 190 KiB + 1 one-byte `X`s, then 4-byte rockets: the 200 KiB cap
+        // (byte 204 800) falls inside rocket 2 559, so the cut has to back
+        // up to the codepoint boundary before it — a plain slice at the cap
+        // panics.
+        let mut diff = "X".repeat(190 * 1024 + 1);
         diff.push_str(&"🚀".repeat(5_000));
         let prompt = format_pr_prompt(1, &sample_pr(), &diff);
         assert!(prompt.contains("[…diff truncated"));
         assert!(prompt.contains("at 200 KiB"));
-        // Ensure we didn't slice mid-codepoint — the result still
-        // round-trips as valid UTF-8 (it's a String, so this is by
-        // construction; the test pins behaviour against silent panics
-        // if the cut logic regresses).
-        assert!(prompt.is_ascii() || prompt.contains('🚀'));
+        // Rockets 0..=2558 are whole in the kept run (the cut is byte
+        // 204 797); the one the cap lands inside is dropped with the rest.
+        assert_eq!(
+            prompt.matches('🚀').count(),
+            2_559,
+            "the cut keeps the whole rockets before the cap"
+        );
     }
 
     #[test]
