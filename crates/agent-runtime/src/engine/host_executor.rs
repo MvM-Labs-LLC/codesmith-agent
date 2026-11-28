@@ -12343,15 +12343,26 @@ mod tests {
         )
     }
 
-    /// Construct a disabled `CapacityGateProbe` (`enabled: false` — the default).
+    /// Construct a disabled `CapacityGateProbe`: [`capacity_gate_probe`]'s
+    /// config with `enabled: false`, so the flag alone is what keeps the slots
+    /// empty. With the default config the pre-request snapshot of a one-step
+    /// text turn is Low risk (prior 3.8): the controller would decide nothing
+    /// even if `enabled` were ignored.
     fn disabled_capacity_gate_probe(
         model: &str,
         turn_index: u64,
         working_set: Arc<Mutex<WorkingSet>>,
     ) -> CapacityGateProbe {
+        let mut model_priors = HashMap::new();
+        model_priors.insert("fallback_default".to_string(), 0.1);
         CapacityGateProbe::new(
             Arc::new(Mutex::new(crate::capacity::CapacityController::new(
-                crate::capacity::CapacityControllerConfig::default(),
+                crate::capacity::CapacityControllerConfig {
+                    enabled: false,
+                    min_turns_before_guardrail: 0,
+                    model_priors,
+                    ..Default::default()
+                },
             ))),
             model.to_string(),
             crate::config_types::effective_context_window(ApiProvider::Deepseek, model, None),
@@ -13072,6 +13083,9 @@ mod tests {
             .expect("run");
         assert_eq!(reason, StopReason::NoToolCalls);
         // Disabled controller → observe returns None → no decision, no slot.
+        // The probe's config would decide at this seam if `enabled` were
+        // ignored (`gate_a_pre_request_observes_and_decides`), so an empty
+        // slot is the flag's doing.
         assert!(executor.take_pending_capacity_decision().is_none());
     }
 
@@ -13629,17 +13643,26 @@ mod tests {
     }
 
     /// §E slice 3b: a disabled `CapacityGateProbe` (`enabled: false`) never
-    /// observes → seam-4 never fires → no `[verification replay]` note and the
-    /// replay-outcome slot stays `None` (no spurious state work post-`run`).
+    /// observes → no seam fires → no capacity decision, no `[verification
+    /// replay]` note, and the replay-outcome slot stays `None` (no spurious
+    /// state work post-`run`). The transcript carries a successful read-only
+    /// call, so a replay candidate exists; a controller that ignored `enabled`
+    /// decides at seam 1 with this config (see `gate_a_disabled_is_noop`),
+    /// which is what the decision slot catches.
     #[tokio::test]
     async fn verify_with_tool_replay_disabled_is_noop() {
+        let tmp = tempdir().expect("tempdir");
+        let mut registry = ToolRegistry::new(ToolContext::new(tmp.path().to_path_buf()));
+        registry.register(Arc::new(EchoSpec));
+        let tools = Arc::new(registry.to_framework_tool_set());
+
         let mut sess = fresh_session();
         let working_set = Arc::clone(&sess.working_set);
         let mut history = SessionChatHistory::new(&mut sess);
         let callback: Arc<dyn Callback> = Arc::new(codesmith_agent::callback::NoopCallback);
         let executor = HostAgentExecutor::new(
-            Arc::new(MockLlm::new(vec![end_call()])),
-            Arc::new(ToolSet::new()),
+            Arc::new(MockLlm::new(vec![echo_call(), end_call()])),
+            tools,
             callback,
             AgentExecutorConfig::default(),
             None,
@@ -13662,6 +13685,7 @@ mod tests {
             .await
             .expect("run");
         assert_eq!(reason, StopReason::NoToolCalls);
+        assert!(executor.take_pending_capacity_decision().is_none());
         assert!(executor.take_pending_replay_outcome().is_none());
         let has_note = history.messages().iter().any(|m| {
             m.content.iter().any(|b| {
