@@ -2444,10 +2444,32 @@ mod tests {
             .expect("click on an allowed host");
     }
 
+    /// The error text cannot tell the two policy checks apart; the seed
+    /// request can. Known limitation: on a host whose `NO_PROXY` covers
+    /// duckduckgo.com the request would bypass the listener and stay unseen.
     #[tokio::test]
     async fn image_query_policy_deny_fails_before_the_seed_request() {
         let _lock = lock_web_run_tests();
         reset_web_run_state();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind the recording proxy");
+        // The env mutex serializes env mutation across the test binary; every
+        // other holder acquires it only briefly (no blocking), so holding the
+        // guard across this await cannot deadlock.
+        let _guard = codesmith_agent_runtime::test_support::lock_test_env();
+        let _https_proxy = codesmith_agent_runtime::test_support::EnvVarGuard::set(
+            "HTTPS_PROXY",
+            format!("http://{}", listener.local_addr().expect("proxy address")),
+        );
+        let (reached_tx, mut reached_rx) = tokio::sync::mpsc::unbounded_channel::<()>();
+        tokio::spawn(async move {
+            while let Ok((connection, _)) = listener.accept().await {
+                // Record it, then hang up: a client that came here fails fast.
+                let _ = reached_tx.send(());
+                drop(connection);
+            }
+        });
         use codesmith_agent_runtime::network_policy::{
             Decision, NetworkPolicy, NetworkPolicyDecider,
         };
@@ -2466,6 +2488,15 @@ mod tests {
             .execute(json!({"image_query": [{"q": "rust logo"}]}), &ctx)
             .await
             .expect_err("duckduckgo.com is denied");
+        // A request would have reached the listener before `execute` returned;
+        // the bound only covers the accept task being polled.
+        let reached_network = tokio::time::timeout(Duration::from_millis(500), reached_rx.recv())
+            .await
+            .is_ok();
+        assert!(
+            !reached_network,
+            "the seed request left before the policy check"
+        );
         assert!(format!("{err}").contains("blocked by network policy"));
     }
 }
