@@ -931,6 +931,9 @@ DeepSeek V4 前缀缓存使得 token 标签很重要。这些数量是分开维�
   `CODESMITH_SANDBOX_API_KEY`。参见 [SANDBOX_cn.md](SANDBOX_cn.md)。
 - `managed_config_path`（字符串，可选）：在用户/环境配置之后加载的托管配置文件。
 - `requirements_path`（字符串，可选）：用于强制限定允许的审批/沙箱值的 requirements 文件。
+  这里显式配置、但文件不存在的路径会让启动失败并报 `requirements file not found: …`
+  （`managed_config_path` 报 `managed config file not found: …`）：显式配置的文件不会被静默跳过。
+  内置默认路径不存在时不强制任何限制。
 - `max_subagents`（整数，可选）：默认为 `10`，并钳制在 `1..=20`。
 - `stream_idle_timeout_secs`（整数，可选，默认 `120`）：流式空闲
   看门狗——两个连续流事件之间允许的最大静默秒数，超时即判定流已

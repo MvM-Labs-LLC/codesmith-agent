@@ -1031,6 +1031,9 @@ and the capacity controller remains disabled unless configured.
   `CODESMITH_SANDBOX_API_KEY`. See [SANDBOX.md](SANDBOX.md).
 - `managed_config_path` (string, optional): managed config file loaded after user/env config.
 - `requirements_path` (string, optional): requirements file used to enforce allowed approval/sandbox values.
+  A path set here that names no file fails startup with `requirements file not found: …`
+  (`managed config file not found: …` for `managed_config_path`): a configured file is
+  never silently skipped. The built-in default being absent enforces nothing.
 - `max_subagents` (int, optional): defaults to `10` and is clamped to `1..=20`.
 - `stream_idle_timeout_secs` (int, optional, default `120`): streaming idle
   watchdog — the maximum silence between two consecutive stream events
