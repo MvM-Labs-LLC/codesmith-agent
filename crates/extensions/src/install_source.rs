@@ -994,20 +994,26 @@ mod source_impl_tests {
 
     #[test]
     fn git_source_fetch_invalid_url_is_install_error() {
-        // Best-effort: git clone of an invalid host fails (no network also fails).
-        // Either way → ExtensionError::Install. Skipped if `git` not on PATH.
-        if std::process::Command::new("git")
-            .arg("--version")
-            .output()
-            .is_err()
-        {
-            eprintln!("git not on PATH; skipping");
-            return;
-        }
-        let dir = tempfile::tempdir().unwrap();
-        let s = GitSource::new("https://install-test-invalid-host.invalid/none.git", None);
-        let r = s.fetch(dir.path());
-        assert!(matches!(r, Err(ExtensionError::Install(_))), "got {r:?}");
+        // A local directory that is no repository: `git clone` refuses it
+        // without a resolver query or a socket. The message pins the clone
+        // arm — a `git` that fails to spawn says `spawn git`.
+        assert!(
+            std::process::Command::new("git")
+                .arg("--version")
+                .output()
+                .is_ok(),
+            "git-backed test needs git on PATH"
+        );
+        let not_a_repo = tempfile::tempdir().unwrap();
+        let s = GitSource::new(not_a_repo.path().to_string_lossy().to_string(), None);
+        let dest = tempfile::tempdir().unwrap();
+        let msg = match s.fetch(dest.path()) {
+            Err(ExtensionError::Install(msg)) => msg,
+            other => {
+                panic!("git clone of a non-repository must be an Install error, got {other:?}")
+            }
+        };
+        assert!(msg.contains("git clone"), "got {msg:?}");
     }
 
     #[test]
