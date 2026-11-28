@@ -3766,30 +3766,42 @@ mod tests {
         // `/./` component, and mkdir("…/.codesmith/.") fails with ENOENT
         // there while the parent chain is still being created — every
         // state store broke on a first-run home with no ~/.codesmith yet.
-        use tempfile::TempDir;
+        // Steered through `CODESMITH_HOME`, which every platform honours:
+        // `$HOME` reaches `dirs::home_dir()` on Unix only, so a
+        // HOME-redirected run created the real profile's `.codesmith` on
+        // Windows and then failed.
         let _lock = env_lock();
-        let dir = TempDir::new().unwrap();
-        let home_prev = env::var_os("HOME");
-        let codesmith_home_prev = env::var_os("CODESMITH_HOME");
-        // Safety: test-only environment mutation guarded by a module mutex.
-        unsafe {
-            env::set_var("HOME", dir.path());
-            env::remove_var("CODESMITH_HOME");
-        }
+        let dir = tempfile::TempDir::new().unwrap();
+        // Not yet existing: the fresh-home shape, root included.
+        let fresh = dir.path().join(CODESMITH_APP_DIR);
+        let _scoped = ScopedEnvVars::set(&[(
+            "CODESMITH_HOME",
+            fresh.to_str().expect("temp path is UTF-8"),
+        )]);
+
         let state = ensure_state_dir(".").expect("root creatable on a fresh home");
-        assert!(state.starts_with(dir.path()));
-        assert!(dir.path().join(".codesmith").is_dir());
-        // Safety: restore under the same lock.
-        unsafe {
-            match home_prev {
-                Some(prev) => env::set_var("HOME", prev),
-                None => env::remove_var("HOME"),
-            }
-            match codesmith_home_prev {
-                Some(prev) => env::set_var("CODESMITH_HOME", prev),
-                None => env::remove_var("CODESMITH_HOME"),
-            }
-        }
+        assert_eq!(state, fresh);
+        assert!(state.is_dir());
+    }
+
+    /// The `$HOME/.codesmith` fallback arm. Unix-only by nature: Windows
+    /// resolves the profile folder through the OS, not the environment.
+    #[cfg(unix)]
+    #[test]
+    fn codesmith_home_falls_back_to_home_env() {
+        let _lock = env_lock();
+        let dir = tempfile::TempDir::new().unwrap();
+        let _scoped = ScopedEnvVars::set(&[
+            ("HOME", dir.path().to_str().expect("temp path is UTF-8")),
+            // Blank reads as unset.
+            ("CODESMITH_HOME", ""),
+        ]);
+
+        let fresh = dir.path().join(CODESMITH_APP_DIR);
+        assert_eq!(codesmith_home().unwrap(), fresh);
+        let state = ensure_state_dir(".").expect("root creatable on a fresh home");
+        assert_eq!(state, fresh);
+        assert!(state.is_dir());
     }
 
     #[test]
