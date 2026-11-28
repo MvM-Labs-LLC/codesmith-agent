@@ -1878,11 +1878,6 @@ fn transport_kind(config: &McpServerConfig) -> Result<McpTransportKind> {
     McpTransportKind::parse(config.transport.as_deref())
 }
 
-#[cfg(test)]
-fn is_legacy_sse_transport(config: &McpServerConfig) -> bool {
-    transport_kind(config).is_ok_and(McpTransportKind::is_sse)
-}
-
 fn validate_mcp_transport(transport: Option<&str>) -> Result<()> {
     McpTransportKind::parse(transport).map(|_| ())
 }
@@ -5928,24 +5923,89 @@ mod tests {
         assert!(!response_id_matches(Some(&serde_json::json!("2")), "1"));
     }
 
-    #[test]
-    fn legacy_sse_transport_requires_explicit_config() {
+    /// Dispatch follows `transport`, never the URL path: a `/sse` URL with
+    /// no explicit transport opens Streamable HTTP, whose `initialize` is a
+    /// POST to the URL. Legacy SSE would only hold its GET open, waiting for
+    /// an endpoint event this fixture never sends.
+    #[tokio::test]
+    #[allow(clippy::await_holding_lock)] // env guard intentionally spans the awaits
+    async fn legacy_sse_transport_requires_explicit_config() {
+        use tokio::io::AsyncWriteExt;
+        use tokio::net::TcpListener;
+
+        let _env = crate::test_support::lock_test_env();
+        // The client honours the proxy variables: the loopback request must
+        // go direct whatever the shell exports.
+        let _https = crate::test_support::EnvVarGuard::set("HTTPS_PROXY", "");
+        let _http = crate::test_support::EnvVarGuard::set("HTTP_PROXY", "");
+
+        let _lock = lock_mcp_loopback_tests().await;
+
+        // The resolver production dispatch reads…
         let mut server = test_server_config();
         server.url = Some("https://example.com/mcp/abc/sse".to_string());
-
-        assert!(
-            !is_legacy_sse_transport(&server),
+        assert_eq!(
+            transport_kind(&server).unwrap(),
+            McpTransportKind::StreamableHttp,
             "/sse paths must not force legacy SSE without an explicit transport override"
         );
-
         server.transport = Some("sse".to_string());
-        assert!(is_legacy_sse_transport(&server));
-
+        assert!(transport_kind(&server).unwrap().is_sse());
         server.transport = Some("SSE".to_string());
-        assert!(is_legacy_sse_transport(&server));
-
+        assert!(transport_kind(&server).unwrap().is_sse());
         server.transport = Some("http".to_string());
-        assert!(!is_legacy_sse_transport(&server));
+        assert_eq!(
+            transport_kind(&server).unwrap(),
+            McpTransportKind::StreamableHttp
+        );
+
+        // …and the dispatch itself, on the wire.
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let server_seen = Arc::clone(&seen);
+        let server = tokio::spawn(async move {
+            let reply = b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+            loop {
+                let Ok((mut socket, _)) = listener.accept().await else {
+                    break;
+                };
+                let Ok(request) = read_http_request(&mut socket).await else {
+                    continue;
+                };
+                server_seen
+                    .lock()
+                    .unwrap()
+                    .push(request.lines().next().unwrap_or_default().to_string());
+                let _ = socket.write_all(reply).await;
+            }
+        });
+
+        let mut config = test_server_config();
+        config.url = Some(format!("http://{addr}/mcp/abc/sse"));
+        config.transport = None;
+        // The handshake cannot complete against these replies; the dispatch
+        // is on the wire well inside the bound.
+        let _ = tokio::time::timeout(
+            Duration::from_secs(5),
+            McpConnection::connect_with_policy(
+                "legacy".to_string(),
+                config,
+                &McpTimeouts::default(),
+                None,
+            ),
+        )
+        .await;
+        server.abort();
+
+        let requests = seen.lock().unwrap();
+        assert!(
+            requests
+                .iter()
+                .any(|line| line.starts_with("POST /mcp/abc/sse ")),
+            "a /sse URL without a transport must open Streamable HTTP, not legacy SSE; \
+             requests seen: {requests:?}"
+        );
     }
 
     #[test]
