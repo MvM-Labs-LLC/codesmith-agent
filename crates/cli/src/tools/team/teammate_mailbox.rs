@@ -806,9 +806,14 @@ mod tests {
         create_team_file(&make_team_file("mb-read")).expect("team");
 
         write_to_mailbox("worker1", "mb-read", make_message("leader", "msg1")).expect("write");
+        write_to_mailbox("worker1", "mb-read", make_message("leader", "msg2")).expect("write");
         mark_messages_as_read("worker1", "mb-read").expect("mark read");
 
+        // Read history is still consulted (the shutdown-approval binding
+        // check), so marking flags every message and drops none: `all` over
+        // an emptied inbox is true as well.
         let msgs = read_mailbox("worker1", "mb-read").expect("read");
+        assert_eq!(msgs.len(), 2, "marking read must not drop messages");
         assert!(msgs.iter().all(|m| m.read));
     }
 
