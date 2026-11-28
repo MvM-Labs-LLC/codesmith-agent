@@ -705,6 +705,8 @@ mod tests {
         assert_eq!(output.overall_assessment, "ok");
     }
 
+    /// Past the unwrap limit the raw text is kept: the two older assertions
+    /// held for an unwrapped parse too, so a removed limit used to pass.
     #[test]
     fn review_output_rejects_deeply_nested_encoding() {
         let mut raw = serde_json::json!({"summary": "s"}).to_string();
@@ -712,8 +714,20 @@ mod tests {
             raw = serde_json::to_string(&raw).expect("encode string");
         }
         let output = ReviewOutput::from_str(&raw);
+        assert_ne!(
+            output.summary, "s",
+            "ten nested encodings must not be unwrapped to the inner object"
+        );
         assert!(output.issues.is_empty());
-        assert!(!output.summary.contains("\"summary\""));
+        assert!(
+            output.overall_assessment.is_empty(),
+            "fallback output carries no assessment"
+        );
+        assert!(
+            output.summary.contains("...[truncated]"),
+            "fallback keeps the raw text: {}",
+            output.summary
+        );
     }
 
     #[test]
