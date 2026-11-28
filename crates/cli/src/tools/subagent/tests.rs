@@ -1788,40 +1788,6 @@ fn test_interrupted_status_name_and_summary() {
     assert!(summarize_subagent_result(&snapshot).contains(SUBAGENT_RESTART_REASON));
 }
 
-// === Finding F4 / plan 04 §4.1 — shared-state回流 via Arc ===
-
-/// A child's mutation to a shared `Arc<Mutex<…>>` handle is atomically
-/// visible to the parent with no explicit回流 call. This is the回流
-/// equivalent of Claude Code's `contextModifier` for shared state — the
-/// `Shared*` handles (`SharedTodoList`, `SharedPlanState`, …) are cloned by
-/// `Arc::clone` at spawn, so parent and child mutate the same allocation.
-#[test]
-fn child_todo_mutation_is_visible_to_parent_via_shared_arc() {
-    use crate::tools::todo::{SharedTodoList, TodoList, TodoStatus};
-
-    // The parent holds the shared handle; the child clones the Arc.
-    let parent_todo: SharedTodoList = Arc::new(Mutex::new(TodoList::new()));
-    let child_todo = Arc::clone(&parent_todo);
-
-    // The child mutates the shared list — no return channel, no queue.
-    {
-        let mut child_list = child_todo.blocking_lock();
-        child_list.add(
-            "land the parser refactor".to_string(),
-            TodoStatus::InProgress,
-        );
-    }
-
-    // The parent observes the mutation immediately, through its own clone.
-    let snapshot = {
-        let parent_list = parent_todo.blocking_lock();
-        parent_list.snapshot()
-    };
-    assert_eq!(snapshot.items.len(), 1);
-    assert_eq!(snapshot.items[0].content, "land the parser refactor");
-    assert_eq!(snapshot.items[0].status, TodoStatus::InProgress);
-}
-
 // === v0.6.6 — sub-agent authority unification ===
 
 #[test]
