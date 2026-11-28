@@ -305,8 +305,11 @@ impl ShellDispatcher {
 
         #[cfg(not(windows))]
         {
-            // 1. $SHELL environment variable (Unix)
-            if let Ok(shell) = std::env::var("SHELL") {
+            // 1. $SHELL environment variable (Unix). A blank value counts
+            // as unset: it would otherwise become the program name itself.
+            if let Ok(shell) = std::env::var("SHELL")
+                && !shell.trim().is_empty()
+            {
                 let lower = shell.to_lowercase();
                 if lower.contains("bash") {
                     return ShellKind::Bash;
@@ -429,6 +432,45 @@ mod tests {
         let kind = global_dispatcher().kind();
         assert!(!kind.binary().is_empty(), "detected {kind:?}");
         assert!(!kind.command_flag().is_empty(), "detected {kind:?}");
+    }
+
+    /// A blank `$SHELL` counts as unset: it used to become the program
+    /// name itself, and every shell spawn failed on the empty name.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_blank_shell_variable_falls_back_to_the_default_shell() {
+        let _env = crate::test_support::lock_test_env();
+        let previous = std::env::var_os("SHELL");
+        let set = |value: Option<&str>| unsafe {
+            // SAFETY: under the crate's test env lock; restored below.
+            match value {
+                Some(value) => std::env::set_var("SHELL", value),
+                None => std::env::remove_var("SHELL"),
+            }
+        };
+
+        let kinds = ["", "   "].map(|blank| {
+            set(Some(blank));
+            ShellDispatcher::detect_shell()
+        });
+        // SAFETY: under the crate's test env lock.
+        unsafe {
+            match previous.as_deref() {
+                Some(value) => std::env::set_var("SHELL", value),
+                None => std::env::remove_var("SHELL"),
+            }
+        }
+
+        for kind in kinds {
+            assert!(
+                !matches!(&kind, ShellKind::Custom { binary, .. } if binary.trim().is_empty()),
+                "a blank $SHELL became the program name: {kind:?}"
+            );
+            assert!(
+                !kind.binary().is_empty(),
+                "the detected kind must be able to spawn: {kind:?}"
+            );
+        }
     }
 
     #[test]
