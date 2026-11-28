@@ -4585,7 +4585,10 @@ async fn external_provider_respects_capacity_limit() {
     let gate = Arc::new(tokio::sync::Notify::new());
     let provider = Arc::new(MockExternalProvider::completed("held", 0).gated(gate.clone()));
     let mut runtime = stub_runtime();
-    runtime.manager = new_shared_subagent_manager(std::env::temp_dir(), 1);
+    // Its own workspace: the shared manager persists `subagents.v1.json`
+    // under it, and the system temp dir is everyone's.
+    let tmp = tempdir().expect("tempdir");
+    runtime.manager = new_shared_subagent_manager(tmp.path().to_path_buf(), 1);
     let mut runtime = runtime.background_runtime();
     runtime.external_provider = Some(provider.clone());
     let manager_handle = runtime.manager.clone();
