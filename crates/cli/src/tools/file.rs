@@ -1660,24 +1660,37 @@ mod tests {
         codesmith_agent::policy::clear_published_policies();
     }
 
+    /// The fixture is the tool-impls crate's committed one — the cli crate
+    /// has none, so the old path here returned before any assertion on
+    /// every machine. A missing fixture fails now, and a host with no OCR
+    /// backend asserts the refusal instead of passing silently.
     #[tokio::test]
     async fn read_file_ocr_extracts_text_from_image_when_backend_exists() {
-        if !crate::tools::image_ocr::ocr_available() {
-            return;
-        }
         let fixture = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .join("tests/fixtures/ocr_hello.png");
-        if !fixture.exists() {
-            return;
-        }
+            .join("../tool-impls/tests/fixtures/ocr_hello.png");
+        assert!(
+            fixture.exists(),
+            "ocr fixture missing: {}",
+            fixture.display()
+        );
         let tmp = tempdir().expect("tempdir");
         fs::copy(&fixture, tmp.path().join("ocr_hello.png")).expect("copy fixture");
         let ctx = ToolContext::new(tmp.path().to_path_buf());
+        let read = ReadFileTool.execute(json!({"path": "ocr_hello.png"}), &ctx);
 
-        let result = ReadFileTool
-            .execute(json!({"path": "ocr_hello.png"}), &ctx)
-            .await
-            .expect("read image through OCR");
+        if !crate::tools::image_ocr::ocr_available() {
+            // No OCR backend on this host (a CI image without tesseract):
+            // the image read is refused with the install hint — never an
+            // empty or garbled success.
+            let err = read.await.expect_err("no OCR backend, no image read");
+            assert!(
+                err.to_string().contains("no local OCR backend"),
+                "the refusal names the remedy: {err}"
+            );
+            return;
+        }
+
+        let result = read.await.expect("read image through OCR");
 
         assert!(result.success);
         assert!(result.content.contains("<image_ocr"));
