@@ -178,19 +178,18 @@ mod tests {
         }
     }
 
-    fn temp_context() -> Arc<ToolContext> {
+    /// The context and its tempdir guard: the caller keeps the guard alive,
+    /// so the workspace outlives the spec under test AND the directory is
+    /// removed with the test instead of leaking.
+    fn temp_context() -> (tempfile::TempDir, Arc<ToolContext>) {
         let tmp = tempdir().expect("tempdir");
         let ctx = Arc::new(ToolContext::new(tmp.path().to_path_buf()));
-        // Leak the guard so the workspace directory outlives this helper —
-        // dropping `TempDir` deletes it, leaving `workspace` dangling for any
-        // filesystem-touching spec under test.
-        Box::leak(Box::new(tmp));
-        ctx
+        (tmp, ctx)
     }
 
     #[tokio::test]
     async fn adapter_forwards_metadata_and_delegates_run() {
-        let ctx = temp_context();
+        let (_tmp, ctx) = temp_context();
         let workspace_stamp = ctx.workspace.display().to_string();
         let adapter = ToolSpecAdapter::new(Arc::new(EchoSpec), ctx);
 
@@ -223,7 +222,7 @@ mod tests {
 
     #[tokio::test]
     async fn adapter_registers_in_toolset_as_dyn_tool() {
-        let ctx = temp_context();
+        let (_tmp, ctx) = temp_context();
         let mut set = ToolSet::new();
         set.register(Arc::new(ToolSpecAdapter::new(Arc::new(EchoSpec), ctx)));
 
@@ -354,7 +353,7 @@ mod tests {
 
     #[tokio::test]
     async fn executor_drives_toolspec_through_adapter() {
-        let ctx = temp_context();
+        let (_tmp, ctx) = temp_context();
         let workspace_stamp = ctx.workspace.display().to_string();
 
         let mut tools = ToolSet::new();
