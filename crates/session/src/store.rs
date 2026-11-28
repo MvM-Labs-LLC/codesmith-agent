@@ -2373,13 +2373,16 @@ mod tests {
 
     /// Regression for #337: metadata extraction skips the (potentially
     /// huge) `messages` array — it must succeed even when the messages
-    /// array is megabytes long, and it must NOT confuse a `"metadata"`
-    /// substring inside a message body for the real top-level key.
+    /// array is megabytes long. The `"metadata"` string inside the message
+    /// body sits after the metadata object, where the scan never reads it;
+    /// a decoy ahead of the key is pinned by the test below.
     #[test]
     fn extract_top_level_metadata_skips_huge_messages_array() {
-        // Build a session JSON with a large `messages` payload that
-        // contains the literal string `"metadata"` in a user message —
-        // a naive `find("\"metadata\"")` would mis-target this.
+        // A large `messages` payload with the literal string `"metadata"`
+        // in a user message. `SavedSession` writes `metadata` before
+        // `messages` and the scan returns at the metadata object's closing
+        // brace, so it never reads this far: what is pinned here is that
+        // extraction needs only the prefix, not that the decoy is skipped.
         let big_text = format!(
             r#"this message references "metadata" inside it, repeated:{}"#,
             "x".repeat(20_000)
@@ -2409,6 +2412,34 @@ mod tests {
         assert_eq!(extracted.title, "Real Session");
         assert_eq!(extracted.message_count, 12);
         assert_eq!(extracted.total_tokens, 4096);
+    }
+
+    /// A `"metadata"` string VALUE ahead of the real key — a note, a tag —
+    /// is a candidate the scan must step over, not a reason to give up:
+    /// the scanner used to return `None` on any candidate not followed by
+    /// a colon, which made a valid metadata block later in the file
+    /// unfindable.
+    #[test]
+    fn extract_top_level_metadata_skips_a_metadata_string_value_before_the_key() {
+        let json = r#"{
+            "schema_version": 1,
+            "note": "metadata",
+            "metadata": {
+                "id": "abc-123",
+                "title": "Real Session",
+                "created_at": "2026-01-01T00:00:00Z",
+                "updated_at": "2026-01-02T00:00:00Z",
+                "message_count": 12,
+                "total_tokens": 4096,
+                "model": "deepseek-v4-flash",
+                "workspace": "/tmp"
+            },
+            "messages": []
+        }"#;
+
+        let extracted = extract_top_level_metadata(json.as_bytes())
+            .expect("a metadata string value before the key is stepped over");
+        assert_eq!(extracted.id, "abc-123");
     }
 
     #[test]
