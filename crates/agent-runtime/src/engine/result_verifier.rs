@@ -997,17 +997,49 @@ mod tests {
 
     #[test]
     fn build_claims_do_not_replay_test_commands_and_vice_versa() {
-        let msgs = [assistant_tool_use(
+        // A transcript holding only a build command: a test claim skips it,
+        // a build claim replays it.
+        let build_only = [assistant_tool_use(
             "t1",
             "exec_shell",
             json!({"command": "cargo build"}),
         )];
-        assert!(find_verification_command(&msgs, ClaimKind::Test).is_none());
+        assert!(
+            find_verification_command(&build_only, ClaimKind::Test).is_none(),
+            "a test claim must not replay a build command"
+        );
         assert_eq!(
-            find_verification_command(&msgs, ClaimKind::Build)
+            find_verification_command(&build_only, ClaimKind::Build)
                 .expect("build command found")
                 .tool_use_id,
             "t1"
+        );
+        // And vice versa — a transcript holding only a test command: a build
+        // claim skips it, a test claim replays it.
+        let test_only = [assistant_tool_use(
+            "t2",
+            "exec_shell",
+            json!({"command": "cargo test"}),
+        )];
+        assert!(
+            find_verification_command(&test_only, ClaimKind::Build).is_none(),
+            "a build claim must not replay a test command"
+        );
+        assert_eq!(
+            find_verification_command(&test_only, ClaimKind::Test)
+                .expect("test command found")
+                .tool_use_id,
+            "t2"
+        );
+        // The other test-command shape: a `run_tests` call is test-only too.
+        let run_tests = [assistant_tool_use(
+            "t3",
+            "run_tests",
+            json!({"args": "--lib"}),
+        )];
+        assert!(
+            find_verification_command(&run_tests, ClaimKind::Build).is_none(),
+            "a build claim must not replay a run_tests call"
         );
     }
 
