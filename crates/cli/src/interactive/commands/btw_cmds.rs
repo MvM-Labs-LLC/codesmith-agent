@@ -172,12 +172,16 @@ mod tests {
         // other tests retarget `CODESMITH_HOME` under the env lock, so this
         // reader holds it too or the full-suite parallel run races.
         let _guard = lock_test_env();
-        // Resolvable on any machine with a home directory; the command says
-        // so out loud when it is not.
-        if let Some(path) = record_path() {
-            assert!(path.ends_with("side-questions.jsonl"));
-            assert!(path.to_string_lossy().contains(".codesmith"));
-        }
+        // Pinned to a scratch home: the assertion holds whatever the shell
+        // exported, and an unresolvable path fails instead of passing
+        // without asserting anything.
+        let home = tempfile::tempdir().expect("tempdir");
+        let _env =
+            codesmith_agent_runtime::test_support::EnvVarGuard::set("CODESMITH_HOME", home.path());
+        assert_eq!(
+            record_path(),
+            Some(home.path().join("side-questions.jsonl"))
+        );
     }
 
     #[test]
