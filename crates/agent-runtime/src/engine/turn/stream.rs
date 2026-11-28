@@ -226,8 +226,9 @@ enum BlockBuild {
 /// NOTE (CORE parity): once any fragment was buffered, an unparseable
 /// buffer yields `Value::Null` — the `start_input` / empty-object
 /// fallbacks do NOT apply (the partial-tool-input test relies on this
-/// shape). `Null` input is non-executable; the turn loop routes it to
-/// feedback rather than executing a zero-arg call.
+/// shape). A `Null` input is executed the legacy way (the tool runs with
+/// no fields) unless the turn was output-limit truncated — then the
+/// truncation gate refuses it before dispatch (P0-2).
 /// Extracted so both [`finalize_blocks`] (at stream end) and the early-start
 /// spawn (at `ContentBlockStop`, mid-stream) finalize identically.
 fn finalize_tool_input(input_buf: &str, start_input: &serde_json::Value) -> serde_json::Value {

@@ -210,9 +210,11 @@ pub(crate) fn approval_intent_summary(content: &[ContentBlock]) -> Option<String
 
 impl HostAgentExecutor {
     /// Per-tool approval gate (seam 3). Returns `Ok(None)` to proceed with
-    /// execution (the tool doesn't require approval, no approval channel was
-    /// supplied, or the user approved) or `Err(denial_message)` to skip the
-    /// tool and feed back a `permission_denied` error so the model can react
+    /// execution (the tool doesn't require approval, or the user approved) or
+    /// `Err(denial_message)` to skip the tool and feed back a
+    /// `permission_denied` error so the model can react (a tool that requires
+    /// approval with no channel attached is denied this way, fail-closed —
+    /// it is never run unapproved)
     /// (mirrors `handle_deepseek_turn`'s per-tool approval flow,
     /// `handle_deepseek_turn`). `Ok(Some(policy))` is an approved one-shot
     /// sandbox escalation: the caller must re-dispatch the tool through
