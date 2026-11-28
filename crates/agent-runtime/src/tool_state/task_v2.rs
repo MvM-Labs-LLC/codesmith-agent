@@ -1136,8 +1136,29 @@ mod tests {
 
         mgr.soft_delete_task(&id2).unwrap();
 
+        // `soft_delete_task` removes the record file, so on its own it cannot
+        // show the status filter: a `deleted` record still on disk — written
+        // by a build that marked the record instead of unlinking it — must
+        // not be listed either.
+        let dead = mgr
+            .create_task(
+                "Marked".into(),
+                "desc".into(),
+                None,
+                Some(TaskV2Status::Deleted),
+                None,
+                vec![],
+                vec![],
+                None,
+            )
+            .unwrap();
+        assert!(
+            mgr.task_file(&dead).unwrap().exists(),
+            "the deleted record is on disk: only the filter can leave it out"
+        );
+
         let tasks = mgr.list_tasks().unwrap();
-        assert_eq!(tasks.len(), 1);
+        assert_eq!(tasks.len(), 1, "only the visible task is listed");
         assert_eq!(tasks[0].subject, "Visible");
     }
 
