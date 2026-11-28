@@ -830,9 +830,12 @@ mod tests {
         );
     }
 
-    /// The workspace comparison survives a symlinked path (macOS `/var` →
-    /// `/private/var`): a session saved via the canonical path is found
-    /// when queried via the symlinked path, and vice versa.
+    /// The workspace comparison survives a symlinked path: a session saved
+    /// via one spelling is found when queried via another. The symlink is
+    /// made here — leaning on the platform's spelling of its temp dir left
+    /// this test returning without an assertion wherever that is a real
+    /// directory (Linux `/tmp`).
+    #[cfg(unix)]
     #[tokio::test]
     async fn workspace_match_ignores_symlink_spelling() {
         let home = HomeGuard::new();
@@ -843,21 +846,25 @@ mod tests {
             ws.path(),
             &[("user", "symlink probe content")],
         );
+        let links = TempDir::new().expect("link dir");
+        let linked = links.path().join("ws");
+        std::os::unix::fs::symlink(ws.path(), &linked).expect("symlink");
+        let canonical = std::fs::canonicalize(&linked).expect("canonical");
+        assert_ne!(canonical, linked, "the query path is behind a symlink");
+        assert_eq!(
+            canonical,
+            std::fs::canonicalize(ws.path()).expect("canonical workspace"),
+            "and resolves to the workspace"
+        );
 
-        // `canonicalize` resolves the tempdir symlink chain on macOS.
-        let canonical = std::fs::canonicalize(ws.path()).expect("canonical");
-        if canonical == ws.path() {
-            // No symlink in play on this platform — the comparison already
-            // agrees by equality; nothing extra to pin.
-            return;
-        }
         let tool = SessionSearchTool;
         let result = tool
-            .execute(json!({"query": "symlink probe"}), &ctx_for(&canonical))
+            .execute(json!({"query": "symlink probe"}), &ctx_for(&linked))
             .await
             .expect("search runs");
         let payload = payload_of(&result);
         assert_eq!(payload["sessions_in_workspace"], 1, "{payload}");
+        assert_eq!(payload["skipped_other_workspace"], 0, "{payload}");
         assert!(!payload["hits"].as_array().expect("hits").is_empty());
     }
 
