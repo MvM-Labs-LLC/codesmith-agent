@@ -1053,11 +1053,11 @@ web_search = false
         std::fs::create_dir_all(&user).unwrap();
         std::fs::write(user.join("mine.toml"), "approval_policy = \"never\"\n").unwrap();
         let catalog = PresetCatalog::load_from(Some(&user), None);
+        // The fixture sets one dial, so the warning it must not produce
+        // reads `sets approval_policy` — the two-dial needle above could
+        // never match it. Assert that nothing warns at all.
         assert!(
-            !catalog
-                .warnings
-                .iter()
-                .any(|w| w.contains("approval_policy/sandbox_mode")),
+            catalog.warnings.is_empty(),
             "user preset must not warn: {:?}",
             catalog.warnings
         );
