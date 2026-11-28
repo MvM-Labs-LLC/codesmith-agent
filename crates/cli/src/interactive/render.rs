@@ -3627,31 +3627,62 @@ mod tests {
         assert!(plain.contains("plan_never_written"), "{plain}");
     }
 
-    /// [`with_home`] for async tests: the redirect has to be in place across
-    /// the await, and `tokio::runtime::Handle::block_on` inside a tokio test
-    /// would panic.
+    /// Redirect the home directories into `home` for `future`: `HOME` and
+    /// `USERPROFILE`, and `CODESMITH_HOME` — which outranks them for the
+    /// session store, the inbox journal and the plan directory, so without
+    /// it an exported override sent these tests' writes (and the orphan
+    /// harvest's deletes) to the real home. The redirect has to be in place
+    /// across the await, and `tokio::runtime::Handle::block_on` inside a
+    /// tokio test would panic. Callers hold the env lock, which is what
+    /// makes the guards' restore safe.
     async fn with_home_async<T>(
         home: &std::path::Path,
         future: impl std::future::Future<Output = T>,
     ) -> T {
-        let prev_home = std::env::var_os("HOME");
-        let prev_userprofile = std::env::var_os("USERPROFILE");
-        unsafe {
-            std::env::set_var("HOME", home);
-            std::env::set_var("USERPROFILE", home);
-        }
-        let result = future.await;
-        unsafe {
-            match prev_home {
-                Some(value) => std::env::set_var("HOME", value),
-                None => std::env::remove_var("HOME"),
-            }
-            match prev_userprofile {
-                Some(value) => std::env::set_var("USERPROFILE", value),
-                None => std::env::remove_var("USERPROFILE"),
-            }
-        }
-        result
+        use codesmith_agent_runtime::test_support::EnvVarGuard;
+
+        let _home = EnvVarGuard::set("HOME", home);
+        let _userprofile = EnvVarGuard::set("USERPROFILE", home);
+        let _smith_home = EnvVarGuard::set("CODESMITH_HOME", home.join(".codesmith"));
+        future.await
+    }
+
+    /// `with_home_async` has to cover every variable the session store, the
+    /// inbox journal and the plan directory resolve through: with
+    /// `CODESMITH_HOME` exported, a redirect of `HOME` alone left them on
+    /// the real home.
+    #[tokio::test]
+    async fn with_home_async_redirects_the_codesmith_home_too() {
+        let _lock = codesmith_agent_runtime::test_support::lock_test_env();
+        let tmp = tempfile::TempDir::new().unwrap();
+        let home = tmp.path().join("home");
+        std::fs::create_dir_all(&home).unwrap();
+        // The override a developer may have exported.
+        let _exported = codesmith_agent_runtime::test_support::EnvVarGuard::set(
+            "CODESMITH_HOME",
+            tmp.path().join("real"),
+        );
+        let scratch = home.join(".codesmith");
+
+        let store = with_home_async(&home, async {
+            codesmith_session::store::FileSessionStore::default_location().expect("manager")
+        })
+        .await;
+        assert_eq!(
+            store.sessions_dir(),
+            scratch.join("sessions").as_path(),
+            "the session store follows the scratch home"
+        );
+        let plans = with_home_async(&home, async {
+            codesmith_tool_impls::tools::plan_file::plans_dir().expect("plans dir")
+        })
+        .await;
+        assert_eq!(plans, scratch.join("plans"), "so do the plan files");
+        // The override is restored with the rest.
+        assert_eq!(
+            std::env::var_os("CODESMITH_HOME"),
+            Some(tmp.path().join("real").into_os_string())
+        );
     }
 
     /// ANSI-stripping for assertions on rendered blocks.
