@@ -77,7 +77,9 @@ use codesmith_app_server::{
     AppServerOptions, run as run_app_server, run_stdio as run_app_server_stdio,
 };
 use codesmith_config::{ConfigStore, ProviderKind};
-use codesmith_execpolicy::{AskForApproval, ExecPolicyContext, ExecPolicyEngine};
+use codesmith_execpolicy::{
+    AskForApproval, ExecPolicyContext, ExecPolicyDecision, ExecPolicyEngine,
+};
 use codesmith_mcp::{McpServerDefinition, run_stdio_server};
 use codesmith_secrets::Secrets;
 use codesmith_state::{StateStore, ThreadListFilters};
@@ -1221,12 +1223,23 @@ pub(crate) fn run_thread_command(command: ThreadCommand) -> Result<()> {
 }
 
 pub(crate) fn run_sandbox_check(command: String, ask: ApprovalModeArg) -> Result<()> {
+    let decision = sandbox_check_decision(&command, ask)?;
+    println!(
+        "note: decision computed with the built-in default policy (user exec rules not loaded)"
+    );
+    println!("{}", serde_json::to_string_pretty(&decision)?);
+    Ok(())
+}
+
+/// The verdict `sandbox check` reports for `command` under the built-in
+/// default policy.
+fn sandbox_check_decision(command: &str, ask: ApprovalModeArg) -> Result<ExecPolicyDecision> {
     // The same default denied-prefix set the app-server tool channel builds
     // its engine with (`default_denied_exec_prefixes` there) — the old
     // single hardcoded `rm -rf` pattern printed verdicts the real runtime
     // would deny or gate, actively misleading for a diagnostics command.
     // Known limitation: user-configured exec rules are not loaded here;
-    // the note below says so.
+    // the note in `run_sandbox_check` says so.
     let denied_prefixes = [
         "rm -rf /",
         "rm -rf /*",
@@ -1243,19 +1256,14 @@ pub(crate) fn run_sandbox_check(command: String, ask: ApprovalModeArg) -> Result
     .to_vec();
     let engine = ExecPolicyEngine::new(Vec::new(), denied_prefixes);
     let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
-    let decision = engine.check(ExecPolicyContext {
-        command: &command,
+    engine.check(ExecPolicyContext {
+        command,
         cwd: &cwd.display().to_string(),
         tool: Some("exec_shell"),
         path: None,
         ask_for_approval: ask.into(),
         sandbox_mode: Some("workspace-write"),
-    })?;
-    println!(
-        "note: decision computed with the built-in default policy (user exec rules not loaded)"
-    );
-    println!("{}", serde_json::to_string_pretty(&decision)?);
-    Ok(())
+    })
 }
 
 pub(crate) fn run_app_server_command(args: AppServerArgs) -> Result<()> {
@@ -2895,11 +2903,30 @@ mod tests {
     }
 
     #[test]
-    fn sandbox_check_verdicts_cover_benign_and_catastrophic_commands() {
-        run_sandbox_check("echo harmless".to_string(), ApprovalModeArg::OnRequest)
-            .expect("benign command reports a decision");
-        run_sandbox_check("rm -rf /".to_string(), ApprovalModeArg::Never)
-            .expect("catastrophic command reports a denial, not a panic");
+    fn sandbox_check_denies_a_catastrophic_command_by_its_prefix() {
+        // The verdict, not just "a decision": the denied-prefix rule is what
+        // refuses it. Under `Never` every untrusted command is forbidden, so
+        // `allow` alone could not tell this path from the generic one.
+        let decision = sandbox_check_decision("rm -rf /", ApprovalModeArg::Never)
+            .expect("a verdict for a catastrophic command");
+        assert!(!decision.allow);
+        assert_eq!(decision.matched_rule.as_deref(), Some("rm -rf /"));
+        assert!(
+            decision.reason().contains("denied prefix rule"),
+            "{}",
+            decision.reason()
+        );
+    }
+
+    #[test]
+    fn sandbox_check_gates_an_untrusted_command_on_request() {
+        // Nothing trusted matches it and the policy is on-request: allowed,
+        // gated, and no rule to name.
+        let decision = sandbox_check_decision("echo harmless", ApprovalModeArg::OnRequest)
+            .expect("a verdict for a benign command");
+        assert!(decision.allow);
+        assert!(decision.requires_approval);
+        assert_eq!(decision.matched_rule, None);
     }
 
     #[test]
