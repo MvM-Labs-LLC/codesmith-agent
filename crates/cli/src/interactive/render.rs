@@ -4051,9 +4051,9 @@ mod tests {
         assert!(state.queued_messages.is_empty(), "both delivered");
         let mut steered = Vec::new();
         while let Ok(steer) = mock.rx_steer.try_recv() {
-            steered.push(steer);
+            steered.push(steer.text);
         }
-        assert_eq!(steered.len(), 2, "steers arrive in typed order");
+        assert_eq!(steered, ["first", "second"], "steers arrive in typed order");
 
         // Nothing queued: a no-op flush.
         flush_queue_into_turn(&mut state, &mut view, &engine).await;
