@@ -364,26 +364,34 @@ mod tests {
         assert!(kv.get("k").is_some());
     }
 
+    /// The data-loss guard: a store whose first read failed for another
+    /// reason than `NotFound` refuses every later persist, even once the
+    /// path is readable again — its map was built from a read that never
+    /// succeeded. The read is failed with a directory at the path rather
+    /// than mode bits: mode `0o000` does not stop root (a root container
+    /// ran the old body as a green no-op), and a directory fails on every
+    /// platform, so the test asserts everywhere.
     #[test]
     fn unreadable_file_refuses_destructive_persist() {
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let dir = TempDir::new().unwrap();
-            let path = dir.path().join("global-x.json");
-            std::fs::write(&path, r#"{"keep":1}"#).unwrap();
-            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o000)).unwrap();
-            // Root (some CI) reads through mode 0 — the guard is
-            // unobservable there, so skip rather than fail.
-            if std::fs::read_to_string(&path).is_ok() {
-                return;
-            }
-            let kv = ModKvStore::new(path.clone());
-            kv.set("new", json!(2));
-            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
-            let on_disk = std::fs::read_to_string(&path).expect("original file still present");
-            assert_eq!(on_disk, r#"{"keep":1}"#);
-        }
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("global-x.json");
+        std::fs::create_dir(&path).unwrap();
+        assert!(
+            std::fs::read_to_string(&path).is_err_and(|e| e.kind() != std::io::ErrorKind::NotFound),
+            "precondition: a directory at the KV path must fail its read"
+        );
+        let kv = ModKvStore::new(path.clone());
+        assert!(
+            kv.get("keep").is_none(),
+            "an unreadable file reads as empty"
+        );
+        // The blocker clears and the real file is back, readable.
+        std::fs::remove_dir(&path).unwrap();
+        std::fs::write(&path, r#"{"keep":1}"#).unwrap();
+        kv.set("new", json!(2));
+        assert_eq!(kv.get("new"), Some(json!(2)), "the write is live in memory");
+        let on_disk = std::fs::read_to_string(&path).expect("original file still present");
+        assert_eq!(on_disk, r#"{"keep":1}"#);
     }
 
     #[test]
