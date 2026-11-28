@@ -849,6 +849,45 @@ mod tests {
         );
     }
 
+    /// The protected-subpath loop on a real directory (the other mount
+    /// tests use a cwd that does not exist, so they compile none): an
+    /// existing protected file inside the writable root is re-mounted `:ro`
+    /// AFTER its root — docker applies binds in order, a later deeper mount
+    /// shadows — and a missing one gets no mount at all.
+    #[test]
+    fn workspace_write_remounts_existing_protected_subpaths_read_only() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        std::fs::write(tmp.path().join("AGENTS.md"), "guidance").expect("write");
+        let root = tmp.path().canonicalize().expect("canonical root");
+        let req = request(
+            workspace_write(),
+            "true",
+            root.to_str().expect("utf-8 root"),
+        );
+        let args = build_run_args(None, "ubuntu:24.04", "e", Some("t"), &req);
+        let root_display = root.display();
+        let writable_root = format!("{root_display}:{root_display}:rw");
+        let protected = format!("{root_display}/AGENTS.md:{root_display}/AGENTS.md:ro");
+        let list = mounts(&args);
+        let root_at = list
+            .iter()
+            .position(|mount| *mount == writable_root)
+            .expect("the workspace is the writable root");
+        let protected_at = list
+            .iter()
+            .position(|mount| *mount == protected)
+            .unwrap_or_else(|| panic!("protected file re-mounted read-only: {list:?}"));
+        assert!(
+            protected_at > root_at,
+            "the read-only mount must shadow the writable root: {list:?}"
+        );
+        assert_eq!(
+            list.len(),
+            2,
+            "exactly the root and the one existing protected file: {list:?}"
+        );
+    }
+
     #[test]
     fn read_only_mounts_workspace_ro_without_network_flag_duplication() {
         let req = request(SandboxPolicy::ReadOnly, "ls", "/work/proj");

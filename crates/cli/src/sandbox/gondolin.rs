@@ -615,10 +615,31 @@ mod tests {
         }
     }
 
+    /// A real directory: a protected subpath only becomes a `:ro` mount
+    /// when it exists on disk, so a cwd that is never created (the old
+    /// `/w/p`) compiles none — the loop under `get_writable_roots` went
+    /// unobserved, and deleting it left the test green.
     #[test]
     fn workspace_write_compiles_to_rw_mounts_with_ro_subpaths() {
-        let spec = compile_session_spec(&request(workspace_write(), "cargo build", "/w/p"));
-        assert!(spec.mounts.contains(&"/w/p:/w/p".to_string()));
+        let tmp = tempfile::tempdir().expect("tempdir");
+        std::fs::write(tmp.path().join("AGENTS.md"), "guidance").expect("write");
+        let root = tmp.path().canonicalize().expect("canonical root");
+        let cwd = root.to_str().expect("utf-8 root");
+        let spec = compile_session_spec(&request(workspace_write(), "cargo build", cwd));
+        let display = root.display();
+        assert!(
+            spec.mounts.contains(&format!("{display}:{display}")),
+            "the workspace itself is writable: {:?}",
+            spec.mounts
+        );
+        assert!(
+            spec.mounts
+                .contains(&format!("{display}/AGENTS.md:{display}/AGENTS.md:ro")),
+            "a protected file inside the writable root is re-mounted read-only: {:?}",
+            spec.mounts
+        );
+        // Nothing else exists on disk, so nothing else is mounted.
+        assert_eq!(spec.mounts.len(), 2, "{:?}", spec.mounts);
         assert!(spec.allow_hosts.is_empty(), "network off by default");
     }
 
