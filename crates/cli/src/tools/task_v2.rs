@@ -681,10 +681,16 @@ mod tests {
     /// `TaskV2Manager` persists under `codesmith_home()/tasks/{list_id}` —
     /// redirect `CODESMITH_HOME` into a scratch dir so no test touches the
     /// real user state. The env lock serializes env-mutating tests.
+    ///
+    /// Field order is load-bearing (fields drop in declaration order): the
+    /// env guard drops first and restores `CODESMITH_HOME` while the lock is
+    /// still held and the dir still exists; the lock goes last. Released
+    /// ahead of the guard, it let the next env-locking test start against a
+    /// deleted dir and lose its own `CODESMITH_HOME` to the late restore.
     struct ScratchEnv {
+        _home_guard: EnvVarGuard,
         _home: tempfile::TempDir,
         _lock: std::sync::MutexGuard<'static, ()>,
-        _home_guard: EnvVarGuard,
     }
 
     fn scratch_env() -> ScratchEnv {
@@ -694,9 +700,9 @@ mod tests {
         std::fs::create_dir_all(&codesmith_home).expect("create codesmith home");
         let home_guard = EnvVarGuard::set("CODESMITH_HOME", &codesmith_home);
         ScratchEnv {
+            _home_guard: home_guard,
             _home: home,
             _lock: lock,
-            _home_guard: home_guard,
         }
     }
 
