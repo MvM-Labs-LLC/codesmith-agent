@@ -589,7 +589,8 @@ pub(crate) fn event_to_dynamic(event: &ExtensionEvent) -> Dynamic {
             ("agent_calls", Dynamic::from(i64::from(e.agent_calls))),
         ],
         // `ExtensionEvent` is `#[non_exhaustive]` — wildcard required; the
-        // kind round-trip test keeps the explicit arms in lockstep.
+        // per-kind table (`event_payload_keys_cover_every_kind`) keeps the
+        // explicit arms in lockstep.
         _ => vec![],
     };
     entries.insert(0, ("kind", Dynamic::from(kind)));
@@ -3964,48 +3965,279 @@ mod tests {
         assert_eq!(kv.get("resolved"), Some(serde_json::json!("fallback")));
     }
 
+    /// One sample event per `ExtensionEventKind` with the payload keys —
+    /// beside `kind` — that its explicit `event_to_dynamic` arm produces.
+    /// An arm that goes missing falls to the wildcard and keeps `kind`
+    /// alone. Known limitation: the nine payload-less kinds list no keys,
+    /// so their arm and the wildcard are indistinguishable (same payload).
+    type KindSample = (ExtensionEventKind, ExtensionEvent, &'static [&'static str]);
+
+    fn every_kind_sample() -> [KindSample; 32] {
+        use codesmith_agent::extension::{
+            AfterProviderResponseEvent, AgentStartEvent, AssistantStreamEvent,
+            BeforeProviderHeadersEvent, BeforeProviderRequestEvent, InputEvent, ProviderFailure,
+            ProviderRequestErrorEvent, ResultVerifiedEvent, RetryPlan, SessionBeforeCompactEvent,
+            SessionCompactEvent, SessionReason, ToolCallEvent, ToolExecutionUpdateEvent,
+            ToolResultEvent, TrustReason, TurnEndReason, TurnStoppingEvent, WorkflowAgentEndEvent,
+            WorkflowAgentStartEvent, WorkflowEndEvent, WorkflowLogEvent,
+        };
+        [
+            (
+                ExtensionEventKind::ProjectTrust,
+                ExtensionEvent::ProjectTrust {
+                    reason: TrustReason::FirstLoad,
+                },
+                &["reason"],
+            ),
+            (
+                ExtensionEventKind::SessionStart,
+                ExtensionEvent::SessionStart {
+                    reason: SessionReason::Startup,
+                },
+                &["reason"],
+            ),
+            (
+                ExtensionEventKind::Input,
+                ExtensionEvent::Input(InputEvent { text: "hi".into() }),
+                &["text"],
+            ),
+            (
+                ExtensionEventKind::BeforeAgentStart,
+                ExtensionEvent::BeforeAgentStart(AgentStartEvent {
+                    system_prompt: None,
+                    inject_message: None,
+                }),
+                &["system_prompt", "inject_message"],
+            ),
+            (
+                ExtensionEventKind::AgentStart,
+                ExtensionEvent::AgentStart,
+                &[],
+            ),
+            (
+                ExtensionEventKind::TurnStart,
+                ExtensionEvent::TurnStart {
+                    turn_id: "t1".into(),
+                },
+                &["turn_id"],
+            ),
+            (
+                ExtensionEventKind::BeforeProviderHeaders,
+                ExtensionEvent::BeforeProviderHeaders(BeforeProviderHeadersEvent {
+                    headers: serde_json::json!({}),
+                }),
+                &["headers"],
+            ),
+            (
+                ExtensionEventKind::BeforeProviderRequest,
+                ExtensionEvent::BeforeProviderRequest(BeforeProviderRequestEvent {
+                    messages: serde_json::json!([]),
+                }),
+                &["messages"],
+            ),
+            (
+                ExtensionEventKind::AfterProviderResponse,
+                ExtensionEvent::AfterProviderResponse(AfterProviderResponseEvent {
+                    response: serde_json::json!({}),
+                }),
+                &["response"],
+            ),
+            (
+                ExtensionEventKind::ProviderRequestError,
+                ExtensionEvent::ProviderRequestError(ProviderRequestErrorEvent {
+                    failure: ProviderFailure {
+                        category: "transient".into(),
+                        message: "boom".into(),
+                    },
+                    attempt: 1,
+                    plan: RetryPlan::Retry { delay_ms: 10 },
+                }),
+                &["failure", "attempt", "plan"],
+            ),
+            (
+                ExtensionEventKind::TurnStopping,
+                ExtensionEvent::TurnStopping(TurnStoppingEvent {
+                    reason: TurnEndReason::NoToolCalls,
+                }),
+                &["reason"],
+            ),
+            (
+                ExtensionEventKind::ToolExecutionStart,
+                ExtensionEvent::ToolExecutionStart,
+                &[],
+            ),
+            (
+                ExtensionEventKind::AssistantStream,
+                ExtensionEvent::AssistantStream(AssistantStreamEvent {
+                    text: "chunk".into(),
+                }),
+                &["text"],
+            ),
+            (
+                ExtensionEventKind::ToolCall,
+                ExtensionEvent::ToolCall(ToolCallEvent {
+                    id: "c1".into(),
+                    name: "exec_shell".into(),
+                    input: serde_json::json!({"command": "ls"}),
+                }),
+                &["id", "name", "input"],
+            ),
+            (
+                ExtensionEventKind::ToolExecutionUpdate,
+                ExtensionEvent::ToolExecutionUpdate(ToolExecutionUpdateEvent {
+                    id: "c1".into(),
+                    name: "exec_shell".into(),
+                    message: "running".into(),
+                }),
+                &["id", "name", "message"],
+            ),
+            (
+                ExtensionEventKind::ToolResult,
+                ExtensionEvent::ToolResult(ToolResultEvent {
+                    id: "c1".into(),
+                    name: "exec_shell".into(),
+                    result: Ok(ToolResult::success("ok")),
+                }),
+                &["content", "success", "is_error", "canonical", "id", "name"],
+            ),
+            (
+                ExtensionEventKind::ToolExecutionEnd,
+                ExtensionEvent::ToolExecutionEnd,
+                &[],
+            ),
+            (
+                ExtensionEventKind::TurnEnd,
+                ExtensionEvent::TurnEnd {
+                    turn_id: "t1".into(),
+                    reason: TurnEndReason::MaxSteps,
+                    steps: 1,
+                    tool_calls: 0,
+                    usage: codesmith_agent::models::Usage::default(),
+                },
+                &["turn_id", "reason", "steps", "tool_calls", "usage"],
+            ),
+            (ExtensionEventKind::AgentEnd, ExtensionEvent::AgentEnd, &[]),
+            (
+                ExtensionEventKind::AgentSettled,
+                ExtensionEvent::AgentSettled,
+                &[],
+            ),
+            (
+                ExtensionEventKind::SessionBeforeSwitch,
+                ExtensionEvent::SessionBeforeSwitch,
+                &[],
+            ),
+            (
+                ExtensionEventKind::SessionBeforeFork,
+                ExtensionEvent::SessionBeforeFork,
+                &[],
+            ),
+            (
+                ExtensionEventKind::SessionShutdown,
+                ExtensionEvent::SessionShutdown,
+                &[],
+            ),
+            (
+                ExtensionEventKind::SessionBeforeCompact,
+                ExtensionEvent::SessionBeforeCompact(SessionBeforeCompactEvent {
+                    current_tokens: 10,
+                    threshold: 5,
+                    pinned_hints: vec![],
+                }),
+                &["current_tokens", "threshold", "pinned_hints"],
+            ),
+            (
+                ExtensionEventKind::SessionCompact,
+                ExtensionEvent::SessionCompact(SessionCompactEvent {
+                    summary: "s".into(),
+                    kept_messages: 2,
+                }),
+                &["summary", "kept_messages"],
+            ),
+            (
+                ExtensionEventKind::ResultVerified,
+                ExtensionEvent::ResultVerified(ResultVerifiedEvent {
+                    verdict: "pass".into(),
+                    claim: "it works".into(),
+                    command: None,
+                    exit_code: None,
+                }),
+                &["verdict", "claim", "command", "exit_code"],
+            ),
+            (
+                ExtensionEventKind::ToolsChange,
+                ExtensionEvent::ToolsChange {
+                    added: vec!["read_file".to_string()],
+                    removed: vec![],
+                },
+                &["added", "removed"],
+            ),
+            (
+                ExtensionEventKind::WorkflowStart,
+                ExtensionEvent::WorkflowStart,
+                &[],
+            ),
+            (
+                ExtensionEventKind::WorkflowLog,
+                ExtensionEvent::WorkflowLog(WorkflowLogEvent {
+                    message: "m".into(),
+                }),
+                &["message"],
+            ),
+            (
+                ExtensionEventKind::WorkflowAgentStart,
+                ExtensionEvent::WorkflowAgentStart(WorkflowAgentStartEvent {
+                    objective: "o".into(),
+                }),
+                &["objective"],
+            ),
+            (
+                ExtensionEventKind::WorkflowAgentEnd,
+                ExtensionEvent::WorkflowAgentEnd(WorkflowAgentEndEvent {
+                    status: "done".into(),
+                    steps: 1,
+                }),
+                &["status", "steps"],
+            ),
+            (
+                ExtensionEventKind::WorkflowEnd,
+                ExtensionEvent::WorkflowEnd(WorkflowEndEvent {
+                    status: "done".into(),
+                    error: None,
+                    agent_calls: 1,
+                }),
+                &["status", "error", "agent_calls"],
+            ),
+        ]
+    }
+
     #[test]
     fn event_kind_name_round_trips() {
-        let kinds = [
-            ExtensionEventKind::ProjectTrust,
-            ExtensionEventKind::SessionStart,
-            ExtensionEventKind::Input,
-            ExtensionEventKind::BeforeAgentStart,
-            ExtensionEventKind::AgentStart,
-            ExtensionEventKind::TurnStart,
-            ExtensionEventKind::BeforeProviderHeaders,
-            ExtensionEventKind::BeforeProviderRequest,
-            ExtensionEventKind::AfterProviderResponse,
-            ExtensionEventKind::ToolExecutionStart,
-            ExtensionEventKind::AssistantStream,
-            ExtensionEventKind::ToolCall,
-            ExtensionEventKind::ToolExecutionUpdate,
-            ExtensionEventKind::ToolResult,
-            ExtensionEventKind::ToolExecutionEnd,
-            ExtensionEventKind::TurnEnd,
-            ExtensionEventKind::AgentEnd,
-            ExtensionEventKind::AgentSettled,
-            ExtensionEventKind::SessionBeforeSwitch,
-            ExtensionEventKind::SessionBeforeFork,
-            ExtensionEventKind::SessionShutdown,
-            ExtensionEventKind::SessionBeforeCompact,
-            ExtensionEventKind::SessionCompact,
-            ExtensionEventKind::ResultVerified,
-            ExtensionEventKind::ToolsChange,
-            ExtensionEventKind::ProviderRequestError,
-            ExtensionEventKind::TurnStopping,
-            ExtensionEventKind::WorkflowStart,
-            ExtensionEventKind::WorkflowLog,
-            ExtensionEventKind::WorkflowAgentStart,
-            ExtensionEventKind::WorkflowAgentEnd,
-            ExtensionEventKind::WorkflowEnd,
-        ];
-        assert_eq!(kinds.len(), 32);
-        for kind in kinds {
+        for (kind, _, _) in every_kind_sample() {
             let name = event_name_from_kind(kind);
             assert_eq!(event_kind_from_name(name), Some(kind), "round-trip {name}");
         }
         assert_eq!(event_kind_from_name("bogus"), None);
+    }
+
+    /// The payload half of the same table: each kind's sample maps to
+    /// `kind` plus exactly the keys of its explicit arm, so a kind that
+    /// falls to the wildcard is caught here, not inferred from a comment.
+    #[test]
+    fn event_payload_keys_cover_every_kind() {
+        for (kind, event, payload_keys) in every_kind_sample() {
+            assert_eq!(event.kind(), kind);
+            let map = event_to_dynamic(&event)
+                .try_cast::<rhai::Map>()
+                .expect("payload map");
+            let mut keys: Vec<&str> = map.keys().map(|k| k.as_str()).collect();
+            keys.sort();
+            let mut expected: Vec<&str> = std::iter::once("kind")
+                .chain(payload_keys.iter().copied())
+                .collect();
+            expected.sort();
+            assert_eq!(keys, expected, "{}", event_name_from_kind(kind));
+        }
     }
 
     #[test]
