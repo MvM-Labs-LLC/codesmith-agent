@@ -391,11 +391,12 @@ mod tests {
             "the trust entry is persisted for later sessions"
         );
 
-        // A bad argument is a usage print, not a trust change.
+        // A bad argument is a usage print, not a trust change: the record
+        // itself is unchanged, whatever path the refusal might have taken.
         add_dir(&state, "").await.expect("still Ok");
-        let untouched = tempfile::tempdir().expect("tempdir");
-        assert!(
-            !WorkspaceTrust::load_for(&ws_canon).permits(untouched.path()),
+        assert_eq!(
+            WorkspaceTrust::load_for(&ws_canon).paths(),
+            std::slice::from_ref(&extra_canon),
             "nothing new was trusted by the failed call"
         );
     }
