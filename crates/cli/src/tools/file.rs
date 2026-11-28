@@ -2159,36 +2159,76 @@ mod tests {
     fn read_pdf_via_pdf_extract_respects_pages_window() {
         let tmp = tempdir().expect("tempdir");
         let path = three_page_pdf(tmp.path());
-        let single = read_pdf_via_pdf_extract(&path, Some((1, 1))).expect("single page");
-        let two = read_pdf_via_pdf_extract(&path, Some((1, 2))).expect("two pages");
-        assert!(single.success);
-        assert!(two.success);
-        // A two-page slice must be at least as long as the one-page slice
-        // (most documents have non-trivial body text past page 1).
-        assert!(
-            two.content.len() >= single.content.len(),
-            "expected pages 1-2 ({} bytes) >= page 1 ({} bytes)",
-            two.content.len(),
-            single.content.len()
+        let whole = read_pdf_via_pdf_extract(&path, None).expect("whole document");
+        let single = read_pdf_via_pdf_extract(&path, Some((2, 2))).expect("page 2");
+        let two = read_pdf_via_pdf_extract(&path, Some((1, 2))).expect("pages 1-2");
+        let beyond = read_pdf_via_pdf_extract(&path, Some((9, 9))).expect("past the end");
+        // The window crops in both directions, by page. The old
+        // `two.len() >= single.len()` held for an extractor that ignored
+        // the window and returned the whole document every time.
+        assert_eq!(pages_in(&whole.content), [1, 2, 3], "{}", whole.content);
+        assert_eq!(
+            pages_in(&single.content),
+            [2],
+            "pages=\"2\": {}",
+            single.content
         );
-        // Page 1's marker lives on page 1 — must survive the window crop.
-        assert!(single.content.contains("PAGE ONE"), "{}", single.content);
+        assert_eq!(pages_in(&two.content), [1, 2], "pages 1-2: {}", two.content);
+        assert!(
+            single.content.len() < two.content.len() && two.content.len() < whole.content.len(),
+            "a wider window is more text: {} < {} < {}",
+            single.content.len(),
+            two.content.len(),
+            whole.content.len()
+        );
+        // A window past the last page is empty, never the whole document.
+        assert!(
+            pages_in(&beyond.content).is_empty(),
+            "an out-of-range window yields nothing: {:?}",
+            beyond.content
+        );
     }
 
     #[tokio::test]
     async fn read_file_pdf_path_uses_pdf_extract_by_default() {
+        // The env lock behind `_config` is held across the awaits below.
+        #![allow(clippy::await_holding_lock)]
+        // No settings.toml: `prefer_external_pdftotext` is its compiled
+        // default whatever the developer's real config says.
+        let _config = scoped_config(None);
         // The fixture is generated inside the workspace: this exercises the
         // full ReadFileTool::execute → is_pdf → read_pdf dispatch on the
-        // bundled extractor (no pdftotext required on the test host).
+        // bundled extractor (no pdftotext required on the test host), and
+        // the `pages` argument reaching the extractor.
         let tmp = tempdir().expect("tempdir");
         three_page_pdf(tmp.path());
         let ctx = ToolContext::new(tmp.path().to_path_buf());
         let result = ReadFileTool
-            .execute(json!({"path": "three_pages.pdf", "pages": "1"}), &ctx)
+            .execute(json!({"path": "three_pages.pdf", "pages": "2"}), &ctx)
             .await
             .expect("execute");
         assert!(result.success);
-        assert_eq!(pages_in(&result.content), [1], "{}", result.content);
+        assert_eq!(pages_in(&result.content), [2], "{}", result.content);
+
+        // Which extractor answered. Both routes return the same text for a
+        // parseable PDF, so the route is told apart on a stub neither can
+        // parse: each fails in its own words, and with the setting at its
+        // default the failure must be the bundled extractor's — on a host
+        // with poppler too.
+        fs::write(tmp.path().join("stub.pdf"), b"%PDF-1.7\n%%EOF").expect("stub");
+        let err = ReadFileTool
+            .execute(json!({"path": "stub.pdf"}), &ctx)
+            .await
+            .expect_err("an unparseable PDF fails the read");
+        let msg = err.to_string();
+        assert!(
+            msg.contains("pdf-extract failed on"),
+            "the bundled extractor must answer by default: {msg}"
+        );
+        assert!(
+            !msg.contains("pdftotext failed (exit") && !msg.contains("binary_unavailable"),
+            "not the Poppler route: {msg}"
+        );
     }
 
     /// A throwaway config dir for `CODESMITH_CONFIG_PATH`, held with the
