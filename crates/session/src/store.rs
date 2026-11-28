@@ -2605,19 +2605,27 @@ mod tests {
 
     #[test]
     fn prune_sessions_older_than_skips_checkpoint_directory() {
-        // The checkpoint subsystem owns `<sessions>/checkpoints/` —
-        // prune must not walk into it. The list_sessions iterator
-        // already filters to top-level `*.json` files (skipping
-        // sub-directories), so this test pins that behaviour.
+        // The checkpoint subsystem owns `<sessions>/checkpoints/` — prune
+        // must not walk into it. The checkpoint is a genuinely stale
+        // record, as a crash-recovery checkpoint of an old session would
+        // be: a prune that reached it would take it, and one that listed
+        // it would count it. (An unparseable file proved nothing —
+        // listing drops it before prune compares any age.)
         let tmp = tempdir().expect("tempdir");
         let sessions_dir = tmp.path().join("sessions");
         let manager = FileSessionStore::new(sessions_dir.clone()).expect("new");
-        let checkpoint_dir = sessions_dir.join("checkpoints");
-        fs::create_dir_all(&checkpoint_dir).expect("mkdir checkpoints");
-        // Drop a stale-looking JSON inside the checkpoint dir; prune
-        // should leave it alone.
-        let checkpoint_file = checkpoint_dir.join("latest.json");
-        fs::write(&checkpoint_file, "{}").expect("write checkpoint");
+        let checkpoint_file = sessions_dir.join("checkpoints").join("latest.json");
+        let mut checkpoint = create_saved_session(
+            &[make_test_message("user", "crash")],
+            "m",
+            tmp.path(),
+            0,
+            None,
+        );
+        checkpoint.metadata.updated_at = Utc::now() - chrono::Duration::days(60);
+        manager
+            .save_checkpoint(&checkpoint)
+            .expect("save checkpoint");
 
         write_session_with_updated_at(&manager, "stale", Utc::now() - chrono::Duration::days(60));
         let pruned = manager
@@ -2627,6 +2635,16 @@ mod tests {
         assert!(
             checkpoint_file.exists(),
             "checkpoint file should be untouched"
+        );
+        let survivor = manager
+            .load_checkpoint()
+            .expect("readable")
+            .expect("the checkpoint survives the prune");
+        assert_eq!(survivor.metadata.id, checkpoint.metadata.id);
+        assert_eq!(
+            manager.list_sessions().expect("list").len(),
+            0,
+            "the checkpoint is not a session record"
         );
     }
 
