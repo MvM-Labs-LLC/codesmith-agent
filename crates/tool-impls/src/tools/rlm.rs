@@ -12,7 +12,6 @@ use async_trait::async_trait;
 use serde_json::{Value, json};
 
 use crate::tools::fetch_url::FetchUrlTool;
-use crate::tools::handle::VarHandle;
 use codesmith_agent_runtime::llm_client::LlmClientHandle;
 use codesmith_agent_runtime::repl::PythonRuntime;
 use codesmith_agent_runtime::rlm::RlmBridge;
@@ -799,9 +798,6 @@ fn preview_output(text: &str) -> String {
         total.saturating_sub(FULL_STDOUT_HEAD_CHARS + FULL_STDOUT_TAIL_CHARS)
     )
 }
-
-#[allow(dead_code)]
-fn _assert_var_handle_shape(_: Option<VarHandle>) {}
 
 #[cfg(test)]
 mod tests {
