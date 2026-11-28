@@ -1730,12 +1730,16 @@ mod tests {
 
     // ── Parity tests (#2187) ──────────────────────────────────────────────
 
+    /// The direction that holds on every host. The reverse does not: a
+    /// bwrap-only Linux host reports no platform backend yet is available
+    /// (`is_sandbox_available`).
     #[test]
-    fn test_parity_platform_sandbox_detection() {
-        let sandbox_type = get_platform_sandbox();
-        let available = is_sandbox_available();
-        if available {
-            assert!(sandbox_type.is_some());
+    fn sandbox_available_whenever_a_platform_backend_is_reported() {
+        if let Some(backend) = get_platform_sandbox() {
+            assert!(
+                is_sandbox_available(),
+                "{backend:?} is reported, so a sandbox must be available"
+            );
         }
     }
 
@@ -1746,11 +1750,18 @@ mod tests {
         assert!(matches!(st, Some(SandboxType::MacosSeatbelt)));
     }
 
+    /// `get_platform_sandbox` consults Landlock alone, so it reports a
+    /// backend exactly when Landlock detection does — and never bwrap, which
+    /// only `select_sandbox` picks. A kernel without Landlock and broken
+    /// detection look alike here; `landlock`'s own tests tell them apart.
     #[test]
     #[cfg(target_os = "linux")]
-    fn test_parity_linux_sandbox_available_reports_available_backend() {
+    fn linux_platform_sandbox_tracks_landlock_detection() {
         let st = get_platform_sandbox();
-        assert!(matches!(st, Some(SandboxType::LinuxLandlock)) || st.is_none());
+        assert_eq!(st.is_some(), landlock::is_available());
+        if landlock::is_available() {
+            assert_eq!(st, Some(SandboxType::LinuxLandlock));
+        }
     }
 
     #[test]
