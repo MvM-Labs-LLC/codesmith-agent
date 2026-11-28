@@ -4507,30 +4507,38 @@ fn escalation_engine() -> Engine {
     engine
 }
 
-/// A failed-tool audit entry must carry the typed `category` and `severity`
-/// fields derived from the underlying `ToolError`. This is what makes
-/// downstream tooling able to bucket failures without scraping the message
-/// string.
-#[test]
-fn tool_failure_audit_payload_carries_category_and_severity() {
-    use crate::tools::spec::ToolError;
-    use codesmith_agent_runtime::error_taxonomy::ErrorEnvelope;
+/// A failed tool reaches the capacity escalation gate as the envelope
+/// `From<ToolError>` builds for it (the dispatch path's `into()`). A timeout
+/// is a transient, warning-severity envelope there, so repeated tool
+/// timeouts neither restart the turn nor clear the transcript. No audit
+/// record carries `category` / `severity` keys today; the envelope is the
+/// typed surface.
+#[tokio::test]
+async fn tool_timeout_envelope_is_transient_for_capacity_escalation() {
+    use codesmith_agent_runtime::error_taxonomy::{ErrorCategory, ErrorEnvelope, ErrorSeverity};
 
-    let error = ToolError::Timeout { seconds: 30 };
-    let envelope: ErrorEnvelope = error.clone().into();
-    let payload = json!({
-        "event": "tool.result",
-        "tool_id": "tool-1",
-        "tool_name": "exec_shell",
-        "success": false,
-        "error": error.to_string(),
-        "category": envelope.category.to_string(),
-        "severity": envelope.severity.to_string(),
-    });
+    let _env = HermeticEnv::new();
+    let _env_lock = CAPACITY_MEMORY_ENV_LOCK.lock().await;
+    let tmp = tempdir().expect("tempdir");
+    let _env = ScopedCapacityMemoryDir::set(tmp.path());
 
-    assert_eq!(payload["category"], "timeout");
-    assert_eq!(payload["severity"], "warning");
-    assert_eq!(payload["success"], false);
+    let envelope = ErrorEnvelope::from(ToolError::Timeout { seconds: 30 });
+    assert_eq!(envelope.category, ErrorCategory::Timeout);
+    assert_eq!(envelope.severity, ErrorSeverity::Warning);
+
+    let mut engine = escalation_engine();
+    let restarted = engine
+        .run_capacity_error_escalation_checkpoint(
+            &TurnContext::new(10),
+            AppMode::Agent,
+            1,
+            2,
+            &[envelope],
+        )
+        .await;
+
+    assert!(!restarted);
+    assert_eq!(engine.session.messages.len(), 3);
 }
 
 /// The overflow signal is the envelope CODE: a `context_overflow` error
