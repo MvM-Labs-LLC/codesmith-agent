@@ -551,7 +551,14 @@ mod tests {
             .execute(json!({"action": "write", "files": []}), &ctx_in(&tmp))
             .await
             .unwrap_err();
-        assert!(err.to_string().contains("id"), "{err}");
+        // The guard's exact words. "id" alone sits inside "val**id**ate",
+        // the wrapper every `InvalidInput` renders with — so the old
+        // assertion also held for the `files` error this input falls
+        // through to once the id guard is gone.
+        assert!(
+            err.to_string().contains("requires a non-empty `id`"),
+            "{err}"
+        );
     }
 
     #[tokio::test]
