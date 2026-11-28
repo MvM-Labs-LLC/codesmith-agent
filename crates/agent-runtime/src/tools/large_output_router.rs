@@ -387,9 +387,14 @@ mod tests {
     #[test]
     fn raw_bypass_skips_routing() {
         let router = LargeOutputRouter::default();
-        let big = "a".repeat(13_000);
+        // Over the routing threshold (17_000 chars ⇒ ~4250 tokens > 4096),
+        // so an ordinary call synthesises: only the raw bypass passes through.
+        let big = "a".repeat(17_000);
         let result = make_result(&big);
-        // raw=true → always pass through regardless of size
+        assert!(matches!(
+            router.route("exec_shell", &result, false),
+            RouteDecision::Synthesise { .. }
+        ));
         assert_eq!(
             router.route("exec_shell", &result, true),
             RouteDecision::PassThrough
