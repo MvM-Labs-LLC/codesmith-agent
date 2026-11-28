@@ -1362,24 +1362,22 @@ mod crates_io_source_tests {
 
     /// Build a canned `.crate` (gzipped tar) in a temp dir: creates
     /// `<name>-<vers>/Cargo.toml` then `tar -czf`. Returns `(bytes, sha256_hex)`.
-    /// Returns `None` (skips the test) if `tar` not on PATH.
-    fn make_crate_fixture(name: &str, vers: &str) -> Option<(Vec<u8>, String)> {
-        if std::process::Command::new("tar")
+    /// Fails the test, naming the step, when `tar` is not on PATH or an I/O
+    /// step fails: production extracts with `tar` too, so a host without it
+    /// cannot run the product path either — never a silent pass.
+    fn make_crate_fixture(name: &str, vers: &str) -> (Vec<u8>, String) {
+        std::process::Command::new("tar")
             .arg("--version")
             .output()
-            .is_err()
-        {
-            eprintln!("tar not on PATH; skipping");
-            return None;
-        }
-        let work = tempfile::tempdir().ok()?;
+            .expect("tar-backed test needs tar on PATH");
+        let work = tempfile::tempdir().expect("fixture tempdir");
         let inner = work.path().join(format!("{name}-{vers}"));
-        std::fs::create_dir_all(&inner).ok()?;
+        std::fs::create_dir_all(&inner).expect("create the fixture crate dir");
         std::fs::write(
             inner.join("Cargo.toml"),
             format!("[package]\nname = \"{name}\"\nversion = \"{vers}\"\nedition = \"2021\"\n"),
         )
-        .ok()?;
+        .expect("write the fixture Cargo.toml");
         let crate_file = work.path().join(format!("{name}-{vers}.crate"));
         let out = std::process::Command::new("tar")
             .arg("-czf")
@@ -1388,17 +1386,17 @@ mod crates_io_source_tests {
             .arg(work.path())
             .arg(format!("{name}-{vers}"))
             .output()
-            .ok()?;
+            .expect("spawn tar");
         assert!(
             out.status.success(),
             "tar: {}",
             String::from_utf8_lossy(&out.stderr)
         );
-        let bytes = std::fs::read(&crate_file).ok()?;
+        let bytes = std::fs::read(&crate_file).expect("read the fixture .crate");
         let mut h = sha2::Sha256::new();
         sha2::Digest::update(&mut h, &bytes);
         let cksum = format!("{:x}", h.finalize());
-        Some((bytes, cksum))
+        (bytes, cksum)
     }
 
     /// Throwaway index URL for a name (constructs a source with a no-op
@@ -1424,9 +1422,7 @@ mod crates_io_source_tests {
     fn crates_io_fetch_extracts_and_verifies_checksum() {
         let name = "fixcrate";
         let vers = "0.2.0";
-        let Some((bytes, cksum)) = make_crate_fixture(name, vers) else {
-            return;
-        };
+        let (bytes, cksum) = make_crate_fixture(name, vers);
         let idx_url = idx_url_for(name);
         // `cksum` is mandatory on IndexEntry → bake the REAL fixture cksum in.
         let idx_body = format!(
@@ -1447,12 +1443,8 @@ mod crates_io_source_tests {
     #[test]
     fn crates_io_fetch_selects_exact_version() {
         let name = "fixcrate2";
-        let Some((bytes010, cksum010)) = make_crate_fixture(name, "0.1.0") else {
-            return;
-        };
-        let Some((_bytes020, cksum020)) = make_crate_fixture(name, "0.2.0") else {
-            return;
-        };
+        let (bytes010, cksum010) = make_crate_fixture(name, "0.1.0");
+        let (_bytes020, cksum020) = make_crate_fixture(name, "0.2.0");
         let idx_url = idx_url_for(name);
         // both non-yanked; sorted by pubtime asc → latest = 0.2.0. Request
         // exact 0.1.0 → must NOT pick the latest 0.2.0.
@@ -1473,9 +1465,7 @@ mod crates_io_source_tests {
     #[test]
     fn crates_io_fetch_latest_skips_yanked() {
         let name = "fixcrate3";
-        let Some((bytes010, cksum010)) = make_crate_fixture(name, "0.1.0") else {
-            return;
-        };
+        let (bytes010, cksum010) = make_crate_fixture(name, "0.1.0");
         // 0.2.0 yanked, 0.1.0 non-yanked → latest-non-yanked = 0.1.0. The
         // yanked 0.2.0's cksum is bogus but never fetched (skipped before
         // download), so its value is irrelevant.
@@ -1500,9 +1490,7 @@ mod crates_io_source_tests {
     #[test]
     fn crates_io_fetch_checksum_mismatch_is_install_error() {
         let name = "fixcrate4";
-        let Some((bytes, _real_cksum)) = make_crate_fixture(name, "0.1.0") else {
-            return;
-        };
+        let (bytes, _real_cksum) = make_crate_fixture(name, "0.1.0");
         let idx_url = idx_url_for(name);
         // index claims a WRONG cksum ("00..00") → sha256 verify fails.
         let idx_body = format!(
