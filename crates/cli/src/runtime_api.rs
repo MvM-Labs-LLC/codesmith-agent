@@ -2967,6 +2967,15 @@ mod tests {
             .expect("a proxy-free client")
     }
 
+    /// The thread manager config every harness here uses. The data dir is
+    /// pinned: `from_task_data_dir` follows the `CODESMITH_RUNTIME_DIR`
+    /// override, and with that exported one "temp" store is a real one.
+    fn isolated_manager_config(root: &std::path::Path) -> RuntimeThreadManagerConfig {
+        let mut config = RuntimeThreadManagerConfig::from_task_data_dir(root.join("runtime"));
+        config.data_dir = root.join("runtime");
+        config
+    }
+
     async fn spawn_test_server_with_root(
         root: PathBuf,
         sessions_dir: PathBuf,
@@ -3053,7 +3062,7 @@ mod tests {
         let runtime_threads: SharedRuntimeThreadManager = Arc::new(RuntimeThreadManager::open(
             config.clone(),
             PathBuf::from("."),
-            RuntimeThreadManagerConfig::from_task_data_dir(root.join("runtime")),
+            isolated_manager_config(&root),
         )?);
         runtime_threads.attach_task_manager(manager.clone());
         let automations = Arc::new(Mutex::new(AutomationManager::open(
@@ -5889,7 +5898,7 @@ mod tests {
         let runtime_threads: SharedRuntimeThreadManager = Arc::new(RuntimeThreadManager::open(
             config.clone(),
             root.clone(),
-            RuntimeThreadManagerConfig::from_task_data_dir(root.join("runtime")),
+            isolated_manager_config(&root),
         )?);
         runtime_threads.attach_task_manager(manager.clone());
         let automations = Arc::new(Mutex::new(AutomationManager::open(
@@ -5921,6 +5930,29 @@ mod tests {
 
     fn root() -> PathBuf {
         std::env::temp_dir().join(format!("codesmith-runtime-api-direct-{}", Uuid::new_v4()))
+    }
+
+    /// With `CODESMITH_RUNTIME_DIR` exported, the harnesses still keep their
+    /// thread store under the test's own root.
+    #[test]
+    fn harness_thread_store_ignores_the_runtime_dir_override() {
+        use codesmith_agent_runtime::test_support::{EnvVarGuard, lock_test_env};
+
+        let _env_lock = lock_test_env();
+        let elsewhere = tempfile::tempdir().unwrap();
+        let _override = EnvVarGuard::set("CODESMITH_RUNTIME_DIR", elsewhere.path());
+        let root = root();
+
+        // The production constructor follows the override...
+        assert_eq!(
+            RuntimeThreadManagerConfig::from_task_data_dir(root.join("runtime")).data_dir,
+            elsewhere.path()
+        );
+        // ...and the harness does not.
+        assert_eq!(
+            isolated_manager_config(&root).data_dir,
+            root.join("runtime")
+        );
     }
 
     #[tokio::test]
