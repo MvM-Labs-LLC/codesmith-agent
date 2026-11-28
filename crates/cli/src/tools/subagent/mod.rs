@@ -13,13 +13,16 @@
 //! Claude Code propagates child→parent state via a `contextModifier` closure
 //! queued during a concurrent tool batch and applied atomically after the
 //! batch. CodeSmith's shared-state handles are **already** `Arc<Mutex<…>>` —
-//! `SharedTodoList`, `SharedPlanState`, `SharedGoalState`, `SharedTeamContext`,
-//! `SharedTaskV2Manager`, `SharedWorktreeSessionState`
-//! (`crates/agent-runtime/src/engine_config.rs`) — bridged to tools via
-//! `HostServices` and `RuntimeToolServices`. A child mutates the very same
-//! `Arc` the parent holds, so the mutation is **atomically visible to the
-//! parent with no explicit回流 call**. This IS the回流 equivalent of Claude
-//! Code's `contextModifier` for shared state; no queue is needed for it.
+//! `SharedGoalState`, `SharedTeamContext`, `SharedTaskV2Manager`,
+//! `SharedWorktreeSessionState` (`crates/agent-runtime/src/engine_config.rs`)
+//! — bridged to tools via `HostServices` and `RuntimeToolServices`. A child
+//! mutates the very same `Arc` the parent holds, so the mutation is
+//! **atomically visible to the parent with no explicit回流 call**. This IS
+//! the回流 equivalent of Claude Code's `contextModifier` for shared state;
+//! no queue is needed for it. Todo and plan state are the exception: each
+//! child gets a fresh `TodoList` / `PlanState` (the registry builder's
+//! "per-child fresh todo/plan state"), so a child's checklist never reaches
+//! the parent.
 //!
 //! The by-value, non-`Arc` `ToolContext` fields (`auto_approve`, `trust_mode`,
 //! …) do NOT回流 this way — they are cloned per-child and a child cannot
