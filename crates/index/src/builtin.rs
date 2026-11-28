@@ -96,22 +96,34 @@ mod tests {
         assert!(!registry.has_capability(NONE_BACKEND_ID, IndexCapability::Symbols));
     }
 
-    #[cfg(not(feature = "tree-sitter"))]
     #[test]
     fn uncompiled_placeholder_fails_build_with_feature_note() {
-        let registry = default_registry();
-        assert!(registry.has_capability(TREE_SITTER_BACKEND_ID, IndexCapability::Symbols));
-        let err = registry
-            .build(
-                TREE_SITTER_BACKEND_ID,
-                &IndexBackendConfig {
-                    workspace_root: std::path::PathBuf::from("/tmp"),
-                    languages: vec![],
-                },
-            )
+        // Built directly: `default_registry()` registers the placeholder
+        // only under `#[cfg(not(feature = "tree-sitter"))]`, and the self
+        // dev-dependency (Cargo.toml) turns the feature on for every test
+        // build of this crate — that arm is not reachable from a unit test.
+        let placeholder = UncompiledBackendFactory {
+            backend_id: TREE_SITTER_BACKEND_ID,
+            missing_feature: "tree-sitter",
+            declared: &[IndexCapability::Symbols],
+        };
+        assert!(
+            placeholder
+                .capabilities()
+                .contains(&IndexCapability::Symbols)
+        );
+        let err = placeholder
+            .build(&IndexBackendConfig {
+                workspace_root: std::path::PathBuf::from("/tmp"),
+                languages: vec![],
+            })
             .map(|_| ())
             .expect_err("uncompiled backend must fail build");
-        assert!(err.to_string().contains("tree-sitter"), "{}", err);
+        let msg = err.to_string();
+        assert!(
+            msg.contains("rebuild with the `tree-sitter` feature"),
+            "the error must name the remedy, not only the backend id: {msg}"
+        );
     }
 
     #[cfg(feature = "tree-sitter")]
