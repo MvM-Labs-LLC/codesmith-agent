@@ -197,8 +197,28 @@ fn failed_network_shell_result(stdout: &str, stderr: &str) -> ShellResult {
     }
 }
 
+/// A context with the `ExecPolicy` feature off. With it on, `execute` and
+/// `approval_requirement_for_input` resolve `CODESMITH_HOME` on every call,
+/// with no lock: a reader that does not care about the policy would consult
+/// — or die on — whatever temp home an env-mutating neighbor has installed.
+fn policy_off(context: ToolContext) -> ToolContext {
+    let mut features = codesmith_agent_runtime::features::Features::with_defaults();
+    features.disable(codesmith_agent_runtime::features::Feature::ExecPolicy);
+    context.with_features(features)
+}
+
+/// This one is about the policy gate, so the feature stays on: the home is
+/// an empty temp dir, where no `execpolicy.toml` exists — not the real one,
+/// and not a neighbor's.
+#[cfg(unix)]
 #[test]
 fn exec_shell_auto_allows_only_when_sandbox_would_enforce() {
+    let _guard = lock_test_env();
+    let _restore = EnvRestore::new(&["CODESMITH_HOME"]);
+    let home = tempdir().expect("tempdir");
+    // SAFETY: held under lock_test_env; restored by EnvRestore on drop.
+    unsafe { std::env::set_var("CODESMITH_HOME", home.path()) };
+
     let tmp = tempdir().expect("tempdir");
     let tool = ExecShellTool;
     let input = json!({ "command": "printf ok" });
@@ -833,7 +853,7 @@ fn test_summarize_output_strips_truncation_note() {
 #[tokio::test]
 async fn test_exec_shell_metadata_includes_summaries() {
     let tmp = tempdir().expect("tempdir");
-    let ctx = ToolContext::new(tmp.path());
+    let ctx = policy_off(ToolContext::new(tmp.path()));
     let tool = ExecShellTool;
 
     let result = tool
@@ -857,7 +877,7 @@ async fn test_exec_shell_metadata_includes_summaries() {
 #[tokio::test]
 async fn test_exec_shell_combined_output_uses_single_stream() {
     let tmp = tempdir().expect("tempdir");
-    let ctx = ToolContext::new(tmp.path());
+    let ctx = policy_off(ToolContext::new(tmp.path()));
     let tool = ExecShellTool;
     let command = "printf 'out\\n'; printf 'err\\n' >&2";
 
@@ -879,7 +899,7 @@ async fn test_exec_shell_combined_output_uses_single_stream() {
 #[tokio::test]
 async fn test_exec_shell_foreground_timeout_guides_background_rerun() {
     let tmp = tempdir().expect("tempdir");
-    let ctx = ToolContext::new(tmp.path());
+    let ctx = policy_off(ToolContext::new(tmp.path()));
     let tool = ExecShellTool;
 
     let result = tool
@@ -948,7 +968,7 @@ impl codesmith_agent_runtime::tools::spec::ToolProgressSink for RecordingSink {
 async fn test_exec_shell_foreground_reports_progress_checkpoints() {
     let tmp = tempdir().expect("tempdir");
     let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
-    let ctx = ToolContext::new(tmp.path())
+    let ctx = policy_off(ToolContext::new(tmp.path()))
         .with_progress_sink(Some(std::sync::Arc::new(RecordingSink(seen.clone()))));
     let tool = ExecShellTool;
 
@@ -999,8 +1019,8 @@ fn tail_capped_respects_char_boundaries() {
 async fn foreground_run_is_marked_and_background_run_is_not() {
     let tmp = tempdir().expect("tempdir");
     let shell_manager = make_shared_shell_manager(tmp.path().to_path_buf());
-    let ctx =
-        ToolContext::new(tmp.path()).with_shell_manager(wrap_shell_manager(shell_manager.clone()));
+    let ctx = policy_off(ToolContext::new(tmp.path()))
+        .with_shell_manager(wrap_shell_manager(shell_manager.clone()));
 
     ExecShellTool
         .execute(json!({"command": echo_command("fg-marker")}), &ctx)
@@ -1079,7 +1099,7 @@ async fn dropped_foreground_wait_kills_its_job() {
 async fn test_exec_shell_foreground_cancel_kills_process() {
     let tmp = tempdir().expect("tempdir");
     let cancel_token = tokio_util::sync::CancellationToken::new();
-    let ctx = ToolContext::new(tmp.path()).with_cancel_token(cancel_token.clone());
+    let ctx = policy_off(ToolContext::new(tmp.path())).with_cancel_token(cancel_token.clone());
     let command = sleep_command(30);
 
     let task = tokio::spawn(async move {
@@ -1114,8 +1134,8 @@ async fn test_exec_shell_foreground_cancel_kills_process() {
 async fn test_exec_shell_foreground_can_move_to_background() {
     let tmp = tempdir().expect("tempdir");
     let shell_manager = make_shared_shell_manager(tmp.path().to_path_buf());
-    let ctx =
-        ToolContext::new(tmp.path()).with_shell_manager(wrap_shell_manager(shell_manager.clone()));
+    let ctx = policy_off(ToolContext::new(tmp.path()))
+        .with_shell_manager(wrap_shell_manager(shell_manager.clone()));
     let command = sleep_command(30);
     let task_ctx = ctx.clone();
 
@@ -1632,7 +1652,7 @@ async fn exec_shell_cd_persists_across_calls() {
     let tmp = tempdir().expect("tempdir");
     let sub = tmp.path().join("pkg");
     std::fs::create_dir_all(&sub).expect("mkdir");
-    let ctx = ToolContext::new(tmp.path())
+    let ctx = policy_off(ToolContext::new(tmp.path()))
         .with_session_cwd(std::sync::Arc::new(std::sync::Mutex::new(None)));
     let tool = ExecShellTool;
 
@@ -1675,7 +1695,7 @@ async fn exec_shell_cd_persists_across_calls() {
 #[tokio::test]
 async fn exec_shell_cd_outside_workspace_does_not_persist() {
     let tmp = tempdir().expect("tempdir");
-    let ctx = ToolContext::new(tmp.path())
+    let ctx = policy_off(ToolContext::new(tmp.path()))
         .with_session_cwd(std::sync::Arc::new(std::sync::Mutex::new(None)));
     let tool = ExecShellTool;
 
@@ -1748,7 +1768,7 @@ impl Drop for TestSpillRoot {
 #[tokio::test]
 async fn test_exec_shell_spills_truncated_output_for_retrieval() {
     let tmp = tempdir().expect("tempdir");
-    let ctx = ToolContext::new(tmp.path());
+    let ctx = policy_off(ToolContext::new(tmp.path()));
     let tool = ExecShellTool;
     let _spill_root = TestSpillRoot::new(tmp.path());
 
@@ -1803,7 +1823,7 @@ async fn test_exec_shell_spills_truncated_output_for_retrieval() {
 #[tokio::test]
 async fn test_exec_shell_wait_spills_full_output() {
     let tmp = tempdir().expect("tempdir");
-    let ctx = ToolContext::new(tmp.path());
+    let ctx = policy_off(ToolContext::new(tmp.path()));
     let _spill_root = TestSpillRoot::new(tmp.path());
 
     let start = ExecShellTool
@@ -1851,7 +1871,7 @@ async fn test_exec_shell_wait_spills_full_output() {
 #[tokio::test]
 async fn test_exec_shell_wait_running_poll_does_not_spill() {
     let tmp = tempdir().expect("tempdir");
-    let ctx = ToolContext::new(tmp.path());
+    let ctx = policy_off(ToolContext::new(tmp.path()));
     let _spill_root = TestSpillRoot::new(tmp.path());
 
     // Emit >30KB quickly, then linger in Running so the first poll observes
@@ -2772,14 +2792,15 @@ impl codesmith_sandbox::runtime::SandboxBackend for StubExecBackend {
 async fn sandbox_backend_result_renders_and_spills_large_output() {
     let tmp = tempdir().expect("tempdir");
     let _spill_root = TestSpillRoot::new(tmp.path());
-    let ctx =
-        ToolContext::new(tmp.path()).with_sandbox_backend(std::sync::Arc::new(StubExecBackend {
+    let ctx = policy_off(ToolContext::new(tmp.path())).with_sandbox_backend(std::sync::Arc::new(
+        StubExecBackend {
             stdout: "x".repeat(40_000),
             stderr: String::new(),
             exit_code: 0,
             fail: false,
             denial: false,
-        }));
+        },
+    ));
     let result = ExecShellTool
         .execute(json!({"command": "printf big"}), &ctx)
         .await
@@ -2810,14 +2831,15 @@ async fn sandbox_backend_errors_and_mode_limits_surface() {
     let tool = ExecShellTool;
 
     // Backend failure is a tool error, not a panic.
-    let ctx =
-        ToolContext::new(tmp.path()).with_sandbox_backend(std::sync::Arc::new(StubExecBackend {
+    let ctx = policy_off(ToolContext::new(tmp.path())).with_sandbox_backend(std::sync::Arc::new(
+        StubExecBackend {
             stdout: String::new(),
             stderr: String::new(),
             exit_code: 0,
             fail: true,
             denial: false,
-        }));
+        },
+    ));
     let result = tool
         .execute(json!({"command": "printf x"}), &ctx)
         .await
@@ -2864,20 +2886,17 @@ async fn sandbox_backend_errors_and_mode_limits_surface() {
 #[tokio::test]
 async fn sandbox_backend_denial_prefixes_hint_and_keeps_stderr() {
     let tmp = tempdir().expect("tempdir");
-    // No env isolation needed: the ExecPolicy feature is disabled, so
-    // `execute` never resolves CODESMITH_HOME (that env read is what races
-    // env-mutating neighbors).
-    let mut features = codesmith_agent_runtime::features::Features::with_defaults();
-    features.disable(codesmith_agent_runtime::features::Feature::ExecPolicy);
-    let ctx = ToolContext::new(tmp.path())
-        .with_features(features)
-        .with_sandbox_backend(std::sync::Arc::new(StubExecBackend {
+    // No env isolation needed: `policy_off` means `execute` never resolves
+    // CODESMITH_HOME (that env read is what races env-mutating neighbors).
+    let ctx = policy_off(ToolContext::new(tmp.path())).with_sandbox_backend(std::sync::Arc::new(
+        StubExecBackend {
             stdout: String::new(),
             stderr: "touch: /etc/x: Read-only file system".to_string(),
             exit_code: 1,
             fail: false,
             denial: true,
-        }));
+        },
+    ));
     let result = ExecShellTool
         .execute(json!({"command": "touch /etc/x"}), &ctx)
         .await
@@ -2958,10 +2977,7 @@ impl codesmith_sandbox::runtime::SandboxTaskPlane for StubTaskPlaneBackend {
 #[tokio::test]
 async fn task_plane_backend_with_unwired_manager_refuses() {
     let tmp = tempdir().expect("tempdir");
-    let mut features = codesmith_agent_runtime::features::Features::with_defaults();
-    features.disable(codesmith_agent_runtime::features::Feature::ExecPolicy);
-    let ctx = ToolContext::new(tmp.path())
-        .with_features(features)
+    let ctx = policy_off(ToolContext::new(tmp.path()))
         .with_sandbox_backend(std::sync::Arc::new(StubTaskPlaneBackend));
     let result = ExecShellTool
         .execute(json!({"command": "printf x"}), &ctx)
