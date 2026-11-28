@@ -77,7 +77,6 @@ main:
               . "$HOME/.cargo/env"
               cd /opt/whalebro/codesmith
               cargo install --path crates/cli --locked --force
-              cargo install --path crates/cli --locked --force
             '
 
             sudo bash scripts/tencent-lighthouse/install-services.sh
