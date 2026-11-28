@@ -949,6 +949,21 @@ mod tests {
             err.to_string().contains("not found"),
             "expected `not found`, got: {err}"
         );
+
+        // The target above lies outside every allowed root, so containment
+        // alone refuses it. A link to a file INSIDE an allowed root is what
+        // only the leaf-symlink rejection stops: without it the link resolves
+        // through the legacy-root containment check.
+        let in_root = codesmith_session::spillover::write_spillover("call-ok", "in-root").unwrap();
+        std::os::unix::fs::symlink(&in_root, art_dir.join("art_link.txt")).unwrap();
+        let result =
+            runtime.block_on(RetrieveToolResultTool.execute(json!({"ref": "art_link"}), &ctx));
+        let err = result
+            .expect_err("a leaf symlink must not resolve, even to a file inside an allowed root");
+        assert!(
+            err.to_string().contains("not found"),
+            "expected `not found`, got: {err}"
+        );
     }
 
     struct ArtifactRootGuard {
