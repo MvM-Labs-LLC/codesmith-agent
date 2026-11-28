@@ -589,11 +589,14 @@ mod tests {
 
     #[cfg(windows)]
     #[test]
-    fn find_exe_falls_back_to_known_dirs() {
-        // Verify the known-dirs fallback path actually exists on this system.
+    fn find_exe_locates_powershell() {
+        // PATH first: a default Windows install has System32's PowerShell
+        // on the machine PATH, so this run never reaches the known-dirs
+        // fallback. That fallback is not pinned: reaching it needs a PATH
+        // without the binary, mutated only under a lock every PATH-mutating
+        // test in this crate shares.
         let ps_path = r"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe";
         if std::path::Path::new(ps_path).is_file() {
-            // The fallback directory exists — find_exe should locate it.
             assert!(ShellDispatcher::find_exe("powershell.exe"));
         } else {
             eprintln!("Skipping: {ps_path} not present on this system");
