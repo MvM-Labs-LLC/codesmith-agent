@@ -678,16 +678,17 @@ mod tests {
         assert!(backend.classify_denial(1, "Permission denied").is_none());
     }
 
-    /// End-to-end through a real gondolin install, gated on the CLI (and
-    /// skipped loudly otherwise — the VM boot also implies the ~200MB
-    /// first-use asset download).
+    /// End-to-end through a real gondolin install. Opt-in: boots a real
+    /// microVM, and the first run ever downloads ~200MB of guest assets —
+    /// `#[ignore]`d rather than skipped silently (a captured `eprintln!`
+    /// was invisible), and under `--ignored` a missing CLI FAILS.
+    #[ignore = "needs the gondolin CLI on PATH; boots a real microVM (first run downloads ~200MB); run with --ignored"]
     #[test]
     fn gondolin_exec_roundtrip_when_cli_available() {
         let backend = GondolinBackend::new();
-        if backend.prepare().is_err() {
-            eprintln!("skipping: gondolin CLI not available on PATH");
-            return;
-        }
+        backend
+            .prepare()
+            .expect("opt-in test: install the gondolin CLI first");
         let out = tokio::runtime::Builder::new_current_thread()
             .build()
             .expect("test runtime")

@@ -945,16 +945,38 @@ mod tests {
         assert!(backend.classify_denial(1, "Permission denied").is_none());
     }
 
-    /// End-to-end through the real docker daemon, gated on the daemon
-    /// being reachable AND the image being present locally — a missing
-    /// image must not auto-pull (and the test says so when it skips).
+    /// A backend whose prerequisite is missing fails `prepare()` loud with
+    /// the remedy — never `Ok`, which would hand the engine a backend that
+    /// cannot run anything. Deterministic on every host: without the docker
+    /// CLI the probe itself fails; with it, an image nobody has locally is
+    /// refused, and nothing is pulled to make the test pass.
+    #[test]
+    fn prepare_fails_loud_when_a_prerequisite_is_missing() {
+        let backend = ContainerCliBackend::docker("codesmith-no-such-image:absent".to_string());
+        let err = backend
+            .prepare()
+            .expect_err("a missing prerequisite must not prepare");
+        let msg = format!("{err:#}");
+        assert!(
+            msg.contains("not found on PATH")
+                || msg.contains("daemon")
+                || msg.contains("is not present locally"),
+            "one of the three known diagnostics, each naming its remedy: {msg}"
+        );
+    }
+
+    /// End-to-end through the real docker daemon. Opt-in: needs the daemon
+    /// and `ubuntu:24.04` pulled locally (images are never pulled
+    /// implicitly), so it is `#[ignore]`d rather than skipped silently — the
+    /// old `eprintln!` was captured on a passing test, visible nowhere.
+    /// Under `--ignored` a missing prerequisite FAILS.
+    #[ignore = "needs a local docker daemon with ubuntu:24.04 pulled; run with --ignored"]
     #[test]
     fn docker_exec_roundtrip_when_daemon_available() {
         let backend = ContainerCliBackend::docker(DEFAULT_IMAGE.to_string());
-        if backend.prepare().is_err() {
-            eprintln!("skipping: docker daemon or image {DEFAULT_IMAGE} not available locally");
-            return;
-        }
+        backend
+            .prepare()
+            .expect("opt-in test: start Docker and `docker pull ubuntu:24.04` first");
         let out = futures_lite_block(backend.exec(request(
             workspace_write(),
             "printf container-hello",
@@ -1015,17 +1037,18 @@ mod tests {
 
     /// Full wiring E2E through the real `ShellManager`: backend-routed
     /// background jobs, settled results, denial classification, and the
-    /// kill path — the same path the engine wires per turn.
+    /// kill path — the same path the engine wires per turn. Opt-in like
+    /// the round trip above, for the same reason.
+    #[ignore = "needs a local docker daemon with ubuntu:24.04 pulled; run with --ignored"]
     #[test]
     fn docker_backend_joins_shell_manager_jobs_end_to_end() {
         use codesmith_agent_runtime::shell_manager::ShellManager;
         use codesmith_agent_runtime::tools::shell_types::ShellStatus;
 
         let backend = Arc::new(ContainerCliBackend::docker(DEFAULT_IMAGE.to_string()));
-        if backend.prepare().is_err() {
-            eprintln!("skipping: docker daemon or image {DEFAULT_IMAGE} not available locally");
-            return;
-        }
+        backend
+            .prepare()
+            .expect("opt-in test: start Docker and `docker pull ubuntu:24.04` first");
         let mut manager = ShellManager::new(std::env::temp_dir());
         manager.set_sandbox_backend(Some(backend.clone()));
 
