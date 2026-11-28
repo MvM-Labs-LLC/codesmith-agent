@@ -332,7 +332,6 @@ fn validate_extra_args(split: &[String]) -> Result<(), ToolError> {
 mod tests {
     use super::*;
     use std::fs;
-    use std::process::Command;
     use tempfile::tempdir;
 
     #[test]
@@ -360,28 +359,17 @@ mod tests {
         }
     }
 
-    fn cargo_available() -> bool {
-        Command::new("cargo")
-            .arg("--version")
-            .output()
-            .map(|o| o.status.success())
-            .unwrap_or(false)
-    }
-
-    fn init_cargo_project(root: &Path) -> std::path::PathBuf {
+    /// `cargo init` a library project under `root`. `name` is distinct per
+    /// test on purpose: a nested cargo inherits this process's
+    /// `CARGO_TARGET_DIR`, and same-named projects land in one artifact slot
+    /// there — run in parallel, each "finished" without compiling and ran a
+    /// sibling's test binary. A missing cargo fails loud right here.
+    fn init_cargo_project(root: &Path, name: &str) -> std::path::PathBuf {
         let project_dir = root.join("project");
         fs::create_dir_all(&project_dir).expect("create project dir");
         let status = codesmith_agent_runtime::dependencies::Cargo::command()
             .expect("cargo not found")
-            .args([
-                "init",
-                "--lib",
-                "--vcs",
-                "none",
-                "-q",
-                "--name",
-                "eval_project",
-            ])
+            .args(["init", "--lib", "--vcs", "none", "-q", "--name", name])
             .current_dir(&project_dir)
             .status()
             .expect("cargo should spawn");
@@ -403,11 +391,8 @@ mod tests {
 
     #[tokio::test]
     async fn run_tests_succeeds_on_fresh_project() {
-        if !cargo_available() {
-            return;
-        }
         let tmp = tempdir().expect("tempdir");
-        let project_dir = init_cargo_project(tmp.path());
+        let project_dir = init_cargo_project(tmp.path(), "eval_fresh_project");
 
         let ctx = ToolContext::new(&project_dir);
         let tool = RunTestsTool;
@@ -428,11 +413,8 @@ mod tests {
     #[cfg(unix)]
     #[tokio::test]
     async fn run_tests_returns_when_a_test_leaks_a_child_process() {
-        if !cargo_available() {
-            return;
-        }
         let tmp = tempdir().expect("tempdir");
-        let project_dir = init_cargo_project(tmp.path());
+        let project_dir = init_cargo_project(tmp.path(), "eval_leaking_project");
         let lib_rs = project_dir.join("src/lib.rs");
         let leaking = r#"
 #[cfg(test)]
@@ -460,11 +442,8 @@ mod tests {
 
     #[tokio::test]
     async fn run_tests_reports_failures_without_hard_error() {
-        if !cargo_available() {
-            return;
-        }
         let tmp = tempdir().expect("tempdir");
-        let project_dir = init_cargo_project(tmp.path());
+        let project_dir = init_cargo_project(tmp.path(), "eval_failing_project");
 
         let lib_rs = project_dir.join("src/lib.rs");
         let failing = r#"
