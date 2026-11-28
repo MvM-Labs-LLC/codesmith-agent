@@ -4469,6 +4469,44 @@ fn stream_retry_threshold_relaxed_to_five() {
 
 // === Issue #66: error taxonomy wired through engine + audit + capacity ===
 
+/// The escalation fixture of the tests below: capacity on, no minimum turn
+/// count, six started turns, and a three-message transcript that a
+/// `VerifyAndReplan` resets. The decision is forced High + severe whenever
+/// `step_error_count >= 2` or `consecutive_tool_error_steps >= 2`, so a
+/// restart is the gate's doing and nothing else's.
+fn escalation_engine() -> Engine {
+    let capacity = CapacityControllerConfig {
+        enabled: true,
+        low_risk_max: 0.0,
+        medium_risk_max: 0.0,
+        min_turns_before_guardrail: 0,
+        ..Default::default()
+    };
+    let mut engine = build_engine_with_capacity(capacity.clone());
+    engine.config.capacity = capacity.clone();
+    engine.capacity_controller = Arc::new(StdMutex::new(CapacityController::new(capacity)));
+    engine.turn_counter = 6;
+    engine
+        .capacity_controller
+        .lock()
+        .expect("capacity_controller poisoned")
+        .mark_turn_start(engine.turn_counter);
+    for (role, text) in [
+        ("user", "noise before the task"),
+        ("assistant", "noise reply"),
+        ("user", "Please finish task"),
+    ] {
+        engine.session.messages.push(Message {
+            role: role.to_string(),
+            content: vec![ContentBlock::Text {
+                text: text.to_string(),
+                cache_control: None,
+            }],
+        });
+    }
+    engine
+}
+
 /// A failed-tool audit entry must carry the typed `category` and `severity`
 /// fields derived from the underlying `ToolError`. This is what makes
 /// downstream tooling able to bucket failures without scraping the message
@@ -4495,55 +4533,115 @@ fn tool_failure_audit_payload_carries_category_and_severity() {
     assert_eq!(payload["success"], false);
 }
 
-/// Capacity escalation sees `ErrorCategory::InvalidInput` as a context-overflow
-/// signal that must escalate even on the first failure (no consecutive
-/// requirement). The previous string-matching path scanned the message for
-/// "context length" — categories give us a typed contract instead.
-#[test]
-fn capacity_escalation_treats_invalid_input_as_overflow_signal() {
-    use codesmith_agent_runtime::error_taxonomy::ErrorCategory;
+/// The overflow signal is the envelope CODE: a `context_overflow` error
+/// escalates without a second consecutive error step — the same counts stay
+/// out of the transcript for a plain `InvalidInput` (next test).
+#[tokio::test]
+async fn capacity_escalation_restarts_on_a_context_overflow_code_without_consecutive_failures() {
+    use codesmith_agent_runtime::error_taxonomy::ErrorEnvelope;
 
-    // Replays the categorization branches inside
-    // `run_capacity_error_escalation_checkpoint`. Keeping the assertions on
-    // the typed surface (slice of `ErrorCategory`) means this test fails
-    // loudly if a future refactor reverts to substring matching.
-    let categories: &[ErrorCategory] = &[ErrorCategory::InvalidInput];
-    let has_context_overflow = categories.contains(&ErrorCategory::InvalidInput);
-    assert!(has_context_overflow);
+    let _env = HermeticEnv::new();
+    let _env_lock = CAPACITY_MEMORY_ENV_LOCK.lock().await;
+    let tmp = tempdir().expect("tempdir");
+    let _env = ScopedCapacityMemoryDir::set(tmp.path());
 
-    let only_transient = !categories.is_empty()
-        && categories.iter().all(|c| {
-            matches!(
-                c,
-                ErrorCategory::Network | ErrorCategory::RateLimit | ErrorCategory::Timeout
-            )
-        });
-    assert!(!only_transient);
+    let mut engine = escalation_engine();
+    let envelopes = [ErrorEnvelope::context_overflow(
+        "input exceeds the context window",
+    )];
+    let restarted = engine
+        .run_capacity_error_escalation_checkpoint(
+            &TurnContext::new(10),
+            AppMode::Agent,
+            2,
+            0,
+            &envelopes,
+        )
+        .await;
+
+    assert!(restarted);
+    assert!(
+        engine.session.messages.len() < 3,
+        "the transcript was reset"
+    );
 }
 
-/// Transient categories (network / rate limit / timeout) must NOT escalate by
-/// themselves — those resolve via the existing retry loop and shouldn't
-/// trigger a capacity-driven replan.
-#[test]
-fn capacity_escalation_skips_pure_transient_categories() {
-    use codesmith_agent_runtime::error_taxonomy::ErrorCategory;
+/// The broad `ErrorCategory::InvalidInput` is NOT the overflow signal — bad
+/// tool arguments and bad model names are InvalidInput too. With no second
+/// consecutive error step the checkpoint leaves the transcript alone.
+#[tokio::test]
+async fn capacity_escalation_ignores_a_plain_invalid_input_category() {
+    use codesmith_agent_runtime::error_taxonomy::{ErrorCategory, ErrorEnvelope, ErrorSeverity};
 
-    let categories: &[ErrorCategory] = &[
-        ErrorCategory::Network,
-        ErrorCategory::RateLimit,
-        ErrorCategory::Timeout,
+    let _env = HermeticEnv::new();
+    let _env_lock = CAPACITY_MEMORY_ENV_LOCK.lock().await;
+    let tmp = tempdir().expect("tempdir");
+    let _env = ScopedCapacityMemoryDir::set(tmp.path());
+
+    let mut engine = escalation_engine();
+    let envelopes = [ErrorEnvelope::new(
+        ErrorCategory::InvalidInput,
+        ErrorSeverity::Error,
+        false,
+        "tool_invalid_input",
+        "unknown field `pattren`",
+    )];
+    let restarted = engine
+        .run_capacity_error_escalation_checkpoint(
+            &TurnContext::new(10),
+            AppMode::Agent,
+            2,
+            0,
+            &envelopes,
+        )
+        .await;
+
+    assert!(!restarted);
+    assert_eq!(engine.session.messages.len(), 3);
+}
+
+/// Network / rate-limit / timeout resolve through the retry loop: a
+/// transient-only step never escalates, however many in a row — a
+/// `VerifyAndReplan` would clear the transcript over a network blip.
+#[tokio::test]
+async fn capacity_escalation_skips_transient_only_errors_even_when_repeated() {
+    use codesmith_agent_runtime::error_taxonomy::{ErrorCategory, ErrorEnvelope, ErrorSeverity};
+
+    let _env = HermeticEnv::new();
+    let _env_lock = CAPACITY_MEMORY_ENV_LOCK.lock().await;
+    let tmp = tempdir().expect("tempdir");
+    let _env = ScopedCapacityMemoryDir::set(tmp.path());
+
+    let mut engine = escalation_engine();
+    let envelopes = [
+        ErrorEnvelope::network("connection reset"),
+        ErrorEnvelope::new(
+            ErrorCategory::RateLimit,
+            ErrorSeverity::Warning,
+            true,
+            "rate_limited",
+            "HTTP 429",
+        ),
+        ErrorEnvelope::new(
+            ErrorCategory::Timeout,
+            ErrorSeverity::Warning,
+            true,
+            "upstream_timeout",
+            "the model gateway did not answer in time",
+        ),
     ];
-    let has_context_overflow = categories.contains(&ErrorCategory::InvalidInput);
-    assert!(!has_context_overflow);
+    let restarted = engine
+        .run_capacity_error_escalation_checkpoint(
+            &TurnContext::new(10),
+            AppMode::Agent,
+            1,
+            2,
+            &envelopes,
+        )
+        .await;
 
-    let only_transient = !categories.is_empty()
-        && categories.iter().all(|c| {
-            matches!(
-                c,
-                ErrorCategory::Network | ErrorCategory::RateLimit | ErrorCategory::Timeout
-            )
-        });
-    assert!(only_transient);
+    assert!(!restarted);
+    assert_eq!(engine.session.messages.len(), 3);
 }
 
 // ── #136: post-edit LSP diagnostics hook ─────────────────────────────────
