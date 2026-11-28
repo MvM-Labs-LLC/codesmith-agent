@@ -267,16 +267,6 @@ impl ShellDispatcher {
         (program, args)
     }
 
-    /// Build a `Command` from separate program + args (bypasses the shell).
-    /// Used when the caller already has a resolved executable and argument
-    /// vector — e.g. `ExecEnv` from the sandbox.
-    #[cfg(test)]
-    pub fn build_direct(&self, program: &str, args: &[String]) -> Command {
-        let mut cmd = Command::new(program);
-        cmd.args(args);
-        cmd
-    }
-
     // -- Detection --------------------------------------------------------
 
     fn detect_shell() -> ShellKind {
@@ -505,18 +495,6 @@ mod tests {
 
     #[cfg(test)]
     #[test]
-    fn build_direct_preserves_args() {
-        let dispatcher = ShellDispatcher {
-            kind: ShellKind::Cmd,
-        };
-        let args = vec!["-m".to_string(), "commit message".to_string()];
-        let cmd = dispatcher.build_direct("git", &args);
-        let cmd_args: Vec<&str> = cmd.get_args().map(|a| a.to_str().unwrap()).collect();
-        assert_eq!(cmd_args, vec!["-m", "commit message"]);
-    }
-
-    #[cfg(test)]
-    #[test]
     fn powershell_flags_are_correct() {
         assert!(ShellKind::Pwsh.needs_command_flag());
         assert!(ShellKind::WindowsPowerShell.needs_command_flag());
@@ -561,17 +539,6 @@ mod tests {
         assert_eq!(args[0], "-NoProfile");
         assert_eq!(args[1], "-Command");
         assert!(args[2].contains("msg with spaces"));
-    }
-
-    #[cfg(test)]
-    #[test]
-    fn build_direct_handles_empty_args() {
-        let dispatcher = ShellDispatcher {
-            kind: ShellKind::Sh,
-        };
-        let cmd = dispatcher.build_direct("echo", &[]);
-        let args: Vec<&str> = cmd.get_args().map(|a| a.to_str().unwrap()).collect();
-        assert!(args.is_empty());
     }
 
     #[cfg(windows)]
