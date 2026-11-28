@@ -7505,16 +7505,40 @@ modle = "x"
         ensure_parent_dir(&home_config)?;
         fs::write(&home_config, "api_key = \"home-key\"\n")?;
 
-        // Safety: test-only environment mutation guarded by a global mutex.
-        unsafe {
-            env::set_var(
-                "CODESMITH_CONFIG_PATH",
-                temp_root.join("missing-config.toml").as_os_str(),
-            );
+        let missing = temp_root.join("missing-config.toml");
+        let home = home_config_path().expect("EnvGuard points the home config at the temp root");
+
+        // `$CODESMITH_CONFIG_PATH` names no file and a home config exists:
+        // `Config::load` runs on the home config instead. Pinned as what
+        // the code does today — the explicit `--config` branch and the
+        // workspace-trust store (`default_config_path`) do not fall back,
+        // and whether the operator's path should fail loud instead is an
+        // open product question; this assertion changes with the answer.
+        {
+            let _env = EnvVarGuard::set("CODESMITH_CONFIG_PATH", missing.clone());
+            assert_eq!(resolve_load_config_path(None), Some(home.clone()));
+            let config = Config::load(None, None)?;
+            assert_eq!(config.api_key.as_deref(), Some("home-key"));
         }
 
-        let config = Config::load(None, None)?;
-        assert_eq!(config.api_key.as_deref(), Some("home-key"));
+        // An existing env path is the config; the home file is not read.
+        let env_config = temp_root.join("env-config.toml");
+        fs::write(&env_config, "api_key = \"env-key\"\n")?;
+        {
+            let _env = EnvVarGuard::set("CODESMITH_CONFIG_PATH", env_config.clone());
+            assert_eq!(resolve_load_config_path(None), Some(env_config.clone()));
+            let config = Config::load(None, None)?;
+            assert_eq!(config.api_key.as_deref(), Some("env-key"));
+        }
+
+        // Neither file exists: the env path is returned as given, so the
+        // load yields defaults there — where first-run creation writes.
+        fs::remove_file(&home)?;
+        {
+            let _env = EnvVarGuard::set("CODESMITH_CONFIG_PATH", missing.clone());
+            assert_eq!(resolve_load_config_path(None), Some(missing.clone()));
+            Config::load(None, None)?;
+        }
         Ok(())
     }
 
