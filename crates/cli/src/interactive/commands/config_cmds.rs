@@ -1088,6 +1088,8 @@ mod tests {
         let tmp = tempfile::tempdir().expect("tempdir");
         let mut state = test_repl_state();
         state.workspace = tmp.path().to_path_buf();
+        // The store these commands write, read back for this workspace.
+        let trusted = || crate::workspace_trust::WorkspaceTrust::load_for(tmp.path());
 
         trust(&mut state, Some("status"));
         assert!(!state.trust_mode);
@@ -1098,18 +1100,39 @@ mod tests {
         trust(&mut state, Some("add")); // missing path
         trust(&mut state, Some("add /definitely/not/here")); // nonexistent
         trust(&mut state, Some("bogus-action"));
+        assert!(
+            trusted().paths().is_empty(),
+            "a missing, a nonexistent and an unknown action trust nothing"
+        );
 
         trust(&mut state, Some("list"));
         trust(&mut state, Some(&format!("add {}", tmp.path().display())));
         trust(&mut state, Some("list"));
+        assert_eq!(
+            trusted().paths().len(),
+            1,
+            "/trust add persists the grant for this workspace"
+        );
+        assert!(
+            trusted().permits(tmp.path()),
+            "and the grant is the added path"
+        );
         trust(
             &mut state,
             Some(&format!("remove {}", tmp.path().display())),
+        );
+        assert!(
+            trusted().paths().is_empty(),
+            "/trust remove revokes the grant"
         );
         trust(
             &mut state,
             Some(&format!("remove {}", tmp.path().display())),
         ); // not in list
+        assert!(
+            trusted().paths().is_empty(),
+            "removing a path that is not trusted trusts nothing"
+        );
     }
 
     #[test]
