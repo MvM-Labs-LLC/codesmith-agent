@@ -7763,6 +7763,7 @@ mod terminal_mode_tests {
 #[cfg(test)]
 mod project_config_tests {
     use super::*;
+    use codesmith_agent_runtime::test_support::EnvVarGuard;
     use std::fs;
     use tempfile::tempdir;
 
@@ -7776,25 +7777,17 @@ mod project_config_tests {
         tmp
     }
 
+    /// Redirect the home directories into `home` for `f`: `HOME` and
+    /// `USERPROFILE`, and `CODESMITH_HOME` — which outranks them wherever the
+    /// config file and the preset catalog resolve through `codesmith_home()`,
+    /// so an exported override kept those on the real home. Callers must
+    /// hold `lock_test_env()` for the whole call; the guards restore on
+    /// unwind too.
     fn with_home_dir<T>(home: &Path, f: impl FnOnce() -> T) -> T {
-        let prev_home = std::env::var_os("HOME");
-        let prev_userprofile = std::env::var_os("USERPROFILE");
-        unsafe {
-            std::env::set_var("HOME", home);
-            std::env::set_var("USERPROFILE", home);
-        }
-        let result = f();
-        unsafe {
-            match prev_home {
-                Some(value) => std::env::set_var("HOME", value),
-                None => std::env::remove_var("HOME"),
-            }
-            match prev_userprofile {
-                Some(value) => std::env::set_var("USERPROFILE", value),
-                None => std::env::remove_var("USERPROFILE"),
-            }
-        }
-        result
+        let _home = EnvVarGuard::set("HOME", home);
+        let _userprofile = EnvVarGuard::set("USERPROFILE", home);
+        let _codesmith_home = EnvVarGuard::set("CODESMITH_HOME", home.join(".codesmith"));
+        f()
     }
 
     /// `--approval-policy` / `--sandbox-mode` were parsed and advertised but
@@ -8604,6 +8597,7 @@ mod setup_helper_tests {
     }
 
     use super::*;
+    use codesmith_agent_runtime::test_support::EnvVarGuard;
     use std::collections::BTreeSet;
     use tempfile::TempDir;
 
@@ -8738,25 +8732,47 @@ mod setup_helper_tests {
         assert!(!dir.exists());
     }
 
+    /// Redirect the home directories into `home` for `f` — `CODESMITH_HOME`
+    /// included: it outranks `HOME` in `codesmith_home()`, which the session
+    /// store resolves through, so without it an exported override kept the
+    /// checkpoint tests above writing on the real store. Callers must hold
+    /// `lock_test_env()` for the whole call.
     fn with_home<T>(home: &Path, f: impl FnOnce() -> T) -> T {
-        let prev_home = std::env::var_os("HOME");
-        let prev_userprofile = std::env::var_os("USERPROFILE");
-        unsafe {
-            std::env::set_var("HOME", home);
-            std::env::set_var("USERPROFILE", home);
-        }
-        let result = f();
-        unsafe {
-            match prev_home {
-                Some(value) => std::env::set_var("HOME", value),
-                None => std::env::remove_var("HOME"),
-            }
-            match prev_userprofile {
-                Some(value) => std::env::set_var("USERPROFILE", value),
-                None => std::env::remove_var("USERPROFILE"),
-            }
-        }
-        result
+        let _home = EnvVarGuard::set("HOME", home);
+        let _userprofile = EnvVarGuard::set("USERPROFILE", home);
+        let _smith_home = EnvVarGuard::set("CODESMITH_HOME", home.join(".codesmith"));
+        f()
+    }
+
+    /// `with_home` has to pin the variable the session store resolves through
+    /// first: with `CODESMITH_HOME` exported, a redirect of `HOME` alone left
+    /// the store on the real home.
+    #[test]
+    fn with_home_scopes_the_codesmith_home_too() {
+        let _guard = codesmith_agent_runtime::test_support::lock_test_env();
+        // The override a developer may have exported.
+        let real = TempDir::new().unwrap();
+        let _exported = EnvVarGuard::set("CODESMITH_HOME", real.path());
+        let home = TempDir::new().unwrap();
+
+        let store = with_home(home.path(), || {
+            assert_eq!(
+                codesmith_config::codesmith_home().unwrap(),
+                home.path().join(".codesmith")
+            );
+            FileSessionStore::default_location().expect("manager")
+        });
+
+        assert_eq!(
+            store.sessions_dir(),
+            home.path().join(".codesmith").join("sessions"),
+            "the session store follows the redirect"
+        );
+        // The exported override is restored with the rest.
+        assert_eq!(
+            std::env::var_os("CODESMITH_HOME"),
+            Some(real.path().as_os_str().to_os_string())
+        );
     }
 
     #[test]
@@ -9062,27 +9078,15 @@ mod dispatch_helper_tests {
     use codesmith_agent_runtime::test_support::{EnvVarGuard, lock_test_env};
     use tempfile::TempDir;
 
-    /// Swap HOME/USERPROFILE for the duration of `f`. Callers must hold
-    /// `lock_test_env()` for the whole call.
+    /// Swap HOME/USERPROFILE for the duration of `f`, with `CODESMITH_HOME`
+    /// — which outranks them in `codesmith_home()` — held unset, so `f` sees
+    /// the `$HOME/.codesmith` fallback and never an exported override.
+    /// Callers must hold `lock_test_env()` for the whole call.
     pub(crate) fn with_home_env<T>(home: &Path, f: impl FnOnce() -> T) -> T {
-        let prev_home = std::env::var_os("HOME");
-        let prev_userprofile = std::env::var_os("USERPROFILE");
-        unsafe {
-            std::env::set_var("HOME", home);
-            std::env::set_var("USERPROFILE", home);
-        }
-        let result = f();
-        unsafe {
-            match prev_home {
-                Some(value) => std::env::set_var("HOME", value),
-                None => std::env::remove_var("HOME"),
-            }
-            match prev_userprofile {
-                Some(value) => std::env::set_var("USERPROFILE", value),
-                None => std::env::remove_var("USERPROFILE"),
-            }
-        }
-        result
+        let _home = EnvVarGuard::set("HOME", home);
+        let _userprofile = EnvVarGuard::set("USERPROFILE", home);
+        let _codesmith_home = EnvVarGuard::remove("CODESMITH_HOME");
+        f()
     }
 
     fn parse_cli(args: &[&str]) -> Cli {
