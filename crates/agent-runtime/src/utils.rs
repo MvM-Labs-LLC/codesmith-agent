@@ -1128,23 +1128,11 @@ mod project_mapping_tests {
     }
 
     #[test]
-    fn open_url_rejects_empty_url_gracefully() {
-        // An empty URL should fail with a clear error, not panic.
-        let result = super::open_url("");
-        match result {
-            Ok(()) => {} // some openers might accept empty string
-            Err(e) => {
-                let msg = e.to_string();
-                assert!(!msg.is_empty(), "error message must not be empty");
-            }
-        }
-    }
-
-    #[test]
     fn open_url_rejects_non_http_schemes_and_malformed_urls() {
         // A URL derived from untrusted content must never reach the system
         // opener unless it is a plain http(s) URL.
         for url in [
+            "",
             "file:///etc/passwd",
             "ssh://user@host",
             "javascript:alert(1)",
