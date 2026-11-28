@@ -4141,6 +4141,15 @@ mod tests {
             handle_turn_key(&mut state, &mut view, TurnKey::SendNow, &engine).await;
             assert!(state.queued_messages.is_empty());
             assert!(view.composer.is_empty());
+            let mut steered = Vec::new();
+            while let Ok(steer) = mock.rx_steer.try_recv() {
+                steered.push(steer.text);
+            }
+            assert_eq!(
+                steered,
+                vec!["note".to_string()],
+                "the draft rides the steer channel"
+            );
 
             // A bare Enter on an empty composer redraws without queueing.
             handle_turn_key(&mut state, &mut view, TurnKey::Queue, &engine).await;
@@ -4159,7 +4168,9 @@ mod tests {
             let effort_before = state.reasoning_effort;
             handle_turn_key(&mut state, &mut view, TurnKey::CycleThinking, &engine).await;
             assert_ne!(state.reasoning_effort, effort_before);
+            let mode_before = state.mode;
             handle_turn_key(&mut state, &mut view, TurnKey::CycleMode, &engine).await;
+            assert_ne!(state.mode, mode_before, "the mode ring advances");
 
             // Engine-facing keys arrive as ops.
             handle_turn_key(&mut state, &mut view, TurnKey::Background, &engine).await;
@@ -4171,21 +4182,18 @@ mod tests {
         })
         .await;
 
-        let mut saw_background = false;
+        let mut backgrounds = 0usize;
         let mut saw_cancel_all = false;
         while let Ok(op) = mock.rx_op.try_recv() {
-            saw_background |= matches!(op, Op::BackgroundCurrentShell);
+            backgrounds += usize::from(matches!(op, Op::BackgroundCurrentShell));
             saw_cancel_all |= matches!(op, Op::CancelAllBackgroundTasks);
         }
-        assert!(
-            saw_background,
-            "Ctrl+B and Esc background the running shell"
+        assert_eq!(
+            backgrounds, 2,
+            "one backgrounding op for Ctrl+B, one for Esc on a backgroundable tool"
         );
         assert!(saw_cancel_all, "a confirmed Ctrl+X Ctrl+K stops all work");
-        assert!(
-            state.queued_messages.is_empty(),
-            "the Esc flush delivered the queued note"
-        );
+        assert!(state.queued_messages.is_empty(), "nothing was re-queued");
 
         // Esc with nothing backgroundable cancels the turn instead.
         let mut view = TurnView::new();
