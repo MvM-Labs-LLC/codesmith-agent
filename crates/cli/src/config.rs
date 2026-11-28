@@ -7750,16 +7750,12 @@ modle = "x"
     fn default_context_seams_are_opt_in() {
         let config = Config::default();
         assert!(!config.context.enabled.unwrap_or(false));
-        assert_eq!(config.context.l1_threshold.unwrap_or(192_000), 192_000);
-        assert_eq!(config.context.cycle_threshold.unwrap_or(768_000), 768_000);
-        assert_eq!(
-            config
-                .context
-                .seam_model
-                .as_deref()
-                .unwrap_or("deepseek-v4-flash"),
-            "deepseek-v4-flash"
-        );
+        // The config table leaves every seam knob unset: each default is
+        // the consumer's (`seam_manager::DEFAULT_*`), applied where the
+        // value is read — so what the config holds for each is "unset".
+        assert!(config.context.l1_threshold.is_none());
+        assert!(config.context.cycle_threshold.is_none());
+        assert!(config.context.seam_model.is_none());
     }
 
     #[test]
