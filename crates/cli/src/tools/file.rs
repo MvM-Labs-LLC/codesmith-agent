@@ -1627,14 +1627,18 @@ mod tests {
 
     /// The `tool-output-gate` policy seam owns the read window budgets
     /// (omp-style tiers): a published `read_max_lines` shrinks the default
-    /// window and the continuation notice names the next start line.
-    /// No cross-test lock: this is the only reader of the kind in the
-    /// process (the other file tests run without a runner, on compiled
-    /// fallbacks), so publish → assert → clear cannot interleave.
+    /// window and the continuation notice names the next start line. The
+    /// policy is published to a PRIVATE store scoped around the read — the
+    /// seam `Engine::run` wraps a turn in — never to the process default:
+    /// nothing is left behind for a failed assertion to leak, and no other
+    /// `read_file` test can observe the 3-line window (every one of them
+    /// reads the ambient store, so the two default-window tests did).
     #[tokio::test]
     async fn read_window_budgets_follow_the_tool_output_gate_policy() {
-        codesmith_agent::policy::publish_policies(std::collections::HashMap::from([(
-            codesmith_agent::policy::PolicyKind::ToolOutputGate,
+        use codesmith_agent::policy::{PolicyKind, PolicyStore};
+        let store = PolicyStore::new();
+        store.publish(std::collections::HashMap::from([(
+            PolicyKind::ToolOutputGate,
             json!({"read_max_lines": 3}),
         )]));
 
@@ -1645,8 +1649,8 @@ mod tests {
         let body: String = (0..300).map(|i| format!("line {i}\n")).collect();
         fs::write(tmp.path().join("big.txt"), body).expect("write");
 
-        let result = ReadFileTool
-            .execute(json!({"path": "big.txt"}), &ctx)
+        let result = store
+            .scope(ReadFileTool.execute(json!({"path": "big.txt"}), &ctx))
             .await
             .expect("execute");
 
@@ -1656,8 +1660,6 @@ mod tests {
         assert!(result.content.contains("line 2"));
         assert!(!result.content.contains("line 3"), "window shrunk to 3");
         assert!(result.content.contains("start_line=4"), "continue hint");
-
-        codesmith_agent::policy::clear_published_policies();
     }
 
     /// The fixture is the tool-impls crate's committed one — the cli crate
