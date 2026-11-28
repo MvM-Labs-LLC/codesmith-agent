@@ -131,11 +131,27 @@ impl ToolSpec for TicketReportTool {
             summary.to_string(),
         );
         let question = question.map(str::to_string);
-        let card = TicketStore::offload(&store, move |store| {
-            store.add_report(&agent_id, state, &summary, question.as_deref())
+        // A ticket that already ended (`dropped`, or closed by the
+        // coordinator) takes no further report and an unknown one records
+        // nothing either: the reply has to say so, or the worker keeps
+        // reporting to a board that never shows it.
+        let (card, open) = TicketStore::offload(&store, move |store| {
+            let open = store.is_ended(&agent_id) == Some(false);
+            let card = if open {
+                store.add_report(&agent_id, state, &summary, question.as_deref())
+            } else {
+                None
+            };
+            (card, open)
         })
         .await
         .map_err(|err| ToolError::execution_failed(format!("ticket store task failed: {err}")))?;
+        if !open {
+            return Ok(ToolResult::success(format!(
+                "not recorded: no open ticket for {} (closed, or never created) — the coordinator will not see this report",
+                self.agent_id
+            )));
+        }
         if let Some(card) = card
             && let Some(tx) = &self.parent_tx
         {
@@ -579,6 +595,64 @@ mod tests {
         .expect("execute");
         let completion = rx.try_recv().expect("wake sent");
         assert!(completion.payload.contains("which tenant?"));
+    }
+
+    /// A ticket that already ended takes no further report (`add_report`
+    /// keeps it as it ended). The reply used to say "recorded progress;
+    /// continue working": the worker went on, and the coordinator never saw
+    /// the report.
+    #[tokio::test]
+    async fn report_tool_says_a_closed_ticket_records_nothing() {
+        let store = shared_store();
+        store.lock().expect("ticket store").add_report(
+            "agent_w",
+            ReportState::Dropped,
+            "not a defect",
+            None,
+        );
+        let tool = TicketReportTool::new(store.clone(), "agent_w".to_string(), None);
+        let result = tool
+            .execute(
+                json!({ "state": "progress", "summary": "still going" }),
+                &ToolContext::new("/tmp"),
+            )
+            .await
+            .expect("execute");
+        let text = format!("{result:?}");
+        assert!(text.contains("not recorded"), "{text}");
+        assert!(!text.contains("recorded progress"), "{text}");
+        let ticket = store
+            .lock()
+            .expect("ticket store")
+            .get("agent_w")
+            .expect("the worker's ticket");
+        assert_eq!(ticket.reports.len(), 1, "the late report was not stored");
+    }
+
+    /// No ticket at all (an Agent-mode child, or one the coordinator never
+    /// created): the same honest reply, and the report creates nothing.
+    #[tokio::test]
+    async fn report_tool_says_an_unknown_ticket_records_nothing() {
+        let store = shared_store();
+        let tool = TicketReportTool::new(store.clone(), "agent_none".to_string(), None);
+        let result = tool
+            .execute(
+                json!({ "state": "ready", "summary": "done" }),
+                &ToolContext::new("/tmp"),
+            )
+            .await
+            .expect("execute");
+        let text = format!("{result:?}");
+        assert!(text.contains("not recorded"), "{text}");
+        assert!(!text.contains("recorded ready"), "{text}");
+        assert!(
+            store
+                .lock()
+                .expect("ticket store")
+                .get("agent_none")
+                .is_none(),
+            "a report creates no ticket"
+        );
     }
 
     /// `ready → synthesize → close` runs `ticket_close` on a worker that has
