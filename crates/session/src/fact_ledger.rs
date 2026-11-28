@@ -722,6 +722,14 @@ mod tests {
 
         assert_eq!(ledger.accumulate(std::iter::once(&m), None), 1);
         assert_eq!(ledger.accumulate(std::iter::once(&m), None), 0);
+        // The case-insensitive half of the name: a case variant of the same
+        // failure line is the same entry.
+        let upper = result_msg("ERROR: BOOM");
+        assert_eq!(
+            ledger.accumulate(std::iter::once(&upper), None),
+            0,
+            "the dedup key is case-insensitive"
+        );
     }
 
     #[test]
@@ -777,6 +785,21 @@ mod tests {
         assert!(
             failures < 120,
             "capacity eviction must have dropped failures (kept {failures})"
+        );
+        // Oldest first: the survivors are the tail of the run.
+        assert!(
+            !ledger
+                .entries
+                .iter()
+                .any(|e| e.text.contains("failure number 0 ")),
+            "the oldest failure must be evicted first"
+        );
+        assert!(
+            ledger
+                .entries
+                .iter()
+                .any(|e| e.text.contains("failure number 119 ")),
+            "the newest failure must outlive the eviction"
         );
     }
 
