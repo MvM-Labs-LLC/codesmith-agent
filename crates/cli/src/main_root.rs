@@ -9892,6 +9892,14 @@ mod setup_session_tests {
                 "tools only with --tools/--all"
             );
 
+            // A user edit in each user-editable file: a later run without
+            // --force must keep it, and --force must replace it.
+            let edited_mcp = "{\n  \"servers\": {}\n}\n";
+            let skill_path = home.join("skills").join("getting-started").join("SKILL.md");
+            let edited_skill = "user-written skill";
+            std::fs::write(home.join("mcp.json"), edited_mcp).unwrap();
+            std::fs::write(&skill_path, edited_skill).unwrap();
+
             // Explicit tools + plugins.
             run_setup(
                 &config,
@@ -9913,9 +9921,20 @@ mod setup_session_tests {
                     .is_file()
             );
 
-            // Re-run without force keeps existing files.
+            // Re-run without force keeps existing files — the user's edits
+            // survive it.
             run_setup(&config, &workspace, SetupArgs::default())
                 .expect("second default setup must succeed");
+            assert_eq!(
+                std::fs::read_to_string(home.join("mcp.json")).unwrap(),
+                edited_mcp,
+                "setup without --force must keep an edited mcp.json"
+            );
+            assert_eq!(
+                std::fs::read_to_string(&skill_path).unwrap(),
+                edited_skill,
+                "setup without --force must keep an edited SKILL.md"
+            );
 
             // --all --force overwrites everything without error.
             run_setup(
@@ -9928,6 +9947,16 @@ mod setup_session_tests {
                 },
             )
             .expect("forced full setup must succeed");
+            assert_eq!(
+                std::fs::read_to_string(home.join("mcp.json")).unwrap(),
+                mcp_template_json().unwrap(),
+                "--force must replace the edited mcp.json with the template"
+            );
+            assert_eq!(
+                std::fs::read_to_string(&skill_path).unwrap(),
+                skills_template("getting-started"),
+                "--force must replace the edited SKILL.md with the template"
+            );
 
             // --local writes the skills dir into the workspace instead.
             run_setup(
