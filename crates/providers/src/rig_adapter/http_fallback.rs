@@ -912,14 +912,16 @@ mod tests {
         assert!(truncated.ends_with("…(+100 bytes)"));
         let multibyte = "编译".repeat(300);
         let truncated = truncate_for_log(&multibyte);
-        // The cut must land on a char boundary (a mis-cut would panic while
-        // slicing) and keep whole characters.
-        assert!(
-            truncated.starts_with("编"),
-            "cut must land on a char boundary"
+        // The cut must land on a char boundary and keep whole characters:
+        // each character is 3 bytes, so the walk-back from 400 lands on 399
+        // and elides 1800 - 399 = 1401 bytes. Exact equality — not a prefix
+        // check — is what rejects a repaired split (U+FFFD), a wrong
+        // walk-back and a wrong byte count.
+        assert_eq!(
+            truncated,
+            format!("{}…(+1401 bytes)", &multibyte[..399]),
+            "cut must land on a char boundary and keep whole characters"
         );
-        assert!(truncated.contains("…(+") && truncated.ends_with(")"));
-        assert!(truncated.len() < multibyte.len());
     }
 
     // --- request-body structural summaries ------------------------------
