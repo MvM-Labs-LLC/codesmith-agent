@@ -614,7 +614,24 @@ mod tests {
             "visible file must surface: {}",
             result.content
         );
-        for secret in [".env", "id_rsa", ".aws"] {
+        // One query per secret — `"env"` never matched `id_rsa` or
+        // `.aws/credentials`, so their absence said nothing about the
+        // excludes. Each query must find its file once the caller overrides
+        // the defaults, or the absence below proves nothing either.
+        for (secret, query) in [(".env", "env"), ("id_rsa", "rsa"), (".aws", "credentials")] {
+            let visible = tool
+                .execute(json!({"query": query, "exclude": []}), &ctx)
+                .await
+                .expect("execute without the default excludes");
+            assert!(
+                visible.content.contains(secret),
+                "`{query}` must find {secret} once the defaults are overridden: {}",
+                visible.content
+            );
+            let result = tool
+                .execute(json!({"query": query}), &ctx)
+                .await
+                .expect("execute");
             assert!(
                 !result.content.contains(secret),
                 "credential file {secret} must not appear in default results"
