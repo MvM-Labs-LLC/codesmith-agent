@@ -1929,8 +1929,32 @@ mod tests {
             .add_task(NewTaskRequest::from_prompt("test cancellation"))
             .await?;
 
-        sleep(Duration::from_millis(10)).await;
-        let _ = manager.cancel_task(&task.id).await?;
+        // The name promises a RUNNING task. A bare sleep could let the
+        // cancel land while the task was still queued — the "canceled
+        // before execution" arm — so wait for the worker's own transition.
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        while manager.get_task(&task.id).await?.status == TaskStatus::Queued {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the worker never picked the task up"
+            );
+            sleep(Duration::from_millis(5)).await;
+        }
+        assert_eq!(
+            manager.get_task(&task.id).await?.status,
+            TaskStatus::Running,
+            "the cancel must land on a running task"
+        );
+        let cancel_requested = manager.cancel_task(&task.id).await?;
+        let kinds: Vec<&str> = cancel_requested
+            .timeline
+            .iter()
+            .map(|entry| entry.kind.as_str())
+            .collect();
+        assert!(
+            kinds.contains(&"cancel_requested"),
+            "the running arm records the request, not a plain canceled marker: {kinds:?}"
+        );
         let finished = wait_for_terminal_state(&manager, &task.id, Duration::from_secs(10)).await?;
         assert_eq!(finished.status, TaskStatus::Canceled);
         Ok(())
