@@ -134,14 +134,6 @@ impl MockLlmClient {
         self
     }
 
-    /// Push a canned turn onto the back of the queue.
-    pub fn push_turn(&self, turn: CannedTurn) {
-        self.canned
-            .lock()
-            .expect("MockLlmClient.canned mutex poisoned")
-            .push_back(FauxStep::Canned(turn));
-    }
-
     /// Push a factory step onto the back of the queue.
     ///
     /// The closure receives the live outgoing [`MessageRequest`] before the
