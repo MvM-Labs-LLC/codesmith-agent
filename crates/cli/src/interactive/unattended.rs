@@ -299,56 +299,38 @@ mod tests {
 
     #[tokio::test]
     async fn synthesized_turn_sequence_flows_through_the_unattended_handler() {
-        use crate::config::Config;
-        use crate::core::engine::{EngineConstruct, HeadlessEngineOptions, headless_engine_config};
-        use codesmith_agent_runtime::engine::Engine;
-
-        // A real (idle) engine so the deny paths have a live handle; the
-        // synthesized-turn sequence below never asks for one.
-        let engine_config = headless_engine_config(
-            &Config::default(),
-            &crate::settings::Settings::default(),
-            HeadlessEngineOptions {
-                model: "pump-test".to_string(),
-                workspace: std::env::temp_dir(),
-                auto_approve: true,
-                trust_mode: true,
-                max_subagents: 1,
-                override_system_prompt: None,
-                append_system_prompts: Vec::new(),
-                cache_breaker: None,
-                allowed_tools: None,
-                team_context: None,
-            },
-        )
-        .expect("engine config");
-        let (engine, handle) = <Engine as EngineConstruct>::new_with_client(
-            engine_config,
-            &Config::default(),
-            std::sync::Arc::new(
-                codesmith_agent_runtime::test_support::mock_llm::MockLlmClient::new(Vec::new()),
-            ),
-        );
-        tokio::spawn(async move {
-            engine.run().await;
-        });
-
+        let mut mock = crate::core::engine::mock_engine_handle();
+        let handle = mock.handle.clone();
         let mut assistant = String::new();
         // The exact event shape an idle-wake synthesized turn emits.
-        for event in [
+        handle_unattended(
+            &handle,
             Event::TurnStarted {
                 turn_id: "t1".to_string(),
                 synthesized: true,
             },
-            Event::MessageDelta {
-                index: 0,
-                content: "coordinated ".to_string(),
-            },
-            Event::MessageDelta {
-                index: 0,
-                content: "after wake".to_string(),
-            },
-            Event::MessageComplete { index: 0 },
+            &mut assistant,
+        )
+        .await;
+        for content in ["coordinated ", "after wake"] {
+            handle_unattended(
+                &handle,
+                Event::MessageDelta {
+                    index: 0,
+                    content: content.to_string(),
+                },
+                &mut assistant,
+            )
+            .await;
+        }
+        assert_eq!(
+            assistant, "coordinated after wake",
+            "a synthesized turn's deltas accumulate"
+        );
+        handle_unattended(&handle, Event::MessageComplete { index: 0 }, &mut assistant).await;
+        assert!(assistant.is_empty(), "complete flushed the buffer");
+        handle_unattended(
+            &handle,
             Event::TurnComplete {
                 usage: Default::default(),
                 status: TurnOutcomeStatus::Completed,
@@ -358,18 +340,16 @@ mod tests {
                 reported_model: None,
                 failed_attempts: Vec::new(),
             },
-        ] {
-            handle_unattended(&handle, event, &mut assistant).await;
-        }
-        // The deltas accumulated (MessageComplete printed and took them).
-        assert!(assistant.is_empty(), "complete flushed the buffer");
-        // The engine is still alive — the handler never kills the pump.
+            &mut assistant,
+        )
+        .await;
+        // The turn end renders, and nothing special-cases the synthesized
+        // turn: it is neither cancelled nor sent an op.
         assert!(
-            handle
-                .send(codesmith_agent_runtime::ops::Op::Shutdown)
-                .await
-                .is_ok()
+            !mock.cancel_token.is_cancelled(),
+            "a synthesized turn is not cancelled"
         );
+        assert!(mock.rx_op.try_recv().is_err(), "and sends the engine no op");
     }
 
     /// The gate alone (no engine, no pump): `hold` parks the reading side
