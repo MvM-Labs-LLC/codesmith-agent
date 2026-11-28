@@ -1990,11 +1990,23 @@ mod coverage_tests {
 
     #[test]
     fn toggle_and_cycle_thinking_flip_effort() {
+        let _env = scratch_env();
         let mut state = test_repl_state();
-        let before = state.reasoning_effort;
+        // Pinned, so the ring below does not depend on the settings file.
+        state.reasoning_effort = ReasoningEffort::Off;
         toggle_thinking(&mut state);
-        assert_ne!(state.reasoning_effort, before);
+        assert_eq!(state.reasoning_effort, ReasoningEffort::High);
+        toggle_thinking(&mut state);
+        assert_eq!(state.reasoning_effort, ReasoningEffort::Off);
         cycle_thinking_level(&mut state);
-        cycle_thinking_level(&mut state); // walk at least two stops
+        assert_eq!(state.reasoning_effort, ReasoningEffort::High);
+        cycle_thinking_level(&mut state);
+        assert_eq!(state.reasoning_effort, ReasoningEffort::Max);
+        cycle_thinking_level(&mut state);
+        assert_eq!(
+            state.reasoning_effort,
+            ReasoningEffort::Off,
+            "the cycle key walks the whole ring"
+        );
     }
 }
