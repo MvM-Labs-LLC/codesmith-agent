@@ -8723,6 +8723,7 @@ mod tests {
     /// used to leave its `Connecting` slot in the table: every later call
     /// for that server waited on a mutex nobody holds.
     #[tokio::test]
+    #[allow(clippy::await_holding_lock)] // env guard intentionally spans the awaits
     async fn a_dropped_connect_leaves_no_connecting_slot() {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
         use tokio::net::TcpListener;
