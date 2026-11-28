@@ -3304,6 +3304,7 @@ mod tests {
                 env::remove_var("WANJIE_ARK_BASE_URL");
                 env::remove_var("WANJIE_BASE_URL");
                 env::remove_var("WANJIE_MAAS_BASE_URL");
+                env::remove_var("VOLCENGINE_MODEL");
                 env::remove_var("WANJIE_ARK_MODEL");
                 env::remove_var("WANJIE_MODEL");
                 env::remove_var("WANJIE_MAAS_MODEL");
