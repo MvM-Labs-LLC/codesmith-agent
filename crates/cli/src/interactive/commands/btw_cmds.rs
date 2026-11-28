@@ -66,6 +66,24 @@ fn record(session_id: Option<&str>, question: &str, answer: &str) -> Result<(), 
     writeln!(file, "{entry}").map_err(|err| format!("{}: {err}", path.display()))
 }
 
+/// Why `/btw` answers without a model call: a bare `/btw` prints its usage,
+/// and an empty session has nothing to answer from. `None` sends the
+/// question to the model.
+fn refusal(state: &ReplState, question: &str) -> Option<&'static str> {
+    let question = question.trim();
+    if question.is_empty() {
+        Some(
+            "usage: /btw <question> — answered from this session's conversation, without tools, and not added to it",
+        )
+    } else if state.api_messages.is_empty() {
+        Some(
+            "nothing to answer from yet — /btw reads the session's own conversation, so ask it after a turn",
+        )
+    } else {
+        None
+    }
+}
+
 /// Run a side question: ask, print, record.
 ///
 /// Returns `Ok(())` even when the model call fails after printing the error,
@@ -75,20 +93,8 @@ fn record(session_id: Option<&str>, question: &str, answer: &str) -> Result<(), 
 pub async fn ask(state: &ReplState, question: &str) -> anyhow::Result<()> {
     let owned_question = question.trim().to_string();
     let question = owned_question.as_str();
-    if question.is_empty() {
-        println!(
-            "{}",
-            "usage: /btw <question> — answered from this session's conversation, without tools, and not added to it"
-                .dimmed()
-        );
-        return Ok(());
-    }
-    if state.api_messages.is_empty() {
-        println!(
-            "{}",
-            "nothing to answer from yet — /btw reads the session's own conversation, so ask it after a turn"
-                .dimmed()
-        );
+    if let Some(message) = refusal(state, question) {
+        println!("{}", message.dimmed());
         return Ok(());
     }
 
@@ -203,28 +209,50 @@ mod tests {
 
     /// The two guards before any model call: a bare `/btw` prints usage and
     /// an empty session has nothing to answer from — neither reaches the
-    /// model, so neither is a network test.
+    /// model, so neither is a network test. Asserted on the decision:
+    /// `ask` returns `Ok(())` on every branch, a failed model call included,
+    /// so its result and an absent record would prove nothing on their own.
     #[tokio::test]
     async fn ask_refuses_empty_questions_and_empty_sessions() {
         let _guard = lock_test_env();
         let home = tempfile::tempdir().expect("tempdir");
         let _env =
             codesmith_agent_runtime::test_support::EnvVarGuard::set("CODESMITH_HOME", home.path());
-        let state = test_repl_state();
+        let mut state = test_repl_state();
         assert!(
             state.api_messages.is_empty(),
             "a fresh state has no conversation to answer from"
         );
 
+        // Which guard refuses, by the message it prints.
+        let usage = refusal(&state, "   ").expect("a bare /btw is refused");
+        assert!(usage.starts_with("usage:"), "{usage}");
+        let empty = refusal(&state, "what happened so far?").expect("an empty session is refused");
+        assert!(empty.starts_with("nothing to answer from"), "{empty}");
+
+        // `ask` refuses and records nothing. The blank question on the empty
+        // session is the one call that no single broken guard sends to a model.
         ask(&state, "   ")
             .await
             .expect("usage branch is not an error");
-        ask(&state, "what happened so far?")
-            .await
-            .expect("empty-session branch is not an error");
         assert!(
             !home.path().join("side-questions.jsonl").exists(),
             "no exchange happened, so none was recorded"
+        );
+
+        // With a conversation behind it the same question goes to the model:
+        // the guards refuse these two cases, not everything.
+        state.api_messages = std::sync::Arc::new(vec![crate::models::Message {
+            role: "user".to_string(),
+            content: vec![crate::models::ContentBlock::Text {
+                text: "read the config".to_string(),
+                cache_control: None,
+            }],
+        }]);
+        assert!(refusal(&state, "what happened so far?").is_none());
+        assert!(
+            refusal(&state, "   ").is_some(),
+            "the usage guard comes first"
         );
     }
 }
