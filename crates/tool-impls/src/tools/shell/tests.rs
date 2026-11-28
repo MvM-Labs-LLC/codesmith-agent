@@ -2558,11 +2558,6 @@ async fn shell_progress_emits_throttles_and_tails_excerpts() {
         1,
         "within-interval output waits"
     );
-    // ...and unchanged lengths are a no-op.
-    progress
-        .checkpoint(&ctx, "out1\nmore\n", 10, "", 0, false)
-        .await;
-    assert_eq!(seen.lock().unwrap().len(), 1);
 
     // Once the interval elapsed, the new slice (not the whole stream) emits.
     progress.last_emit = Some(Instant::now() - Duration::from_secs(2));
@@ -2574,6 +2569,19 @@ async fn shell_progress_emits_throttles_and_tails_excerpts() {
     assert!(
         got[1].2.contains("more") && !got[1].2.contains("out1\n"),
         "message carries only the new output: {got:?}"
+    );
+
+    // Unchanged lengths are a no-op even with the interval open: the guard
+    // compares against the last emitted lengths, so inside the interval it
+    // was the throttle that answered, never the guard.
+    progress.last_emit = Some(Instant::now() - Duration::from_secs(2));
+    progress
+        .checkpoint(&ctx, "out1\nmore\n", 10, "", 0, false)
+        .await;
+    assert_eq!(
+        seen.lock().unwrap().len(),
+        2,
+        "nothing new to report: no checkpoint"
     );
 
     // A truncated excerpt reports the tail of the non-empty stream.
