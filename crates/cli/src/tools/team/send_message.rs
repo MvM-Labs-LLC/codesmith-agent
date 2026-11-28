@@ -455,6 +455,34 @@ impl SendMessageTool {
                     .and_then(|v| v.as_str())
                     .unwrap_or("No reason provided")
                     .to_string();
+                // The same two checks as the approval: the rejection must be
+                // bound to a real, outstanding shutdown request issued to
+                // THIS sender, and addressed to the lead. Without them a
+                // member could mark a request issued to a teammate as
+                // answered by "rejecting" its id.
+                if recipient != team_lead_name() {
+                    return Err(ToolError::invalid_input(
+                        "shutdown_rejected must be addressed to the team lead",
+                    ));
+                }
+                let mailbox = read_mailbox(sender_name, team_name).map_err(|e| {
+                    ToolError::execution_failed(format!("Failed to read mailbox: {e}"))
+                })?;
+                let pending = mailbox.iter().any(|msg| {
+                    matches!(
+                        parse_structured_protocol_from(&msg.text, &msg.from),
+                        Some(StructuredProtocolMessage::ShutdownRequest {
+                            request_id: id,
+                            from,
+                            ..
+                        }) if id == request_id && from == team_lead_name()
+                    )
+                });
+                if !pending {
+                    return Err(ToolError::invalid_input(format!(
+                        "No outstanding shutdown request '{request_id}' issued to '{sender_name}'"
+                    )));
+                }
                 if request_already_handled(&request_id) {
                     return Err(ToolError::invalid_input(format!(
                         "Shutdown request '{request_id}' was already answered"
@@ -1521,6 +1549,74 @@ mod tests {
             .await
             .expect_err("already answered");
         assert!(err.to_string().contains("already answered"), "{err}");
+    }
+
+    /// The rejection carries the same two checks as the approval. Without
+    /// them a member could mark a request issued to a teammate as answered
+    /// by "rejecting" its id, and a rejection could be delivered anywhere.
+    #[tokio::test]
+    async fn a_rejection_is_bound_to_an_outstanding_request_and_addressed_to_the_lead() {
+        let _guard = lock_test_env();
+        let _home = ScopedCodeSmithHome::new();
+        create_team_file(&make_team("auth-test")).expect("team");
+        let (tool, _ctx) = setup().await;
+        let worker = context_with_sender(Some("worker1".to_string()));
+
+        let err = tool
+            .execute(
+                json!({
+                    "to": team_lead_name(),
+                    "message": {"type": "shutdown_rejected", "request_id": "req-fabricated"}
+                }),
+                &worker,
+            )
+            .await
+            .expect_err("a rejection of a request nobody issued is refused");
+        assert!(
+            err.to_string().contains("No outstanding shutdown request"),
+            "{err}"
+        );
+
+        // With a real request outstanding, the rejection still has to be
+        // addressed to the lead.
+        let request = tool
+            .execute(
+                shutdown_request_input(),
+                &context_with_sender(Some(team_lead_name().to_string())),
+            )
+            .await
+            .expect("lead must be allowed");
+        let request_id = serde_json::from_str::<serde_json::Value>(&request.content)
+            .expect("request result json")["request_id"]
+            .as_str()
+            .expect("request_id")
+            .to_string();
+        let err = tool
+            .execute(
+                json!({
+                    "to": "worker1",
+                    "message": {"type": "shutdown_rejected", "request_id": request_id}
+                }),
+                &worker,
+            )
+            .await
+            .expect_err("a rejection must be addressed to the lead");
+        assert!(
+            err.to_string().contains("addressed to the team lead"),
+            "{err}"
+        );
+
+        // The refused attempt marked nothing: the same request can still be
+        // rejected properly.
+        tool.execute(
+            json!({
+                "to": team_lead_name(),
+                "message": {"type": "shutdown_rejected", "request_id": request_id}
+            }),
+            &worker,
+        )
+        .await
+        .expect("the request was left unanswered by the refused attempts");
     }
 
     /// Seed the lead's mailbox with an outstanding plan approval request
