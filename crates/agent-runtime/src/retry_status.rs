@@ -22,6 +22,11 @@
 //!   global reflects whichever turn retried last. A reader has to gate on
 //!   the main-turn shape before rendering, or a background sub-agent's
 //!   retry shows up as the foreground's own.
+//! - The tests live in `tests/retry_status.rs`, in a process of their own.
+//!   In this crate's unit-test binary every test that drives a failing
+//!   model stream writes this global through production code, and a write
+//!   landing between a test's setter and its `snapshot()` flips the
+//!   assertion. Keep them there.
 
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
@@ -73,15 +78,6 @@ impl RetryState {
             ),
             _ => None,
         }
-    }
-
-    /// Whether the failure row should still be shown. Mirrors the
-    /// "until next turn" rule in the issue spec; the engine clears it
-    /// explicitly via [`clear`] on `TurnStarted`.
-    #[cfg(test)]
-    #[must_use]
-    pub fn is_failed(&self) -> bool {
-        matches!(self, Self::Failed { .. })
     }
 }
 
@@ -161,89 +157,4 @@ pub fn failed(reason: impl Into<String>) {
 /// failure row doesn't bleed into the next turn.
 pub fn clear() {
     *cell().lock().unwrap_or_else(|e| e.into_inner()) = RetryState::Idle;
-}
-
-/// Test helper: serialize tests that touch the global state so cargo's
-/// parallel runner can't observe a torn read. The guard is exported so
-/// tests in *other* modules (e.g. footer rendering tests) can hold the
-/// same lock as the ones in `retry_status::tests`.
-#[cfg(test)]
-pub fn test_guard() -> std::sync::MutexGuard<'static, ()> {
-    static GUARD: Mutex<()> = Mutex::new(());
-    GUARD.lock().unwrap_or_else(|e| e.into_inner())
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    /// Acquire the cross-module test guard from [`super::test_guard`] and
-    /// reset state to `Idle` before yielding to the test body.
-    fn setup() -> std::sync::MutexGuard<'static, ()> {
-        let g = test_guard();
-        clear();
-        g
-    }
-
-    #[test]
-    fn idle_by_default_after_clear() {
-        let _g = setup();
-        assert!(matches!(snapshot(), RetryState::Idle));
-        assert_eq!(snapshot().seconds_remaining(), None);
-    }
-
-    #[test]
-    fn start_then_succeeded_returns_to_idle() {
-        let _g = setup();
-        start(1, Duration::from_secs(5), "rate limited");
-        let s = snapshot();
-        assert!(matches!(s, RetryState::Active(_)));
-        let remaining = s.seconds_remaining().unwrap();
-        assert!(remaining <= 5, "{remaining}");
-        succeeded();
-        assert!(matches!(snapshot(), RetryState::Idle));
-    }
-
-    #[test]
-    fn failed_persists_until_clear() {
-        let _g = setup();
-        failed("upstream 500");
-        let s = snapshot();
-        assert!(s.is_failed());
-        if let RetryState::Failed { reason, .. } = s {
-            assert_eq!(reason, "upstream 500");
-        } else {
-            panic!("expected Failed");
-        }
-        clear();
-        assert!(matches!(snapshot(), RetryState::Idle));
-    }
-
-    #[test]
-    fn deadline_in_past_yields_zero_remaining() {
-        let _g = setup();
-        // Bypass `start` so we can plant a deadline already in the past.
-        if let Ok(mut s) = cell().lock() {
-            *s = RetryState::Active(RetryBanner {
-                attempt: 2,
-                deadline: Instant::now() - Duration::from_secs(1),
-                reason: "test".into(),
-            });
-        }
-        assert_eq!(snapshot().seconds_remaining(), Some(0));
-        clear();
-    }
-
-    #[test]
-    fn start_with_huge_delay_degrades_instead_of_panicking() {
-        // `Instant::now() + Duration` panics on overflow; a bogus
-        // Retry-After-derived delay must clamp, not crash the caller.
-        let _g = setup();
-        start(1, Duration::from_secs(u64::MAX), "rate limited");
-        let s = snapshot();
-        assert!(matches!(s, RetryState::Active(_)), "{s:?}");
-        // Clamped deadline is "now or already due" — never negative.
-        assert!(s.seconds_remaining() <= Some(1));
-        clear();
-    }
 }
