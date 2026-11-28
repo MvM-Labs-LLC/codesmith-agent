@@ -825,14 +825,19 @@ mod tests {
     #[test]
     fn block_cap_counts_across_message_content_blocks() {
         // FACT_BLOCKS_PER_MESSAGE is a per-message cap: a message with
-        // several ToolResult blocks must not capture 3 × blocks.
+        // several ToolResult blocks must not capture 3 × blocks. Every
+        // block offers more fences than the whole message may keep: with
+        // one fence per block, a per-block counter also added 3.
         let mut ledger = FactLedger::default();
         let message = Message {
             role: "user".to_string(),
             content: (0..3)
                 .map(|i| ContentBlock::ToolResult {
                     tool_use_id: format!("t{i}"),
-                    content: format!("```json\n{{\"part\": {i}}}\n```"),
+                    content: (0..3)
+                        .map(|j| format!("```json\n{{\"part\": {i}-{j}}}\n```"))
+                        .collect::<Vec<_>>()
+                        .join("\n"),
                     is_error: None,
                     content_blocks: None,
                 })
@@ -842,6 +847,16 @@ mod tests {
         let added = ledger.accumulate(std::iter::once(&message), None);
 
         assert_eq!(added, FACT_BLOCKS_PER_MESSAGE);
+        // The cap stops at the first block that fills it: the two later
+        // blocks contribute nothing.
+        assert_eq!(ledger.entries.len(), FACT_BLOCKS_PER_MESSAGE);
+        for (j, entry) in ledger.entries.iter().enumerate() {
+            assert_eq!(
+                entry.text,
+                format!("{{\"part\": 0-{j}}}"),
+                "only the first block's fences are kept"
+            );
+        }
     }
 
     #[test]
