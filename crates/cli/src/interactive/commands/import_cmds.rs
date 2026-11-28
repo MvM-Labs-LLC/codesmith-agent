@@ -1248,21 +1248,31 @@ env = { TOKEN = 12345, VERBOSE = false, RATIO = 1.5 }
         );
     }
 
-    /// No positional word scans every source; with nothing found the
-    /// command reports and writes nothing (also covers each source's
-    /// extra-notes surface on a present home).
+    /// No positional word scans every source: a server that only Cursor
+    /// defines is found and, with `--yes`, written.
     #[tokio::test]
-    async fn run_without_a_source_word_scans_every_source_and_finds_nothing() {
+    async fn run_without_a_source_word_scans_every_source() {
         let _env = scratch_env();
+        let home = std::path::PathBuf::from(std::env::var("HOME").unwrap());
+        write(
+            &home,
+            ".cursor/mcp.json",
+            &serde_json::json!({"mcpServers": {"cursor-only": {"command": "cursor-command"}}})
+                .to_string(),
+        );
         let out = tempfile::tempdir().expect("tempdir");
         let mcp_path = out.path().join("mcp.json");
         let state = test_repl_state(mcp_path.clone());
 
-        run(&state, "--dry-run", false).await;
+        run(&state, "", true).await;
 
-        assert!(
-            !mcp_path.exists(),
-            "nothing was found, so nothing may be written"
+        let config: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&mcp_path).expect("written"))
+                .expect("mcp.json parses");
+        assert_eq!(
+            config["servers"]["cursor-only"]["command"],
+            serde_json::json!("cursor-command"),
+            "the default scans every source, not Claude alone"
         );
     }
 

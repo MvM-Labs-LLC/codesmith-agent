@@ -645,8 +645,9 @@ mod tests {
         system_prompt(&state);
     }
 
+    /// Print-only: which window the table shows is not read back.
     #[test]
-    fn cache_table_rejects_non_numeric_arg_and_prints_history() {
+    fn cache_table_prints_history_whatever_the_argument() {
         let mut state = test_repl_state();
         state.session.turn_cache_history = std::collections::VecDeque::from(vec![
             crate::app_state::TurnCacheRecord {
@@ -669,18 +670,18 @@ mod tests {
         cache(&state, None);
     }
 
+    /// Print-only: `diff` says which branch ran, and nothing here reads it.
     #[tokio::test]
-    async fn diff_reports_failure_outside_a_git_repository() {
+    async fn diff_does_not_panic_outside_a_git_repository() {
         let tmp = tempfile::tempdir().expect("tempdir");
         let mut state = test_repl_state();
         state.workspace = tmp.path().to_path_buf();
-        // A plain tempdir is not a git worktree: both git invocations exit
-        // non-zero and the handler must say so instead of "no changes".
         diff(&state).await;
     }
 
+    /// Print-only, and needs `git` on PATH: without it the test returns.
     #[tokio::test]
-    async fn diff_reports_clean_tree_inside_an_empty_repository() {
+    async fn diff_does_not_panic_on_a_clean_tree() {
         let tmp = tempfile::tempdir().expect("tempdir");
         let git_ok = std::process::Command::new("git")
             .arg("init")
@@ -697,8 +698,9 @@ mod tests {
         diff(&state).await;
     }
 
+    /// Print-only: which message `/edit` prints is not read back.
     #[test]
-    fn edit_prints_last_user_message_only_when_nonempty() {
+    fn edit_prints_for_a_blank_and_a_non_blank_last_message() {
         let mut state = test_repl_state();
         state.api_messages = Arc::new(vec![
             user_message("first question"),

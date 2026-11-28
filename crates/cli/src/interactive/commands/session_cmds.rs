@@ -1864,7 +1864,7 @@ mod tests {
     /// invalid ones before any engine contact (none here — engine-less is a
     /// real REPL mode and stays silent).
     #[tokio::test]
-    async fn compact_parses_modes_and_rejects_invalid_indexes() {
+    async fn compact_does_not_panic_across_modes_and_indexes() {
         let _env = scratch_env();
         let mut state = test_repl_state();
 
@@ -1989,7 +1989,7 @@ mod tests {
 
     /// The write-failure branch (target is a directory) reports cleanly.
     #[test]
-    fn export_onto_a_directory_reports_failure() {
+    fn export_onto_a_directory_does_not_panic() {
         let _env = scratch_env();
         let out = tempfile::tempdir().expect("tempdir");
         let state = test_repl_state();

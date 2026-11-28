@@ -782,7 +782,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn list_skills_filters_prefixes_and_reports_empty_dirs() {
+    async fn list_skills_prints_across_prefixes() {
         let _env = scratch_env();
         let tmp = tempfile::tempdir().expect("tempdir");
         let skills = tmp.path().join("skills");
@@ -804,7 +804,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn run_skill_validates_usage_and_unknown_names() {
+    async fn run_skill_does_not_panic_across_its_argument_shapes() {
         let _env = scratch_env();
         let tmp = tempfile::tempdir().expect("tempdir");
         let skills = tmp.path().join("skills");
@@ -827,7 +827,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn review_and_bundled_activations_report_failures_cleanly() {
+    async fn review_and_bundled_activations_do_not_panic_without_an_engine() {
         let _env = scratch_env();
         let tmp = tempfile::tempdir().expect("tempdir");
         let skills = tmp.path().join("skills");
@@ -846,7 +846,7 @@ mod tests {
     }
 
     #[test]
-    fn skill_doctor_reports_on_discovered_skills() {
+    fn skill_doctor_prints_with_and_without_discovered_skills() {
         let _env = scratch_env();
         let tmp = tempfile::tempdir().expect("tempdir");
         let skills = tmp.path().join("skills");

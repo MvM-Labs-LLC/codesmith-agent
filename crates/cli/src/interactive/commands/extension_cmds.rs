@@ -447,7 +447,7 @@ mod tests {
     /// registry (the builtin slot is always there) and the census line
     /// names main turn and sub-agent depths.
     #[test]
-    fn status_lists_turn_executor_slots() {
+    fn in_flight_summary_reports_turns_per_depth() {
         let options = crate::app_state::InteractiveOptions {
             load_project_presets: false,
             model: "test-model".to_string(),
@@ -524,7 +524,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn extension_command_routes_and_reports_errors_cleanly() {
+    async fn extension_command_does_not_panic_across_its_subcommands() {
         #![allow(clippy::await_holding_lock)]
         let _env = scratch_env();
         let tmp = tempfile::tempdir().expect("tempdir");

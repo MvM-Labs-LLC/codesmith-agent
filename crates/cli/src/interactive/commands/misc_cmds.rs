@@ -1800,7 +1800,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn network_command_reports_and_validates() {
+    async fn network_command_prints_across_subcommands() {
         let _env = scratch_env();
         let state = state_in(&std::env::temp_dir());
         network(&state, None).await;
@@ -1940,12 +1940,29 @@ mod tests {
         note(&state, Some("list")); // empty
         note(&state, Some("write the release notes"));
         note(&state, Some("follow up on the flaky test"));
+        let stored = std::fs::read_to_string(&notes).expect("notes store");
+        assert!(
+            stored.contains("write the release notes")
+                && stored.contains("follow up on the flaky test"),
+            "both notes are on disk: {stored}"
+        );
         note(&state, Some("list"));
         note(&state, Some("show 1"));
         note(&state, Some("show 9")); // out of range
         note(&state, Some("show x")); // not a number
         note(&state, Some("remove 1"));
+        let left = std::fs::read_to_string(&notes).expect("notes store");
+        assert!(
+            !left.contains("write the release notes")
+                && left.contains("follow up on the flaky test"),
+            "remove 1 drops the first note and keeps the second: {left}"
+        );
         note(&state, Some("remove 9"));
+        assert_eq!(
+            std::fs::read_to_string(&notes).expect("notes store"),
+            left,
+            "an out-of-range index removes nothing"
+        );
         note(&state, Some("path"));
         note(&state, Some("help"));
         note(&state, Some("clear"));
@@ -1988,7 +2005,7 @@ mod tests {
     }
 
     #[test]
-    fn release_notes_pick_sections() {
+    fn release_notes_prints_across_argument_shapes() {
         let _env = scratch_env();
         let state = state_in(&std::env::temp_dir());
         release_notes(&state, None);
@@ -2013,8 +2030,24 @@ mod tests {
         )
         .expect("write");
         reload_skills(&mut state).await; // + fresh-skill
+        assert!(
+            state
+                .skill_baseline
+                .as_ref()
+                .is_some_and(|names| names.contains(&"fresh-skill".to_string())),
+            "the baseline follows what is on disk: {:?}",
+            state.skill_baseline
+        );
         std::fs::remove_dir_all(&skill_dir).expect("remove");
         reload_skills(&mut state).await; // - fresh-skill
+        assert!(
+            state
+                .skill_baseline
+                .as_ref()
+                .is_none_or(|names| !names.contains(&"fresh-skill".to_string())),
+            "a removed skill leaves the baseline: {:?}",
+            state.skill_baseline
+        );
     }
 
     #[tokio::test]

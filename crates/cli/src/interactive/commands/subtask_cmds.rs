@@ -106,7 +106,7 @@ mod tests {
     /// engine-present spawn path needs a running engine (engine integration
     /// territory), not a unit test.
     #[tokio::test]
-    async fn empty_tasks_and_missing_engines_are_refused() {
+    async fn run_without_an_engine_does_not_panic_for_a_blank_or_a_real_task() {
         let _guard = codesmith_agent_runtime::test_support::lock_test_env();
         let mut state = test_state();
         assert!(state.engine.is_none(), "a fresh REPL state has no engine");
