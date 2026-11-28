@@ -352,10 +352,6 @@ mod tests {
         assert!(mock.rx_op.try_recv().is_err(), "and sends the engine no op");
     }
 
-    /// The gate alone (no engine, no pump): `hold` parks the reading side
-    /// before returning and `release` unparks it. This is the ownership
-    /// handshake the real pump runs; here it is driven by a stand-in task
-    /// so the ordering (ack strictly after parking) can be asserted.
     /// A stand-in for `run`: the real park loop and the real park-on-hold
     /// publish, with nothing to read in between — the reading arm just
     /// waits for the next ownership change.
@@ -383,12 +379,12 @@ mod tests {
         (owned_tx, parked_rx, task)
     }
 
-    /// The gate alone (no engine, no pump): `hold` returns only once the
-    /// pump is parked and `release` unparks it — the ownership handshake
-    /// the real pump runs, driven by a stand-in task so the ordering can be
-    /// asserted.
+    /// The handshake functions alone (`hold`, `park_while_owned`), with a
+    /// stand-in for the reading side so the ordering can be asserted. The
+    /// gate type and the real read loop are
+    /// `idle_pump_reads_only_while_released_and_parks_on_hold`.
     #[tokio::test]
-    async fn gate_hold_waits_for_the_pump_to_park_and_release_resumes() {
+    async fn hold_returns_only_once_the_reading_side_is_parked() {
         let (owned_tx, parked_rx, pump_task) = stand_in_pump();
 
         // Release first (the main loop calls `release` before readline);
@@ -440,5 +436,149 @@ mod tests {
         .expect("a release the pump never saw must not hang the next hold");
 
         pump_task.abort();
+    }
+
+    fn test_repl_state() -> ReplState {
+        let options = crate::app_state::InteractiveOptions {
+            load_project_presets: false,
+            model: "test-model".to_string(),
+            workspace: std::env::temp_dir(),
+            config_path: None,
+            config_profile: None,
+            allow_shell: false,
+            max_subagents: 2,
+            skills_dir: std::env::temp_dir(),
+            memory_path: std::env::temp_dir().join("memory.md"),
+            mcp_config_path: std::env::temp_dir().join("mcp.json"),
+            use_memory: false,
+            start_in_agent_mode: true,
+            yolo: false,
+            resume_session_id: None,
+            initial_input: None,
+        };
+        ReplState::new(options, &crate::config::Config::default())
+    }
+
+    /// The next decision the engine receives on its user-input channel.
+    async fn next_user_input(
+        rx: &mut tokio::sync::mpsc::Receiver<crate::core::engine::UserInputDecision>,
+    ) -> crate::core::engine::UserInputDecision {
+        tokio::time::timeout(std::time::Duration::from_secs(5), rx.recv())
+            .await
+            .expect("the pump must answer the prompt")
+            .expect("user-input channel open")
+    }
+
+    /// Take the next event the way the main loop does: the prompt's id, or
+    /// `None` when the channel is empty or holds another event. A reading
+    /// pump holds the receiver's lock for as long as it reads, so the lock
+    /// is taken under a bound: a pump still holding it after `hold` is the
+    /// defect this test reports, not a hang.
+    async fn take_event(mock: &crate::core::engine::MockEngineHandle) -> Option<String> {
+        let mut rx = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            mock.handle.rx_event.write(),
+        )
+        .await
+        .expect("the pump still holds the event channel after hold() returned");
+        match rx.try_recv() {
+            Ok(Event::UserInputRequired { id, .. }) => Some(id),
+            _ => None,
+        }
+    }
+
+    /// Let a runnable pump run before a negative assertion ("the pump left
+    /// the event alone"): a parked pump stays parked however long this waits.
+    async fn settle() {
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+
+    /// The gate itself — `IdlePump::start`, `release`, `hold` and the real
+    /// read loop — against the mock engine: who gets an event is the only
+    /// honest observation of who owns the channel. While parked the pump
+    /// leaves an event for the main loop; released, it takes one (the
+    /// cancellation it answers with is the proof); once `hold` returns it
+    /// takes none.
+    #[tokio::test]
+    // The env lock serializes `ReplState::new`'s settings read against the
+    // tests that redirect the environment; held across awaits as in
+    // `render.rs`'s plan tests.
+    #[allow(clippy::await_holding_lock)]
+    async fn idle_pump_reads_only_while_released_and_parks_on_hold() {
+        let _lock = codesmith_agent_runtime::test_support::lock_test_env();
+        let mock = crate::core::engine::mock_engine_handle();
+        // The mock leaves no receiver on the engine's user-input channel; a
+        // live one is what makes the pump's answer observable.
+        let (tx_user_input, mut rx_user_input) = tokio::sync::mpsc::channel(32);
+        let mut state = test_repl_state();
+        state.engine = Some(crate::core::engine::EngineHandle {
+            tx_user_input,
+            ..mock.handle.clone()
+        });
+        let pump = IdlePump::start(&state);
+        let question = |id: &str| Event::UserInputRequired {
+            id: id.to_string(),
+            request: codesmith_agent_runtime::user_input::UserInputRequest {
+                questions: Vec::new(),
+            },
+        };
+
+        // Parked from the start: the main loop is the sole reader.
+        mock.tx_event
+            .send(question("parked"))
+            .await
+            .expect("event channel open");
+        settle().await;
+        assert_eq!(
+            take_event(&mock).await.as_deref(),
+            Some("parked"),
+            "a parked pump leaves the event to the main loop"
+        );
+
+        // Released: the pump takes the next event — its answer is the proof.
+        pump.release();
+        mock.tx_event
+            .send(question("released"))
+            .await
+            .expect("event channel open");
+        let cancelled = next_user_input(&mut rx_user_input).await;
+        assert!(
+            matches!(
+                &cancelled,
+                crate::core::engine::UserInputDecision::Cancelled { id } if id == "released"
+            ),
+            "a released pump answers the event itself: {cancelled:?}"
+        );
+
+        // Hold: it returns only once the pump has parked, so the next event
+        // stays for the main loop.
+        tokio::time::timeout(std::time::Duration::from_secs(5), pump.hold())
+            .await
+            .expect("hold returns once the pump is parked");
+        mock.tx_event
+            .send(question("held"))
+            .await
+            .expect("event channel open");
+        settle().await;
+        assert_eq!(
+            take_event(&mock).await.as_deref(),
+            Some("held"),
+            "after hold() returns the main loop is the sole reader"
+        );
+
+        // Released again: reading resumes.
+        pump.release();
+        mock.tx_event
+            .send(question("again"))
+            .await
+            .expect("event channel open");
+        let cancelled = next_user_input(&mut rx_user_input).await;
+        assert!(
+            matches!(
+                &cancelled,
+                crate::core::engine::UserInputDecision::Cancelled { id } if id == "again"
+            ),
+            "the pump reads again after release: {cancelled:?}"
+        );
     }
 }
