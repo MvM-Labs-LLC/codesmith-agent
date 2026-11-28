@@ -1605,7 +1605,7 @@ allowed_sandbox_modes = ["read-only", "workspace-write"]
 ## 引擎为何剥离 XML/`[TOOL_CALL]` 文本
 
 codesmith 仅通过 API 工具通道（结构化的 `tool_use` / `tool_call` 项）
-发送和接收工具调用。`crates/cli/src/core/engine.rs` 中的流式循环会
+发送和接收工具调用。`crates/agent-runtime/src/engine/turn/stream.rs` 中的流式循环会
 识别一组固定的伪包装器起始标记——`[TOOL_CALL]`、`<codesmith:tool_call`、
 `<tool_call`、`<invoke `、`<function_calls>`——并将它们从可见的助手
 文本中清除，而绝不会把它们变成结构化工具调用。当包装器被剥离时，

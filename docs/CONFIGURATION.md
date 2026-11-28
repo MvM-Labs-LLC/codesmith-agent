@@ -1807,7 +1807,7 @@ configure reasoning effort.
 
 codesmith sends and receives tool calls only over the API tool channel
 (structured `tool_use` / `tool_call` items). The streaming loop in
-`crates/cli/src/core/engine.rs` recognizes a fixed set of fake-wrapper start
+`crates/agent-runtime/src/engine/turn/stream.rs` recognizes a fixed set of fake-wrapper start
 markers — `[TOOL_CALL]`, `<codesmith:tool_call`, `<tool_call`, `<invoke `,
 `<function_calls>` — and scrubs them from visible assistant text without ever
 turning them into structured tool calls. When a wrapper is stripped, the loop
