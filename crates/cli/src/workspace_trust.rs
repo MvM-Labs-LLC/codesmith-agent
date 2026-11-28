@@ -374,6 +374,28 @@ mod tests {
             "grant must also match itself in canonical form"
         );
         assert!(!trust.permits(Path::new("/etc/passwd")));
+
+        // The raw form differs from its canonical one only where the temp
+        // dir is non-canonical itself (macOS `/var` for `/private/var`);
+        // Linux hands out `/tmp/...` already canonical, and there the check
+        // above passes with the re-canonicalization deleted. A grant spelled
+        // through a symlinked directory is non-canonical on every unix host.
+        #[cfg(unix)]
+        {
+            let link = tmp.path().join("link");
+            std::os::unix::fs::symlink(tmp.path(), &link).unwrap();
+            let grant = link.join("data/notes");
+            assert_ne!(
+                grant,
+                grant.canonicalize().unwrap(),
+                "the fixture must be a non-canonical spelling of the grant"
+            );
+            let trust = WorkspaceTrust { paths: vec![grant] };
+            assert!(
+                trust.permits(&inner),
+                "a grant spelled through a symlink must match the canonicalized candidate"
+            );
+        }
     }
 
     /// The raw candidate form must never prefix-match a path that resolves
