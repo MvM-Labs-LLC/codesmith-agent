@@ -6019,8 +6019,10 @@ mod tests {
     }
 
     /// A fold closure that errors (script runtime error) or returns a
-    /// non-JSON value reports `Err` through the configure-built fold
-    /// adapter — the host's documented drop-the-projection input.
+    /// non-JSON value (a closure inside the returned map) reports `Err`
+    /// through the configure-built fold adapter — the host's documented
+    /// drop-the-projection input. Both projections start at their init, so
+    /// `None` after the fold is a drop, not a registration that never ran.
     #[test]
     fn message_projection_fold_error_paths() {
         let runner = crate::ExtensionRunner::new();
@@ -6032,7 +6034,7 @@ mod tests {
                 "fold-errors",
                 r#"
                     register_message_projection("errs", 0, |state, m| 1 / (m.role.len() - m.role.len()));
-                    register_message_projection("not_json", 0, |state, m| m.nonexistent);
+                    register_message_projection("not_json", 0, |state, m| #{ fn_value: || 0 });
                 "#,
             ),
             kv_for(&dir, "fold-errors"),
@@ -6050,10 +6052,17 @@ mod tests {
                 cache_control: None,
             }],
         };
-        // Both folds error; the hub's contract drops the projection (no
-        // panic, no state).
+        // Both are at their init before the fold…
+        assert_eq!(hub.state("fold-errors", "errs"), Some(serde_json::json!(0)));
+        assert_eq!(
+            hub.state("fold-errors", "not_json"),
+            Some(serde_json::json!(0))
+        );
+        // …and both folds error; the hub's contract drops the projection
+        // (no panic, no state).
         hub.fold_message(&msg);
         assert_eq!(hub.state("fold-errors", "errs"), None);
+        assert_eq!(hub.state("fold-errors", "not_json"), None);
     }
 
     /// Native registration validation arms fail the mod's load loudly:
