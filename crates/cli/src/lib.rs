@@ -1131,25 +1131,37 @@ pub(crate) fn run_config_command(store: &mut ConfigStore, command: ConfigCommand
 }
 
 pub(crate) fn run_model_command(command: ModelCommand) -> Result<()> {
+    for line in model_command_lines(command) {
+        println!("{line}");
+    }
+    Ok(())
+}
+
+/// The lines a `model` sub-command prints — the listed models, or the
+/// resolution — so a test can read what the command reports.
+fn model_command_lines(command: ModelCommand) -> Vec<String> {
     let registry = ModelRegistry::default();
     match command {
         ModelCommand::List { provider } => {
             let filter = provider.map(ProviderKind::from);
-            for model in registry.list().into_iter().filter(|m| match filter {
-                Some(p) => m.provider == p,
-                None => true,
-            }) {
-                println!("{} ({})", model.id, model.provider.as_str());
-            }
-            Ok(())
+            registry
+                .list()
+                .into_iter()
+                .filter(|model| match filter {
+                    Some(provider) => model.provider == provider,
+                    None => true,
+                })
+                .map(|model| format!("{} ({})", model.id, model.provider.as_str()))
+                .collect()
         }
         ModelCommand::Resolve { model, provider } => {
             let resolved = registry.resolve(model.as_deref(), provider.map(ProviderKind::from));
-            println!("requested: {}", resolved.requested.unwrap_or_default());
-            println!("resolved: {}", resolved.resolved.id);
-            println!("provider: {}", resolved.resolved.provider.as_str());
-            println!("used_fallback: {}", resolved.used_fallback);
-            Ok(())
+            vec![
+                format!("requested: {}", resolved.requested.unwrap_or_default()),
+                format!("resolved: {}", resolved.resolved.id),
+                format!("provider: {}", resolved.resolved.provider.as_str()),
+                format!("used_fallback: {}", resolved.used_fallback),
+            ]
         }
     }
 }
@@ -2845,22 +2857,52 @@ mod tests {
     }
 
     #[test]
-    fn model_command_lists_and_resolves() {
-        run_model_command(ModelCommand::List { provider: None }).expect("list all");
-        run_model_command(ModelCommand::List {
+    fn model_list_filters_by_provider() {
+        let all = model_command_lines(ModelCommand::List { provider: None });
+        let deepseek = model_command_lines(ModelCommand::List {
             provider: Some(ProviderArg::Deepseek),
-        })
-        .expect("list filtered");
-        run_model_command(ModelCommand::Resolve {
-            model: Some("deepseek-chat".to_string()),
-            provider: None,
-        })
-        .expect("resolve explicit");
-        run_model_command(ModelCommand::Resolve {
-            model: None,
-            provider: Some(ProviderArg::Deepseek),
-        })
-        .expect("resolve fallback");
+        });
+        // Unfiltered: every registry model, as `<id> (<provider>)`.
+        assert_eq!(all.len(), ModelRegistry::default().list().len());
+        assert!(all.iter().all(|line| line.contains(" (")), "{all:?}");
+        // Filtered: that provider's models only — a strict subset.
+        assert_eq!(
+            deepseek,
+            ["deepseek-v4-pro (deepseek)", "deepseek-v4-flash (deepseek)"]
+        );
+        assert!(deepseek.len() < all.len());
+        assert!(deepseek.iter().all(|line| all.contains(line)));
+    }
+
+    #[test]
+    fn model_resolve_reports_the_request_and_whether_it_fell_back() {
+        // A known model resolves to itself, without a fallback.
+        assert_eq!(
+            model_command_lines(ModelCommand::Resolve {
+                model: Some("deepseek-v4-flash".to_string()),
+                provider: None,
+            }),
+            [
+                "requested: deepseek-v4-flash",
+                "resolved: deepseek-v4-flash",
+                "provider: deepseek",
+                "used_fallback: false",
+            ]
+        );
+        // No model named: the provider's own first model, and the line says
+        // it is a fallback.
+        assert_eq!(
+            model_command_lines(ModelCommand::Resolve {
+                model: None,
+                provider: Some(ProviderArg::Openai),
+            }),
+            [
+                "requested: ",
+                "resolved: gpt-5",
+                "provider: openai",
+                "used_fallback: true",
+            ]
+        );
     }
 
     #[test]
