@@ -811,27 +811,25 @@ mod tests {
     }
 
     #[test]
+    #[cfg(unix)]
     fn symlink_escape_out_of_the_tier_root_is_dropped() {
         // Pins the canonicalized comparison: a symlink INSIDE the workspace
         // whose target resolves outside must not smuggle the target in.
-        #[cfg(unix)]
-        {
-            let tmp = tempdir().unwrap();
-            let ws = tmp.path().join("ws");
-            fs::create_dir_all(&ws).unwrap();
-            let secret_dir = tmp.path().join("secrets");
-            fs::create_dir_all(&secret_dir).unwrap();
-            write(&secret_dir.join("token.md"), "SECRET_BODY");
-            std::os::unix::fs::symlink(secret_dir.join("token.md"), ws.join("link.md")).unwrap();
-            write(&ws.join("AGENTS.md"), "@include link.md\nroot");
+        let tmp = tempdir().unwrap();
+        let ws = tmp.path().join("ws");
+        fs::create_dir_all(&ws).unwrap();
+        let secret_dir = tmp.path().join("secrets");
+        fs::create_dir_all(&secret_dir).unwrap();
+        write(&secret_dir.join("token.md"), "SECRET_BODY");
+        std::os::unix::fs::symlink(secret_dir.join("token.md"), ws.join("link.md")).unwrap();
+        write(&ws.join("AGENTS.md"), "@include link.md\nroot");
 
-            let merged = load_all_memory_tiers(&ws, None, &[]);
-            assert!(
-                !merged.contains("SECRET_BODY"),
-                "a symlink resolving outside the tier root must be dropped"
-            );
-            assert!(merged.contains("root"));
-        }
+        let merged = load_all_memory_tiers(&ws, None, &[]);
+        assert!(
+            !merged.contains("SECRET_BODY"),
+            "a symlink resolving outside the tier root must be dropped"
+        );
+        assert!(merged.contains("root"));
     }
 
     /// An `AGENTS.md` that exists but cannot be used (here a whitespace
@@ -851,27 +849,25 @@ mod tests {
     }
 
     #[test]
+    #[cfg(unix)]
     fn symlinked_tier_root_file_is_dropped() {
         // The tier's root file itself must obey the same containment as
         // include targets: `AGENTS.md -> ~/.ssh/id_rsa`-style symlinks (or
         // symlinked `.claude/rules` entries) must not load out-of-tier
         // content even though exists()/is_file() follow links.
-        #[cfg(unix)]
-        {
-            let tmp = tempdir().unwrap();
-            let ws = tmp.path().join("ws");
-            fs::create_dir_all(&ws).unwrap();
-            let secret_dir = tmp.path().join("secrets");
-            fs::create_dir_all(&secret_dir).unwrap();
-            write(&secret_dir.join("id_rsa.md"), "PRIVATE_KEY_BODY");
-            std::os::unix::fs::symlink(secret_dir.join("id_rsa.md"), ws.join("AGENTS.md")).unwrap();
+        let tmp = tempdir().unwrap();
+        let ws = tmp.path().join("ws");
+        fs::create_dir_all(&ws).unwrap();
+        let secret_dir = tmp.path().join("secrets");
+        fs::create_dir_all(&secret_dir).unwrap();
+        write(&secret_dir.join("id_rsa.md"), "PRIVATE_KEY_BODY");
+        std::os::unix::fs::symlink(secret_dir.join("id_rsa.md"), ws.join("AGENTS.md")).unwrap();
 
-            let merged = load_all_memory_tiers(&ws, None, &[]);
-            assert!(
-                !merged.contains("PRIVATE_KEY_BODY"),
-                "a tier-root file resolving outside the workspace must be dropped"
-            );
-        }
+        let merged = load_all_memory_tiers(&ws, None, &[]);
+        assert!(
+            !merged.contains("PRIVATE_KEY_BODY"),
+            "a tier-root file resolving outside the workspace must be dropped"
+        );
     }
 
     #[test]
@@ -924,6 +920,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(unix)]
     fn symlink_dedup_loads_a_file_once() {
         let tmp = tempdir().unwrap();
         let ws = tmp.path();
@@ -931,22 +928,14 @@ mod tests {
         write(&real, "REAL_BODY");
         // Two project candidates that both resolve to the same canonical file
         // via a symlink, plus a second include of the same path directly.
-        #[cfg(unix)]
-        {
-            std::os::unix::fs::symlink(&real, ws.join("link.md")).unwrap();
-            write(
-                &ws.join("AGENTS.md"),
-                "@include real.md\n@include link.md\nroot",
-            );
-            let merged = load_all_memory_tiers(ws, None, &[]);
-            // Symlink dedup: the body appears once despite two include paths.
-            assert_eq!(merged.matches("REAL_BODY").count(), 1);
-        }
-        #[cfg(not(unix))]
-        {
-            // Symlinks aren't reliably available on non-unix; just ensure no panic.
-            let _ = load_all_memory_tiers(ws, None, &[]);
-        }
+        std::os::unix::fs::symlink(&real, ws.join("link.md")).unwrap();
+        write(
+            &ws.join("AGENTS.md"),
+            "@include real.md\n@include link.md\nroot",
+        );
+        let merged = load_all_memory_tiers(ws, None, &[]);
+        // Symlink dedup: the body appears once despite two include paths.
+        assert_eq!(merged.matches("REAL_BODY").count(), 1);
     }
 
     #[test]
