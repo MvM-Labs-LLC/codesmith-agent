@@ -2258,14 +2258,20 @@ mod tests {
         if pdftotext_present {
             // pdftotext on a stub `%PDF-1.7\n%%EOF` cannot find a real
             // trailer/xref table and fails with `exit 1`. That failure
-            // text mentions pdftotext explicitly — proof we routed
-            // through Poppler rather than falling back to the bundled
-            // extractor. Validate by inspecting the error message.
+            // text names the Poppler route in its own words. The bare word
+            // `pdftotext` proved nothing: the bundled extractor's failure
+            // carries it too, in its "retry via pdftotext" hint, so a
+            // dispatch that fell back to the bundled route passed here on
+            // every poppler-equipped host.
             let err = outcome.expect_err("malformed PDF must surface the pdftotext error");
             let msg = err.to_string();
             assert!(
-                msg.contains("pdftotext"),
-                "error message must reference pdftotext; got {msg}"
+                msg.contains("pdftotext failed (exit"),
+                "not the Poppler route's failure; got {msg}"
+            );
+            assert!(
+                !msg.contains("pdf-extract failed"),
+                "the bundled extractor answered instead; got {msg}"
             );
         } else {
             let result = outcome.expect("binary_unavailable is a structured success, not an Err");
