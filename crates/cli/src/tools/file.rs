@@ -2028,14 +2028,70 @@ mod tests {
         assert_eq!(parse_pages_arg("abc"), None);
     }
 
-    /// Sample PDF shipped with the repo for parity tests against the
-    /// pure-Rust extractor. 38 pages, born-digital LaTeX (arXiv 2512.24601).
-    /// Path is workspace-root-relative because the fixture lives outside
-    /// the cli crate.
-    const SAMPLE_PDF_PATH: &str = "../../docs/2512.24601v2.pdf";
+    /// A minimal three-page PDF, one marker line per page — the fixture
+    /// for the extractor tests. Built here rather than committed: a
+    /// kilobyte of ASCII whose xref table must agree with the byte offsets.
+    /// (The arXiv paper these tests used to read is git-ignored, so they
+    /// returned before any assertion on every clean checkout.)
+    fn three_page_pdf(dir: &std::path::Path) -> std::path::PathBuf {
+        const MARKERS: [&str; 3] = ["PAGE ONE", "PAGE TWO", "PAGE THREE"];
+        // Objects 1-2 are the catalog and the page tree; each page is then
+        // followed by its content stream (pages 3/5/7, streams 4/6/8); the
+        // font is object 9.
+        let mut objects = vec![
+            "<< /Type /Catalog /Pages 2 0 R >>".to_string(),
+            "<< /Type /Pages /Kids [3 0 R 5 0 R 7 0 R] /Count 3 >>".to_string(),
+        ];
+        for (page, marker) in MARKERS.iter().enumerate() {
+            objects.push(format!(
+                "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] \
+                 /Resources << /Font << /F1 9 0 R >> >> /Contents {} 0 R >>",
+                4 + 2 * page
+            ));
+            let stream = format!("BT /F1 24 Tf 72 700 Td ({marker}) Tj ET\n");
+            objects.push(format!(
+                "<< /Length {} >>\nstream\n{stream}endstream",
+                stream.len()
+            ));
+        }
+        objects.push(
+            "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding >>"
+                .to_string(),
+        );
+        let mut pdf = String::from("%PDF-1.4\n");
+        let mut offsets = Vec::new();
+        for (number, body) in objects.iter().enumerate() {
+            offsets.push(pdf.len());
+            pdf.push_str(&format!("{} 0 obj\n{body}\nendobj\n", number + 1));
+        }
+        let xref = pdf.len();
+        pdf.push_str(&format!(
+            "xref\n0 {}\n0000000000 65535 f \n",
+            objects.len() + 1
+        ));
+        for offset in offsets {
+            pdf.push_str(&format!("{offset:010} 00000 n \n"));
+        }
+        pdf.push_str(&format!(
+            "trailer\n<< /Size {} /Root 1 0 R >>\nstartxref\n{xref}\n%%EOF\n",
+            objects.len() + 1
+        ));
+        let path = dir.join("three_pages.pdf");
+        fs::write(&path, pdf).expect("write the PDF fixture");
+        path
+    }
 
-    fn sample_pdf_present() -> bool {
-        std::path::Path::new(SAMPLE_PDF_PATH).exists()
+    /// Which of the three pages a text carries, matched by the word that
+    /// tells the markers apart — an extractor that drops or widens the
+    /// space in `PAGE ONE` still identifies the page.
+    fn pages_in(text: &str) -> Vec<u8> {
+        let mut pages = Vec::new();
+        for (word, page) in [("ONE", 1), ("TWO", 2), ("THREE", 3)] {
+            if text.contains(word) {
+                pages.push(page);
+            }
+        }
+        pages
     }
 
     #[test]
@@ -2084,32 +2140,23 @@ mod tests {
     }
 
     #[test]
-    fn read_pdf_via_pdf_extract_finds_known_title() {
-        // Skip when the fixture isn't checked out (sparse clones, shallow
-        // worktrees). Local dev + CI both have it.
-        if !sample_pdf_present() {
-            // Fixture not present (sparse / shallow checkout). Silent
-            // skip — `cargo test` reports the same `ok` either way.
-            return;
-        }
-        let path = std::path::PathBuf::from(SAMPLE_PDF_PATH);
+    fn read_pdf_via_pdf_extract_recovers_each_pages_text() {
+        let tmp = tempdir().expect("tempdir");
+        let path = three_page_pdf(tmp.path());
         let result = read_pdf_via_pdf_extract(&path, None).expect("extract whole PDF");
         assert!(result.success);
-        assert!(
-            result.content.contains("Recursive Language Models"),
-            "pdf-extract should recover the document title; got prefix {:?}",
-            &result.content.chars().take(200).collect::<String>()
+        assert_eq!(
+            pages_in(&result.content),
+            [1, 2, 3],
+            "every page in document order: {:?}",
+            result.content
         );
     }
 
     #[test]
     fn read_pdf_via_pdf_extract_respects_pages_window() {
-        if !sample_pdf_present() {
-            // Fixture not present (sparse / shallow checkout). Silent
-            // skip — `cargo test` reports the same `ok` either way.
-            return;
-        }
-        let path = std::path::PathBuf::from(SAMPLE_PDF_PATH);
+        let tmp = tempdir().expect("tempdir");
+        let path = three_page_pdf(tmp.path());
         let single = read_pdf_via_pdf_extract(&path, Some((1, 1))).expect("single page");
         let two = read_pdf_via_pdf_extract(&path, Some((1, 2))).expect("two pages");
         assert!(single.success);
@@ -2122,32 +2169,24 @@ mod tests {
             two.content.len(),
             single.content.len()
         );
-        // Title text lives on page 1 — must survive the window crop.
-        assert!(single.content.contains("Recursive Language Models"));
+        // Page 1's marker lives on page 1 — must survive the window crop.
+        assert!(single.content.contains("PAGE ONE"), "{}", single.content);
     }
 
     #[tokio::test]
     async fn read_file_pdf_path_uses_pdf_extract_by_default() {
-        if !sample_pdf_present() {
-            // Fixture not present (sparse / shallow checkout). Silent
-            // skip — `cargo test` reports the same `ok` either way.
-            return;
-        }
-        // The fixture lives outside the cli crate, so we point ToolContext
-        // at the workspace root and read by relative path. This exercises
-        // the full ReadFileTool::execute → is_pdf → read_pdf dispatch on
-        // the bundled extractor (no pdftotext required on the test host).
-        let workspace = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../");
-        let ctx = ToolContext::new(workspace);
+        // The fixture is generated inside the workspace: this exercises the
+        // full ReadFileTool::execute → is_pdf → read_pdf dispatch on the
+        // bundled extractor (no pdftotext required on the test host).
+        let tmp = tempdir().expect("tempdir");
+        three_page_pdf(tmp.path());
+        let ctx = ToolContext::new(tmp.path().to_path_buf());
         let result = ReadFileTool
-            .execute(json!({"path": "docs/2512.24601v2.pdf", "pages": "1"}), &ctx)
+            .execute(json!({"path": "three_pages.pdf", "pages": "1"}), &ctx)
             .await
             .expect("execute");
         assert!(result.success);
-        assert!(
-            result.content.contains("Recursive Language Models"),
-            "page-1 extraction must surface the title"
-        );
+        assert_eq!(pages_in(&result.content), [1], "{}", result.content);
     }
 
     /// Serialises tests that mutate `CODESMITH_CONFIG_PATH` so they don't
