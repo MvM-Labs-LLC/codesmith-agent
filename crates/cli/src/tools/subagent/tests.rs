@@ -3932,9 +3932,9 @@ async fn session_before_fork_cancel_vetoes_agent_spawn() {
 
 #[tokio::test]
 async fn session_before_fork_continue_proceeds_past_the_seam() {
-    // Continue (the default): the spawn runs its normal course — on the
-    // stub client it may fail later, but never with the veto error, and
-    // the seam was observed.
+    // Continue (the default): the seam was observed and the spawn is
+    // accepted. `execute` returns once the child is spawned and does not
+    // run it, so a refusal here is a refused spawn, whatever its reason.
     let (runner, seen) = runner_with_fork_handler(false).await;
     let tmp = tempdir().expect("tempdir");
     let mut runtime = stub_runtime();
@@ -3945,16 +3945,12 @@ async fn session_before_fork_continue_proceeds_past_the_seam() {
     )));
     let tool = AgentSpawnTool::new(manager, runtime).with_extension_runner(runner);
 
-    let outcome = tool
-        .execute(
-            serde_json::json!({"prompt": "map the repo"}),
-            &ToolContext::new(tmp.path().to_path_buf()),
-        )
-        .await;
-    assert!(
-        !matches!(&outcome, Err(e) if e.to_string().contains("vetoed")),
-        "no veto on Continue: {outcome:?}"
-    );
+    tool.execute(
+        serde_json::json!({"prompt": "map the repo"}),
+        &ToolContext::new(tmp.path().to_path_buf()),
+    )
+    .await
+    .expect("Continue does not refuse the spawn");
     assert!(
         seen.lock()
             .unwrap()
@@ -5251,12 +5247,12 @@ async fn coordinator_spawn_defaults_to_coordinator_worker() {
     let coordinator_context = ToolContext::new(tmp.path().to_path_buf())
         .with_mode(crate::app_state::AppMode::Coordinator);
     let tool = AgentSpawnTool::new(manager.clone(), runtime.clone());
-    let _ = tool
-        .execute(
-            serde_json::json!({"prompt": "probe the repo"}),
-            &coordinator_context,
-        )
-        .await;
+    tool.execute(
+        serde_json::json!({"prompt": "probe the repo"}),
+        &coordinator_context,
+    )
+    .await
+    .expect("the coordinator spawn is accepted");
     let spawned = manager.read().await.list();
     assert!(
         spawned
@@ -5278,12 +5274,12 @@ async fn coordinator_spawn_defaults_to_coordinator_worker() {
         4,
     )));
     let tool = AgentSpawnTool::new(manager_agent.clone(), runtime_agent);
-    let _ = tool
-        .execute(
-            serde_json::json!({"prompt": "probe the repo"}),
-            &ToolContext::new(tmp.path().to_path_buf()),
-        )
-        .await;
+    tool.execute(
+        serde_json::json!({"prompt": "probe the repo"}),
+        &ToolContext::new(tmp.path().to_path_buf()),
+    )
+    .await
+    .expect("the agent-mode spawn is accepted");
     let spawned = manager_agent.read().await.list();
     assert!(
         spawned
@@ -5308,13 +5304,17 @@ async fn coordinator_spawn_defaults_to_coordinator_worker() {
         4,
     )));
     let tool = AgentSpawnTool::new(manager_worker.clone(), runtime_worker);
-    let _ = tool
-        .execute(
-            serde_json::json!({"prompt": "probe from a worker"}),
-            &coordinator_context,
-        )
-        .await;
+    tool.execute(
+        serde_json::json!({"prompt": "probe from a worker"}),
+        &coordinator_context,
+    )
+    .await
+    .expect("the worker's spawn is accepted");
     let spawned = manager_worker.read().await.list();
+    assert!(
+        !spawned.is_empty(),
+        "the worker's spawn was accepted, so it is listed"
+    );
     assert!(
         spawned
             .iter()
