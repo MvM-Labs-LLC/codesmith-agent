@@ -1347,40 +1347,80 @@ mod tests {
     #[test]
     fn governed_keys_match_apply_to_config() {
         // The catalog's governed set must equal what the preset layer folds
-        // (presets.rs): 19 scalar/section dials + the known feature keys.
-        let mut governed: Vec<String> = catalog()
+        // (presets.rs) — and the fold is the oracle, not a second list. Two
+        // definitions that disagree on every dial are folded onto default
+        // configs: a catalog row differs between the two folds exactly when
+        // the fold writes it. (Against an untouched config the comparison
+        // would also count the keys of a section the fold materializes:
+        // `network.allow` beside a preset's `network.audit`.)
+        let unset = Config::default();
+        let opposite = |path: &str, way: bool| {
+            let current = effective_value(&unset, path)
+                .and_then(|value| value.as_bool())
+                .unwrap_or(false);
+            if way { !current } else { current }
+        };
+        let other = |path: &str, way: bool| match effective_value(&unset, path) {
+            Some(Json::String(current)) => {
+                format!("{current}-{}", if way { "x" } else { "y" })
+            }
+            _ => (if way { "x" } else { "y" }).to_string(),
+        };
+        let fold_all = |way: bool| {
+            let bool_of = |path: &str| Some(opposite(path, way));
+            let str_of = |path: &str| Some(other(path, way));
+            let mut folded = Config::default();
+            let deviated = apply_to_config(
+                &mut folded,
+                &PresetDefinitionToml {
+                    provider: str_of("provider"),
+                    reasoning_effort: str_of("reasoning_effort"),
+                    approval_policy: str_of("approval_policy"),
+                    sandbox_mode: str_of("sandbox_mode"),
+                    max_subagents: Some(if way { 7 } else { 5 }),
+                    tools_progressive_disclosure: bool_of("tools.progressive_disclosure"),
+                    features: Some(
+                        FEATURE_KEYS
+                            .iter()
+                            .map(|key| (key.to_string(), opposite(&format!("features.{key}"), way)))
+                            .collect(),
+                    ),
+                    index_enabled: bool_of("index.enabled"),
+                    lsp_enabled: bool_of("lsp.enabled"),
+                    lsp_include_warnings: bool_of("lsp.include_warnings"),
+                    snapshots_enabled: bool_of("snapshots.enabled"),
+                    sandbox_enabled: bool_of("sandbox.enabled"),
+                    memory_enabled: bool_of("memory.enabled"),
+                    memory_kod_enabled: bool_of("memory.kod_enabled"),
+                    context_enabled: bool_of("context.enabled"),
+                    context_project_pack: bool_of("context.project_pack"),
+                    capacity_enabled: bool_of("capacity.enabled"),
+                    auto_cost_saving: bool_of("auto.cost_saving"),
+                    network_audit: bool_of("network.audit"),
+                    strict_tool_mode: bool_of("strict_tool_mode"),
+                    ..Default::default()
+                },
+            );
+            // Nothing was set before the fold, so nothing can have deviated.
+            assert!(!deviated);
+            folded
+        };
+        let heads = fold_all(true);
+        let tails = fold_all(false);
+
+        let governed: Vec<&str> = catalog()
             .iter()
             .filter(|entry| entry.preset_governed)
-            .map(|entry| entry.path.to_string())
+            .map(|entry| entry.path)
             .collect();
-        let mut expected: Vec<String> = [
-            "provider",
-            "reasoning_effort",
-            "approval_policy",
-            "sandbox_mode",
-            "max_subagents",
-            "tools.progressive_disclosure",
-            "index.enabled",
-            "lsp.enabled",
-            "lsp.include_warnings",
-            "snapshots.enabled",
-            "memory.enabled",
-            "memory.kod_enabled",
-            "context.enabled",
-            "context.project_pack",
-            "capacity.enabled",
-            "auto.cost_saving",
-            "network.audit",
-            "sandbox.enabled",
-            "strict_tool_mode",
-        ]
-        .iter()
-        .map(|path| path.to_string())
-        .chain(FEATURE_KEYS.iter().map(|k| format!("features.{k}")))
-        .collect();
-        governed.sort_unstable();
-        expected.sort_unstable();
-        assert_eq!(governed, expected);
+        let folded_paths: Vec<&str> = catalog()
+            .iter()
+            .filter(|entry| {
+                effective_value(&heads, entry.path) != effective_value(&tails, entry.path)
+            })
+            .map(|entry| entry.path)
+            .collect();
+        assert_eq!(governed, folded_paths);
     }
 
     #[test]
