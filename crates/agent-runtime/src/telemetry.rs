@@ -279,11 +279,17 @@ impl TelemetrySink for LocalJsonlSink {
 /// a stray file path, code snippet, or PII cannot slip into a telemetry event
 /// without an explicit assertion at the call site.
 ///
+/// There is no `From<&str>` impl, so this does not compile — the barrier is
+/// checked at compile time, here:
+///
+/// ```compile_fail
+/// let v: codesmith_agent_runtime::telemetry::VerifiedAnalyticsMetadata = "x".into();
+/// ```
+///
+/// Construct consciously instead:
+///
 /// ```
 /// # use codesmith_agent_runtime::telemetry::VerifiedAnalyticsMetadata;
-/// // There is no `From<&str>` impl, so this would NOT compile:
-/// //   let v: VerifiedAnalyticsMetadata = "x".into();
-/// // Construct consciously instead:
 /// let v = VerifiedAnalyticsMetadata::verified("not-code-not-a-path");
 /// assert_eq!(v.as_str(), "not-code-not-a-path");
 /// ```
@@ -326,7 +332,11 @@ impl std::fmt::Display for VerifiedAnalyticsMetadata {
 /// replay outcome or a persistence-error string) through
 /// [`redact`](Self::redact). Use [`VerifiedAnalyticsMetadata::verified`]
 /// for values that can be statically verified as path/code-free; use this
-/// type for everything that cannot.
+/// type for everything that cannot. The barrier is checked at compile time:
+///
+/// ```compile_fail
+/// let r: codesmith_agent_runtime::telemetry::RedactedAnalyticsMetadata = String::from("x").into();
+/// ```
 // NOTE: deliberately NO `impl From<String> for RedactedAnalyticsMetadata`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RedactedAnalyticsMetadata(pub String);
@@ -492,11 +502,11 @@ mod tests {
     }
 
     #[test]
-    fn verified_analytics_metadata_requires_conscious_construction() {
+    fn verified_analytics_metadata_roundtrips_the_value() {
         let v = VerifiedAnalyticsMetadata::verified("aggregate-count");
         assert_eq!(v.as_str(), "aggregate-count");
         assert_eq!(v, VerifiedAnalyticsMetadata::verified("aggregate-count"));
-        // The newtype is transparent over String but has no From<&str>.
+        // Transparent over String; the barrier is the compile_fail doctest.
         assert_eq!(v.0, "aggregate-count");
     }
 
