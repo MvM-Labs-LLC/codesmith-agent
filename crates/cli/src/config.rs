@@ -4951,15 +4951,17 @@ fn load_single_config_file(path: &Path) -> Result<Config> {
 }
 
 fn apply_managed_overrides(config: &mut Config) -> Result<()> {
-    let path = config
-        .managed_config_path
-        .as_deref()
-        .map(expand_path)
-        .or_else(default_managed_config_path);
+    let explicit = config.managed_config_path.as_deref().map(expand_path);
+    let path = explicit.clone().or_else(default_managed_config_path);
     let Some(path) = path else {
         return Ok(());
     };
     if !path.exists() {
+        // A path the operator named is a referent, not an optional default:
+        // a missing one fails loud instead of skipping the overrides.
+        if explicit.is_some() {
+            anyhow::bail!("managed config file not found: {}", path.display());
+        }
         return Ok(());
     }
     let managed = load_single_config_file(&path)?;
@@ -4974,15 +4976,18 @@ fn apply_managed_overrides(config: &mut Config) -> Result<()> {
 /// preset tier — runs them again, so the allowlists always see the final
 /// result (CONFIGURATION.md: "can reject the final result at startup").
 pub(crate) fn apply_requirements(config: &mut Config) -> Result<()> {
-    let path = config
-        .requirements_path
-        .as_deref()
-        .map(expand_path)
-        .or_else(default_requirements_path);
+    let explicit = config.requirements_path.as_deref().map(expand_path);
+    let path = explicit.clone().or_else(default_requirements_path);
     let Some(path) = path else {
         return Ok(());
     };
     if !path.exists() {
+        // Same rule as the managed config: an explicit path is a referent.
+        // The built-in default being absent is the ordinary case — no
+        // requirements, nothing to enforce.
+        if explicit.is_some() {
+            anyhow::bail!("requirements file not found: {}", path.display());
+        }
         return Ok(());
     }
     let contents = fs::read_to_string(&path)
@@ -11741,26 +11746,60 @@ context_window = 200000
             .expect("the allowed values are ones the config can hold");
     }
 
-    /// A `requirements_path` naming no file enforces nothing — for a path
-    /// the operator configured explicitly, exactly as for the absent
-    /// built-in default. Pinned as what the code does today; whether an
-    /// explicit path should fail loud instead is an open product question
-    /// (`apply_managed_overrides` reads its `managed_config_path` the same
-    /// way), and this assertion changes with the answer.
+    /// A `requirements_path` the operator named and that names no file is
+    /// a missing referent: it fails loud, naming the path, instead of
+    /// enforcing nothing (a typo'd path used to disable every allowlist).
     #[test]
-    fn apply_requirements_enforces_nothing_for_a_missing_file() {
+    fn apply_requirements_fails_loud_for_a_missing_explicit_file() {
         let tmp = tempfile::tempdir().unwrap();
         let missing = tmp.path().join("nope.toml");
         assert!(!missing.exists());
 
-        // A posture a host allowlist commonly forbids, left exactly as set.
         let mut config = Config {
             approval_policy: Some("on-request".to_string()),
             requirements_path: Some(missing.display().to_string()),
             ..Config::default()
         };
-        apply_requirements(&mut config).expect("missing requirements file is a no-op");
-        assert_eq!(config.approval_policy.as_deref(), Some("on-request"));
+        let err = apply_requirements(&mut config)
+            .expect_err("an explicit requirements file must not be silently skipped");
+        assert!(err.to_string().contains("nope.toml"), "{err:#}");
+    }
+
+    /// The built-in default being absent is the ordinary case: no
+    /// requirements, nothing to enforce.
+    #[test]
+    fn apply_requirements_is_a_no_op_without_the_default_file() {
+        if default_requirements_path().is_some_and(|path| path.exists()) {
+            // This host has a real requirements file; nothing to assert here.
+            eprintln!("the default requirements file exists on this host: not asserted");
+            return;
+        }
+        let mut config = Config::default();
+        apply_requirements(&mut config).expect("no requirements file is a no-op");
+    }
+
+    #[test]
+    fn apply_managed_overrides_fails_loud_for_a_missing_explicit_file() {
+        let tmp = tempfile::tempdir().unwrap();
+        let missing = tmp.path().join("nope.toml");
+        assert!(!missing.exists());
+        let mut config = Config {
+            managed_config_path: Some(missing.display().to_string()),
+            ..Config::default()
+        };
+        let err = apply_managed_overrides(&mut config)
+            .expect_err("an explicit managed config file must not be silently skipped");
+        assert!(err.to_string().contains("nope.toml"), "{err:#}");
+    }
+
+    #[test]
+    fn apply_managed_overrides_is_a_no_op_without_the_default_file() {
+        if default_managed_config_path().is_some_and(|path| path.exists()) {
+            eprintln!("the default managed config file exists on this host: not asserted");
+            return;
+        }
+        let mut config = Config::default();
+        apply_managed_overrides(&mut config).expect("no managed config file is a no-op");
     }
 
     #[test]
