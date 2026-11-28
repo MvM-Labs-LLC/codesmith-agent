@@ -2956,16 +2956,25 @@ mod tests {
         assert!(!constant_time_eq(b"", b"a"));
     }
 
+    /// A client that goes straight to the loopback server. `Client::new()`
+    /// honours the system and environment proxies, and a local proxy that
+    /// does not exempt 127.0.0.1 answers every route test with its own error
+    /// instead of the route's.
+    fn loopback_client() -> reqwest::Client {
+        reqwest::Client::builder()
+            .no_proxy()
+            .build()
+            .expect("a proxy-free client")
+    }
+
     async fn spawn_test_server_with_root(
         root: PathBuf,
         sessions_dir: PathBuf,
-    ) -> Result<
-        Option<(
-            SocketAddr,
-            SharedRuntimeThreadManager,
-            tokio::task::JoinHandle<()>,
-        )>,
-    > {
+    ) -> Result<(
+        SocketAddr,
+        SharedRuntimeThreadManager,
+        tokio::task::JoinHandle<()>,
+    )> {
         spawn_test_server_with_root_and_token(root, sessions_dir, None).await
     }
 
@@ -2973,13 +2982,11 @@ mod tests {
         root: PathBuf,
         sessions_dir: PathBuf,
         runtime_token: Option<String>,
-    ) -> Result<
-        Option<(
-            SocketAddr,
-            SharedRuntimeThreadManager,
-            tokio::task::JoinHandle<()>,
-        )>,
-    > {
+    ) -> Result<(
+        SocketAddr,
+        SharedRuntimeThreadManager,
+        tokio::task::JoinHandle<()>,
+    )> {
         spawn_test_server_with_root_token_and_mobile(root, sessions_dir, runtime_token, false).await
     }
 
@@ -2988,13 +2995,11 @@ mod tests {
         sessions_dir: PathBuf,
         runtime_token: Option<String>,
         mobile_enabled: bool,
-    ) -> Result<
-        Option<(
-            SocketAddr,
-            SharedRuntimeThreadManager,
-            tokio::task::JoinHandle<()>,
-        )>,
-    > {
+    ) -> Result<(
+        SocketAddr,
+        SharedRuntimeThreadManager,
+        tokio::task::JoinHandle<()>,
+    )> {
         spawn_test_server_with_config(root, sessions_dir, runtime_token, mobile_enabled, None).await
     }
 
@@ -3006,13 +3011,11 @@ mod tests {
         runtime_token: Option<String>,
         mobile_enabled: bool,
         base_config: Option<Config>,
-    ) -> Result<
-        Option<(
-            SocketAddr,
-            SharedRuntimeThreadManager,
-            tokio::task::JoinHandle<()>,
-        )>,
-    > {
+    ) -> Result<(
+        SocketAddr,
+        SharedRuntimeThreadManager,
+        tokio::task::JoinHandle<()>,
+    )> {
         fs::create_dir_all(&sessions_dir)?;
         let manager = TaskManager::start_with_executor(
             TaskManagerConfig {
@@ -3080,25 +3083,24 @@ mod tests {
             mobile_enabled,
         };
         let app = build_router(state);
-        let listener = match TcpListener::bind("127.0.0.1:0").await {
-            Ok(listener) => listener,
-            Err(err) if err.kind() == std::io::ErrorKind::PermissionDenied => return Ok(None),
-            Err(err) => return Err(err.into()),
-        };
+        // A denied bind fails the test. It used to answer `Ok(None)`, and every
+        // caller turned that into a pass: under a sandbox that forbids sockets
+        // the whole route suite reported green without running an assertion.
+        let listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .context("the runtime-API route tests need to bind 127.0.0.1:0")?;
         let addr = listener.local_addr()?;
         let handle = tokio::spawn(async move {
             let _ = axum::serve(listener, app).await;
         });
-        Ok(Some((addr, runtime_threads, handle)))
+        Ok((addr, runtime_threads, handle))
     }
 
-    async fn spawn_test_server() -> Result<
-        Option<(
-            SocketAddr,
-            SharedRuntimeThreadManager,
-            tokio::task::JoinHandle<()>,
-        )>,
-    > {
+    async fn spawn_test_server() -> Result<(
+        SocketAddr,
+        SharedRuntimeThreadManager,
+        tokio::task::JoinHandle<()>,
+    )> {
         let root = std::env::temp_dir().join(format!("deepseek-runtime-api-{}", Uuid::new_v4()));
         let sessions_dir = root.join("sessions");
         spawn_test_server_with_root(root, sessions_dir).await
@@ -3185,10 +3187,8 @@ mod tests {
 
     #[tokio::test]
     async fn health_and_tasks_endpoints_work() -> Result<()> {
-        let Some((addr, _runtime_threads, handle)) = spawn_test_server().await.unwrap() else {
-            return Ok(());
-        };
-        let client = reqwest::Client::new();
+        let (addr, _runtime_threads, handle) = spawn_test_server().await?;
+        let client = loopback_client();
 
         let health: serde_json::Value = client
             .get(format!("http://{addr}/health"))
@@ -3255,10 +3255,8 @@ mod tests {
 
     #[tokio::test]
     async fn thread_goal_route_creates_pauses_and_clears_a_goal() -> Result<()> {
-        let Some((addr, _runtime_threads, handle)) = spawn_test_server().await.unwrap() else {
-            return Ok(());
-        };
-        let client = reqwest::Client::new();
+        let (addr, _runtime_threads, handle) = spawn_test_server().await?;
+        let client = loopback_client();
         let created: serde_json::Value = client
             .post(format!("http://{addr}/v1/threads"))
             .json(&json!({}))
@@ -3360,14 +3358,9 @@ mod tests {
         let root = std::env::temp_dir().join(format!("deepseek-runtime-api-{}", Uuid::new_v4()));
         let sessions_dir = root.join("sessions");
         let token = "local-test-token".to_string();
-        let Some((addr, _runtime_threads, handle)) =
-            spawn_test_server_with_root_and_token(root, sessions_dir, Some(token.clone()))
-                .await
-                .unwrap()
-        else {
-            return Ok(());
-        };
-        let client = reqwest::Client::new();
+        let (addr, _runtime_threads, handle) =
+            spawn_test_server_with_root_and_token(root, sessions_dir, Some(token.clone())).await?;
+        let client = loopback_client();
 
         let health = client
             .get(format!("http://{addr}/health"))
@@ -3409,10 +3402,8 @@ mod tests {
 
     #[tokio::test]
     async fn workspace_and_automation_endpoints_work() -> Result<()> {
-        let Some((addr, _runtime_threads, handle)) = spawn_test_server().await.unwrap() else {
-            return Ok(());
-        };
-        let client = reqwest::Client::new();
+        let (addr, _runtime_threads, handle) = spawn_test_server().await?;
+        let client = loopback_client();
 
         let workspace: serde_json::Value = client
             .get(format!("http://{addr}/v1/workspace/status"))
@@ -3552,10 +3543,8 @@ mod tests {
 
     #[tokio::test]
     async fn stream_requires_prompt() -> Result<()> {
-        let Some((addr, _runtime_threads, handle)) = spawn_test_server().await.unwrap() else {
-            return Ok(());
-        };
-        let client = reqwest::Client::new();
+        let (addr, _runtime_threads, handle) = spawn_test_server().await?;
+        let client = loopback_client();
 
         let resp = client
             .post(format!("http://{addr}/v1/stream"))
@@ -3570,10 +3559,8 @@ mod tests {
 
     #[tokio::test]
     async fn thread_endpoints_expose_lifecycle_contract() -> Result<()> {
-        let Some((addr, runtime_threads, handle)) = spawn_test_server().await.unwrap() else {
-            return Ok(());
-        };
-        let client = reqwest::Client::new();
+        let (addr, runtime_threads, handle) = spawn_test_server().await?;
+        let client = loopback_client();
 
         let created: serde_json::Value = client
             .post(format!("http://{addr}/v1/threads"))
@@ -3874,10 +3861,8 @@ mod tests {
 
     #[tokio::test]
     async fn events_endpoint_respects_since_seq_cursor() -> Result<()> {
-        let Some((addr, runtime_threads, handle)) = spawn_test_server().await.unwrap() else {
-            return Ok(());
-        };
-        let client = reqwest::Client::new();
+        let (addr, runtime_threads, handle) = spawn_test_server().await?;
+        let client = loopback_client();
 
         let created: serde_json::Value = client
             .post(format!("http://{addr}/v1/threads"))
@@ -4011,10 +3996,8 @@ mod tests {
 
     #[tokio::test]
     async fn steer_and_interrupt_endpoints_work_on_active_turn() -> Result<()> {
-        let Some((addr, runtime_threads, handle)) = spawn_test_server().await.unwrap() else {
-            return Ok(());
-        };
-        let client = reqwest::Client::new();
+        let (addr, runtime_threads, handle) = spawn_test_server().await?;
+        let client = loopback_client();
 
         let created: serde_json::Value = client
             .post(format!("http://{addr}/v1/threads"))
@@ -4271,10 +4254,8 @@ mod tests {
 
     #[tokio::test]
     async fn stream_endpoint_remains_backward_compatible() -> Result<()> {
-        let Some((addr, runtime_threads, handle)) = spawn_test_server().await.unwrap() else {
-            return Ok(());
-        };
-        let client = reqwest::Client::new();
+        let (addr, runtime_threads, handle) = spawn_test_server().await?;
+        let client = loopback_client();
 
         // Create a thread and install a mock engine so /v1/stream doesn't call the real API.
         let created: serde_json::Value = client
@@ -4398,10 +4379,8 @@ mod tests {
 
     #[tokio::test]
     async fn session_get_returns_404_for_missing_id() -> Result<()> {
-        let Some((addr, _runtime_threads, handle)) = spawn_test_server().await.unwrap() else {
-            return Ok(());
-        };
-        let client = reqwest::Client::new();
+        let (addr, _runtime_threads, handle) = spawn_test_server().await?;
+        let client = loopback_client();
 
         let resp = client
             .get(format!("http://{addr}/v1/sessions/nonexistent_id"))
@@ -4416,10 +4395,8 @@ mod tests {
 
     #[tokio::test]
     async fn session_endpoints_reject_invalid_id() -> Result<()> {
-        let Some((addr, _runtime_threads, handle)) = spawn_test_server().await.unwrap() else {
-            return Ok(());
-        };
-        let client = reqwest::Client::new();
+        let (addr, _runtime_threads, handle) = spawn_test_server().await?;
+        let client = loopback_client();
 
         let get_resp = client
             .get(format!("http://{addr}/v1/sessions/invalid%20id"))
@@ -4451,10 +4428,8 @@ mod tests {
 
     #[tokio::test]
     async fn session_resume_thread_returns_404_for_missing_session() -> Result<()> {
-        let Some((addr, _runtime_threads, handle)) = spawn_test_server().await.unwrap() else {
-            return Ok(());
-        };
-        let client = reqwest::Client::new();
+        let (addr, _runtime_threads, handle) = spawn_test_server().await?;
+        let client = loopback_client();
 
         let resp = client
             .post(format!(
@@ -4483,18 +4458,15 @@ mod tests {
             provider: Some("anthropic".into()),
             ..Config::default()
         };
-        let Some((addr, _runtime_threads, handle)) = spawn_test_server_with_config(
+        let (addr, _runtime_threads, handle) = spawn_test_server_with_config(
             root.clone(),
             sessions_dir.clone(),
             None,
             false,
             Some(config),
         )
-        .await
-        .unwrap() else {
-            return Ok(());
-        };
-        let client = reqwest::Client::new();
+        .await?;
+        let client = loopback_client();
         let named: Vec<serde_json::Value> = client
             .get(format!("http://{addr}/v1/models?provider=deepseek"))
             .send()
@@ -4557,18 +4529,15 @@ mod tests {
             }),
             ..Config::default()
         };
-        let Some((addr, _runtime_threads, handle)) = spawn_test_server_with_config(
+        let (addr, _runtime_threads, handle) = spawn_test_server_with_config(
             root.clone(),
             sessions_dir.clone(),
             None,
             false,
             Some(config),
         )
-        .await
-        .unwrap() else {
-            return Ok(());
-        };
-        let client = reqwest::Client::new();
+        .await?;
+        let client = loopback_client();
         let models: Vec<serde_json::Value> = client
             .get(format!("http://{addr}/v1/models"))
             .send()
@@ -4658,14 +4627,9 @@ mod tests {
             serde_json::to_string_pretty(&session)?,
         )?;
 
-        let Some((addr, _runtime_threads, handle)) =
-            spawn_test_server_with_root(root.clone(), sessions_dir.clone())
-                .await
-                .unwrap()
-        else {
-            return Ok(());
-        };
-        let client = reqwest::Client::new();
+        let (addr, _runtime_threads, handle) =
+            spawn_test_server_with_root(root.clone(), sessions_dir.clone()).await?;
+        let client = loopback_client();
 
         let resp = client
             .post(format!(
@@ -4702,10 +4666,8 @@ mod tests {
 
     #[tokio::test]
     async fn session_delete_returns_404_for_missing_id() -> Result<()> {
-        let Some((addr, _runtime_threads, handle)) = spawn_test_server().await.unwrap() else {
-            return Ok(());
-        };
-        let client = reqwest::Client::new();
+        let (addr, _runtime_threads, handle) = spawn_test_server().await?;
+        let client = loopback_client();
         let resp = client
             .delete(format!("http://{addr}/v1/sessions/nonexistent-id"))
             .send()
@@ -4731,17 +4693,13 @@ mod tests {
             .route("/probe", get(|| async { "ok" }))
             .layer(layer);
 
-        let listener = match TcpListener::bind("127.0.0.1:0").await {
-            Ok(listener) => listener,
-            Err(err) if err.kind() == std::io::ErrorKind::PermissionDenied => return Ok(()),
-            Err(err) => return Err(err.into()),
-        };
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
         let addr = listener.local_addr()?;
         let handle = tokio::spawn(async move {
             let _ = axum::serve(listener, router).await;
         });
 
-        let client = reqwest::Client::new();
+        let client = loopback_client();
 
         // The user-supplied origin is allowed.
         let resp = client
@@ -4822,10 +4780,8 @@ mod tests {
     /// `title` / `system_prompt` back to None.
     #[tokio::test]
     async fn patch_thread_accepts_extended_field_set() -> Result<()> {
-        let Some((addr, _runtime_threads, handle)) = spawn_test_server().await.unwrap() else {
-            return Ok(());
-        };
-        let client = reqwest::Client::new();
+        let (addr, _runtime_threads, handle) = spawn_test_server().await?;
+        let client = loopback_client();
 
         let created: serde_json::Value = client
             .post(format!("http://{addr}/v1/threads"))
@@ -4916,10 +4872,8 @@ mod tests {
     /// returns both.
     #[tokio::test]
     async fn list_threads_archived_only_filter_matches_only_archived() -> Result<()> {
-        let Some((addr, _runtime_threads, handle)) = spawn_test_server().await.unwrap() else {
-            return Ok(());
-        };
-        let client = reqwest::Client::new();
+        let (addr, _runtime_threads, handle) = spawn_test_server().await?;
+        let client = loopback_client();
 
         // Two threads — keep one active, archive the other.
         let active: serde_json::Value = client
@@ -5040,10 +4994,8 @@ mod tests {
     /// zero with empty buckets (never a 404).
     #[tokio::test]
     async fn usage_endpoint_returns_empty_aggregation_for_fresh_store() -> Result<()> {
-        let Some((addr, _runtime_threads, handle)) = spawn_test_server().await.unwrap() else {
-            return Ok(());
-        };
-        let client = reqwest::Client::new();
+        let (addr, _runtime_threads, handle) = spawn_test_server().await?;
+        let client = loopback_client();
 
         let body: serde_json::Value = client
             .get(format!("http://{addr}/v1/usage"))
@@ -5105,10 +5057,8 @@ mod tests {
 
     #[tokio::test]
     async fn models_endpoint_lists_registry() -> Result<()> {
-        let Some((addr, _runtime_threads, handle)) = spawn_test_server().await.unwrap() else {
-            return Ok(());
-        };
-        let client = reqwest::Client::new();
+        let (addr, _runtime_threads, handle) = spawn_test_server().await?;
+        let client = loopback_client();
         let models: serde_json::Value = client
             .get(format!("http://{addr}/v1/models"))
             .send()
@@ -5139,10 +5089,8 @@ mod tests {
 
     #[tokio::test]
     async fn runtime_info_reports_bind_state() -> Result<()> {
-        let Some((addr, _runtime_threads, handle)) = spawn_test_server().await.unwrap() else {
-            return Ok(());
-        };
-        let client = reqwest::Client::new();
+        let (addr, _runtime_threads, handle) = spawn_test_server().await?;
+        let client = loopback_client();
         let info: serde_json::Value = client
             .get(format!("http://{addr}/v1/runtime/info"))
             .send()
@@ -5165,17 +5113,14 @@ mod tests {
         let tmp = tempfile::tempdir()?;
         let root = tmp.path().to_path_buf();
         let sessions_dir = root.join("sessions");
-        let Some((addr, _runtime_threads, handle)) = spawn_test_server_with_root_token_and_mobile(
+        let (addr, _runtime_threads, handle) = spawn_test_server_with_root_token_and_mobile(
             root.clone(),
             sessions_dir.clone(),
             None,
             false,
         )
-        .await
-        .unwrap() else {
-            return Ok(());
-        };
-        let client = reqwest::Client::new();
+        .await?;
+        let client = loopback_client();
         let disabled = client
             .get(format!("http://{addr}/mobile"))
             .send()
@@ -5184,13 +5129,8 @@ mod tests {
         assert_eq!(disabled.status(), StatusCode::NOT_FOUND);
         handle.abort();
 
-        let Some((addr, _runtime_threads, handle)) =
-            spawn_test_server_with_root_token_and_mobile(root, sessions_dir, None, true)
-                .await
-                .unwrap()
-        else {
-            return Ok(());
-        };
+        let (addr, _runtime_threads, handle) =
+            spawn_test_server_with_root_token_and_mobile(root, sessions_dir, None, true).await?;
         let enabled = client
             .get(format!("http://{addr}/mobile"))
             .send()
@@ -5211,17 +5151,14 @@ mod tests {
         let root = tmp.path().to_path_buf();
         let sessions_dir = root.join("sessions");
         let token = "abc ABC+/?:=&%".to_string();
-        let Some((addr, _runtime_threads, handle)) = spawn_test_server_with_root_token_and_mobile(
+        let (addr, _runtime_threads, handle) = spawn_test_server_with_root_token_and_mobile(
             root,
             sessions_dir,
             Some(token.clone()),
             true,
         )
-        .await
-        .unwrap() else {
-            return Ok(());
-        };
-        let client = reqwest::Client::new();
+        .await?;
+        let client = loopback_client();
 
         let unauthorized = client
             .get(format!("http://{addr}/mobile"))
@@ -5257,14 +5194,9 @@ mod tests {
         let tmp = tempfile::tempdir()?;
         let root = tmp.path().to_path_buf();
         let sessions_dir = root.join("sessions");
-        let Some((addr, _runtime_threads, handle)) =
-            spawn_test_server_with_root_token_and_mobile(root, sessions_dir, None, true)
-                .await
-                .unwrap()
-        else {
-            return Ok(());
-        };
-        let client = reqwest::Client::new();
+        let (addr, _runtime_threads, handle) =
+            spawn_test_server_with_root_token_and_mobile(root, sessions_dir, None, true).await?;
+        let client = loopback_client();
 
         let page = client
             .get(format!("http://{addr}/mobile"))
@@ -5288,10 +5220,8 @@ mod tests {
 
     #[tokio::test]
     async fn decide_approval_404s_when_nothing_pending() -> Result<()> {
-        let Some((addr, _runtime_threads, handle)) = spawn_test_server().await.unwrap() else {
-            return Ok(());
-        };
-        let client = reqwest::Client::new();
+        let (addr, _runtime_threads, handle) = spawn_test_server().await?;
+        let client = loopback_client();
         let resp = client
             .post(format!("http://{addr}/v1/approvals/no_such_id"))
             .json(&json!({ "decision": "allow" }))
@@ -5306,10 +5236,8 @@ mod tests {
 
     #[tokio::test]
     async fn decide_approval_400s_on_bad_decision() -> Result<()> {
-        let Some((addr, _runtime_threads, handle)) = spawn_test_server().await.unwrap() else {
-            return Ok(());
-        };
-        let client = reqwest::Client::new();
+        let (addr, _runtime_threads, handle) = spawn_test_server().await?;
+        let client = loopback_client();
         let resp = client
             .post(format!("http://{addr}/v1/approvals/whatever"))
             .json(&json!({ "decision": "yolo" }))
@@ -5324,10 +5252,8 @@ mod tests {
 
     #[tokio::test]
     async fn decide_approval_delivers_to_runtime() -> Result<()> {
-        let Some((addr, runtime_threads, handle)) = spawn_test_server().await.unwrap() else {
-            return Ok(());
-        };
-        let client = reqwest::Client::new();
+        let (addr, runtime_threads, handle) = spawn_test_server().await?;
+        let client = loopback_client();
         let rx = runtime_threads.register_pending_approval_for_test("ext_id");
 
         let resp = client
@@ -5356,10 +5282,8 @@ mod tests {
 
     #[tokio::test]
     async fn skills_endpoint_includes_enabled_field() -> Result<()> {
-        let Some((addr, _runtime_threads, handle)) = spawn_test_server().await.unwrap() else {
-            return Ok(());
-        };
-        let client = reqwest::Client::new();
+        let (addr, _runtime_threads, handle) = spawn_test_server().await?;
+        let client = loopback_client();
         let body: serde_json::Value = client
             .get(format!("http://{addr}/v1/skills"))
             .send()
@@ -5381,10 +5305,8 @@ mod tests {
 
     #[tokio::test]
     async fn skill_toggle_endpoint_404s_for_unknown_skill() -> Result<()> {
-        let Some((addr, _runtime_threads, handle)) = spawn_test_server().await.unwrap() else {
-            return Ok(());
-        };
-        let client = reqwest::Client::new();
+        let (addr, _runtime_threads, handle) = spawn_test_server().await?;
+        let client = loopback_client();
         let resp = client
             .post(format!("http://{addr}/v1/skills/no-such-skill"))
             .json(&json!({ "enabled": false }))
