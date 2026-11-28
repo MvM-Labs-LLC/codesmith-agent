@@ -1460,12 +1460,18 @@ mod tests {
     #[test]
     fn open_or_init_is_idempotent() {
         let tmp = tempdir().unwrap();
-        let (_r, _h) = make_repo(tmp.path());
-        // Second open should not panic and should reuse the existing
-        // `.git`. We re-open via the public API rather than make_repo to
-        // avoid double-acquiring HOME (the guard would deadlock).
-        drop((_r, _h));
-        let (_r2, _h2) = make_repo(tmp.path());
+        let (repo, home) = make_repo(tmp.path());
+        std::fs::write(repo.work_tree().join("f.txt"), "v").unwrap();
+        let id = repo.snapshot("turn:0").expect("snapshot");
+        let git_dir = repo.git_dir().to_path_buf();
+        drop((repo, home));
+        // A second open lands on the same side repo with its history intact —
+        // not a fresh init that quietly discards the snapshots taken before.
+        let (repo, _home) = make_repo(tmp.path());
+        assert_eq!(repo.git_dir(), git_dir, "the second open reuses the .git");
+        let list = repo.list(10).expect("list");
+        assert_eq!(list.len(), 1, "the earlier snapshot survives the reopen");
+        assert_eq!(list[0].id, id);
     }
 
     #[test]
