@@ -4765,17 +4765,53 @@ mod tests {
     }
 
     /// #561 — invalid origins (non-ASCII, etc.) are skipped without aborting
-    /// the layer build.
-    #[test]
-    fn cors_layer_skips_invalid_origins() {
+    /// the layer build: the valid entries around them and the built-in
+    /// defaults still grant their origins.
+    #[tokio::test]
+    async fn cors_layer_skips_invalid_origins() -> Result<()> {
         let extras = vec![
             "http://valid.example".to_string(),
             // Embedded NUL char makes `HeaderValue::from_str` fail.
             "http://invalid.example\0".to_string(),
             "  ".to_string(), // whitespace-only is dropped
         ];
-        // Should not panic.
-        let _ = cors_layer(&extras);
+        assert!(
+            HeaderValue::from_str("http://invalid.example\0").is_err(),
+            "the fixture must be no header value"
+        );
+        let router: Router = Router::new()
+            .route("/probe", get(|| async { "ok" }))
+            .layer(cors_layer(&extras));
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        let addr = listener.local_addr()?;
+        let handle = tokio::spawn(async move {
+            let _ = axum::serve(listener, router).await;
+        });
+        let client = loopback_client();
+
+        // The valid extra entry survives its invalid neighbours, and so does
+        // every built-in default.
+        let mut allowed = vec!["http://valid.example"];
+        allowed.extend(DEFAULT_CORS_ORIGINS.iter().copied());
+        for origin in allowed {
+            let resp = client
+                .request(reqwest::Method::OPTIONS, format!("http://{addr}/probe"))
+                .header("Origin", origin)
+                .header("Access-Control-Request-Method", "GET")
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(
+                resp.headers()
+                    .get("access-control-allow-origin")
+                    .and_then(|v| v.to_str().ok()),
+                Some(origin),
+                "{origin} must still be allowed"
+            );
+        }
+
+        handle.abort();
+        Ok(())
     }
 
     /// #562 / whalescale#256 — `PATCH /v1/threads/{id}` accepts the new
