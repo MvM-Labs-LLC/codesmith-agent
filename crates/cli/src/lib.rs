@@ -421,13 +421,20 @@ pub fn run_cli() -> std::process::ExitCode {
             // users hit "failed to parse config at <path>" with no
             // hint that the real error was a stray BOM or unbalanced
             // quote a few lines down.
-            eprintln!("error: {err}");
-            for cause in err.chain().skip(1) {
-                eprintln!("  caused by: {cause}");
-            }
+            eprint!("{}", format_error_chain(&err));
             std::process::ExitCode::FAILURE
         }
     }
+}
+
+/// What `run_cli` prints for a failed run: `error: <err>`, then one
+/// `  caused by: <cause>` line per link of the chain below the top.
+fn format_error_chain(err: &anyhow::Error) -> String {
+    let mut out = format!("error: {err}\n");
+    for cause in err.chain().skip(1) {
+        out.push_str(&format!("  caused by: {cause}\n"));
+    }
+    out
 }
 
 pub(crate) fn run_login_command(store: &mut ConfigStore, args: LoginArgs) -> Result<()> {
@@ -1392,26 +1399,27 @@ mod tests {
     // Regression for #767: `run_cli` prints the full anyhow chain so users
     // see the underlying TOML parser error (line/column, expected token)
     // instead of just the top-level "failed to parse config at <path>"
-    // wrapper. anyhow's bare `Display` impl drops the chain — pin both
-    // pieces here so a future refactor of the printing path doesn't
-    // silently regress.
+    // wrapper. anyhow's bare `Display` impl drops the chain — pin what
+    // `run_cli` prints, not what anyhow iterates.
     #[test]
     fn anyhow_chain_surfaces_toml_parse_cause() {
         use anyhow::Context;
-        let inner = anyhow::anyhow!("TOML parse error at line 1, column 20");
-        let err = Err::<(), _>(inner)
+        let err = Err::<(), _>(anyhow::anyhow!("TOML parse error at line 1, column 20"))
             .context("failed to parse config at C:\\Users\\test\\.codesmith\\config.toml")
             .unwrap_err();
 
-        // What `eprintln!("error: {err}")` prints (top context only).
         assert_eq!(
-            err.to_string(),
-            "failed to parse config at C:\\Users\\test\\.codesmith\\config.toml",
+            format_error_chain(&err),
+            concat!(
+                "error: failed to parse config at C:\\Users\\test\\.codesmith\\config.toml\n",
+                "  caused by: TOML parse error at line 1, column 20\n",
+            )
         );
-
-        // What the `for cause in err.chain().skip(1)` loop iterates over.
-        let causes: Vec<String> = err.chain().skip(1).map(ToString::to_string).collect();
-        assert_eq!(causes, vec!["TOML parse error at line 1, column 20"]);
+        // No cause below the top: no `caused by` line.
+        assert_eq!(
+            format_error_chain(&anyhow::anyhow!("only a top-level message")),
+            "error: only a top-level message\n"
+        );
     }
 
     #[test]
