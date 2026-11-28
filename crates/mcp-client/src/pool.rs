@@ -5467,13 +5467,12 @@ mod tests {
     #[allow(clippy::await_holding_lock)]
     async fn auth_failures_are_cached_as_needs_auth() {
         let _guard = env_lock();
+        // `codesmith_home()` reads CODESMITH_HOME before the home directory:
+        // scoped here, an exported override cannot send the mark to the real
+        // one.
         let home = tempfile::tempdir().unwrap();
-        let previous_home = std::env::var_os("HOME");
-        let previous_userprofile = std::env::var_os("USERPROFILE");
-        unsafe {
-            std::env::set_var("HOME", home.path());
-            std::env::set_var("USERPROFILE", home.path());
-        }
+        let _scoped =
+            crate::test_support::EnvVarGuard::set("CODESMITH_HOME", home.path().as_os_str());
 
         let mut config = test_server_config();
         config.url = Some("https://user:secret@example.invalid/mcp".to_string());
@@ -5510,17 +5509,6 @@ mod tests {
             Err(err) => err,
         };
         assert!(format!("{err:#}").contains("needs-auth"));
-
-        unsafe {
-            match previous_home {
-                Some(value) => std::env::set_var("HOME", value),
-                None => std::env::remove_var("HOME"),
-            }
-            match previous_userprofile {
-                Some(value) => std::env::set_var("USERPROFILE", value),
-                None => std::env::remove_var("USERPROFILE"),
-            }
-        }
     }
 
     /// The cache write can fail — a home directory that cannot be
@@ -5597,12 +5585,8 @@ mod tests {
     fn a_cleared_or_mismatched_auth_entry_no_longer_applies() {
         let _guard = env_lock();
         let home = tempfile::tempdir().unwrap();
-        let previous_home = std::env::var_os("HOME");
-        let previous_userprofile = std::env::var_os("USERPROFILE");
-        unsafe {
-            std::env::set_var("HOME", home.path());
-            std::env::set_var("USERPROFILE", home.path());
-        }
+        let _scoped =
+            crate::test_support::EnvVarGuard::set("CODESMITH_HOME", home.path().as_os_str());
 
         let mut config = test_server_config();
         config.url = Some("https://user:secret@example.invalid/mcp".to_string());
@@ -5636,17 +5620,6 @@ mod tests {
                 .is_none(),
             "a cleared entry is gone"
         );
-
-        unsafe {
-            match previous_home {
-                Some(value) => std::env::set_var("HOME", value),
-                None => std::env::remove_var("HOME"),
-            }
-            match previous_userprofile {
-                Some(value) => std::env::set_var("USERPROFILE", value),
-                None => std::env::remove_var("USERPROFILE"),
-            }
-        }
     }
 
     /// A server that answers `initialize` with a JSON-RPC error used to
@@ -7900,6 +7873,10 @@ mod tests {
             socket.write_all(body).await.unwrap();
         });
 
+        // The default store follows CODESMITH_SECRET_BACKEND: exported as
+        // `system` it is the OS keyring, where the fake token below would be
+        // kept for good. Pinned to the file store, under the scratch home.
+        let _backend = crate::test_support::EnvVarGuard::set("CODESMITH_SECRET_BACKEND", "file");
         let secrets = crate::oauth::default_secrets();
         crate::oauth::store_token_with(
             &secrets,
