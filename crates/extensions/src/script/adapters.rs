@@ -354,7 +354,6 @@ impl CommandDefinition for ScriptCommandDefinition {
 mod tests {
     use super::*;
     use codesmith_agent::extension::{Extension, ExtensionEvent, InputEvent, ToolCallEvent};
-    use codesmith_tools::ToolResult as TR;
     use serde_json::json;
     use std::path::{Path, PathBuf};
     use std::sync::{Arc, Mutex};
@@ -949,7 +948,10 @@ mod tests {
             r#"on("input", |e| { transform(#{ text: e.text.to_upper() }) });"#,
         );
 
-        struct Observe(Mutex<String>);
+        // The text the handler AFTER the transforming one is handed —
+        // kept where the test can read it.
+        struct Observe(Arc<Mutex<String>>);
+        let seen = Arc::new(Mutex::new(String::new()));
         #[async_trait]
         impl Handler for Observe {
             async fn handle(
@@ -968,7 +970,9 @@ mod tests {
         // Configure the mod against a stub api… the runner's `load` does it.
         block_on(runner.load(&m)).unwrap();
         // Register the observer directly via a second Extension's configure.
-        struct ObsExt;
+        struct ObsExt {
+            seen: Arc<Mutex<String>>,
+        }
         #[async_trait]
         impl Extension for ObsExt {
             fn metadata(&self) -> &codesmith_agent::extension::ExtensionMetadata {
@@ -977,12 +981,11 @@ mod tests {
                 &M
             }
             async fn configure(&self, api: &dyn ExtensionApi) -> Result<(), ExtensionError> {
-                api.on(Arc::new(Observe(Mutex::new(String::new()))))?;
-                let _ = TR::success("");
+                api.on(Arc::new(Observe(Arc::clone(&self.seen))))?;
                 Ok(())
             }
         }
-        block_on(runner.load(&ObsExt)).unwrap();
+        block_on(runner.load(&ObsExt { seen: seen.clone() })).unwrap();
         runner.bind_core(Arc::new(ctx()));
 
         let out = block_on(runner.emit(ExtensionEvent::Input(InputEvent {
@@ -992,5 +995,12 @@ mod tests {
             ExtensionEvent::Input(e) => assert_eq!(e.text, "QUIET"),
             other => panic!("expected Input, got {other:?}"),
         }
+        // The half the returned event cannot show: the next handler was
+        // handed the transformed event, not the pre-chain one.
+        assert_eq!(
+            *seen.lock().unwrap(),
+            "QUIET",
+            "the next handler must see the transformed event"
+        );
     }
 }
