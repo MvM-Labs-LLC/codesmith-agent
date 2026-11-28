@@ -2787,6 +2787,11 @@ mod tests {
         // The recorder is loaded BEFORE the core bind: a load takes effect at
         // the next bind's flush (the order of host_executor's lifecycle test).
         let runner = Arc::new(codesmith_extensions::ExtensionRunner::new());
+        // A private policy sink: `bind_core` flushes the runner's (empty)
+        // policy set into its sink, and the default sink is the process
+        // store — a concurrent policy test's publish→assert window must not
+        // be wiped by this flush.
+        runner.bind_policy_store(codesmith_agent::policy::PolicyStore::new());
         let responses = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let tool_calls = Arc::new(Mutex::new(Vec::new()));
         runner

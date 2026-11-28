@@ -2455,6 +2455,11 @@ mod tests {
         handler: std::sync::Arc<dyn Handler>,
     ) -> std::sync::Arc<ExtensionRunner> {
         let runner = ExtensionRunner::new();
+        // A private policy sink: `bind_core` flushes the runner's (empty)
+        // policy set into its sink, and the default sink is the process
+        // store — a concurrent policy test's publish→assert window must not
+        // be wiped by this flush.
+        runner.bind_policy_store(codesmith_agent::policy::PolicyStore::new());
         runner.load(&RetryPlanExt { handler }).await.unwrap();
         runner.bind_core(std::sync::Arc::new(HostExtensionContext::new(
             std::path::PathBuf::from("/tmp/codesmith-test"),
