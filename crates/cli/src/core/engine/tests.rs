@@ -6202,6 +6202,70 @@ async fn sync_session_without_a_prompt_keeps_the_assembled_system_prompt() {
     );
 }
 
+/// A resumed thread gets its durable id back; the ephemeral telemetry id is
+/// construction-scoped and never persisted, so `Op::SyncSession` must leave
+/// it alone — otherwise telemetry can be joined back to a saved
+/// conversation thread. Read the way a host reads it: `Event::SessionUpdated`
+/// carries the durable id, the session log's turn summary the telemetry id.
+#[tokio::test]
+async fn sync_session_resume_keeps_the_telemetry_session_id() {
+    let _env = HermeticEnv::new();
+    let tmp = tempdir().expect("tempdir");
+    let sink = LocalJsonlSink::new_skeleton(true, Some(tmp.path().join("events.jsonl")));
+    // Post-trust: the turn summary is written straight to disk.
+    sink.attach();
+    let mut config = test_engine_config(tmp.path());
+    config.telemetry_sink = Some(Arc::new(sink));
+    // Built here rather than through `spawn_engine_with_mock`: the telemetry
+    // id is read off the engine before `run` consumes it.
+    let client: LlmClientHandle =
+        Arc::new(MockLlmClient::new(vec![canned::simple_text_turn("ok")]));
+    let (engine, handle) = Engine::new_with_client(config, &Config::default(), client);
+    let minted = engine.session.telemetry_session_id.clone();
+    tokio::spawn(async move { engine.run().await });
+
+    handle
+        .send(Op::SyncSession {
+            session_id: Some("restored-thread-id".to_string()),
+            messages: Vec::new(),
+            system_prompt: None,
+            system_prompt_override: false,
+            model: "mock-model".to_string(),
+            workspace: tmp.path().to_path_buf(),
+        })
+        .await
+        .expect("sync op");
+    handle.send(make_send_op("hello")).await.expect("send op");
+    let events = collect_until_turn_complete(&handle).await;
+
+    let durable_id = events.iter().rev().find_map(|event| match event {
+        Event::SessionUpdated { session_id, .. } => Some(session_id.clone()),
+        _ => None,
+    });
+    assert_eq!(
+        durable_id.as_deref(),
+        Some("restored-thread-id"),
+        "the resume restores the durable thread id"
+    );
+
+    let session_log =
+        fs::read_to_string(tmp.path().join("session-log.jsonl")).expect("turn summary written");
+    let telemetry_ids: Vec<String> = session_log
+        .lines()
+        .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
+        .filter(|record| record["type"] == "turn_summary")
+        .filter_map(|record| record["session_id"].as_str().map(str::to_owned))
+        .collect();
+    assert!(
+        !telemetry_ids.is_empty(),
+        "no turn summary in {session_log}"
+    );
+    assert!(
+        telemetry_ids.iter().all(|id| id == &minted),
+        "the turn after the resume must keep the minted telemetry id {minted}: {telemetry_ids:?}"
+    );
+}
+
 /// A session with no archived seam — every session today, since the only
 /// seam producer has no caller — gets the conversation-aware briefing. The
 /// Flash path briefs from seams plus structured state and used to be taken

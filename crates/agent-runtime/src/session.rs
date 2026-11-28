@@ -843,15 +843,4 @@ mod tests {
         // reused across engine constructions).
         assert_ne!(a.telemetry_session_id, b.telemetry_session_id);
     }
-
-    #[test]
-    fn telemetry_session_id_not_reassigned_on_sync_resume() {
-        // SyncSession resume restores the durable thread `id` but must leave
-        // the ephemeral telemetry id untouched (it is construction-scoped).
-        let mut session = new_test_session();
-        let minted = session.telemetry_session_id.clone();
-        session.id = "restored-thread-id".to_string();
-        assert_eq!(session.telemetry_session_id, minted);
-        assert_ne!(session.id, session.telemetry_session_id);
-    }
 }
