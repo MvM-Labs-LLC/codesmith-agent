@@ -888,6 +888,13 @@ async fn test_exec_shell_combined_output_uses_single_stream() {
     assert!(result.success, "{}", result.content);
     assert!(result.content.contains("out"), "{}", result.content);
     assert!(result.content.contains("err"), "{}", result.content);
+    // One stream: the split rendering holds both needles too, inside a
+    // `STDERR:` section — its absence is what tells the two apart.
+    assert!(
+        !result.content.contains("STDERR:"),
+        "stdout and stderr were not merged: {}",
+        result.content
+    );
 
     let meta = result.metadata.expect("metadata");
     assert_eq!(
