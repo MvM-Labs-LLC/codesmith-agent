@@ -5167,9 +5167,14 @@ unix_socket_path = "/tmp/cw-hooks.sock"
     }
 
     #[test]
-    fn openrouter_provider_specific_config_overrides_env() {
+    fn openrouter_config_api_key_beats_env_but_env_base_url_beats_config() {
         let _lock = env_lock();
         let _env = EnvGuard::without_runtime_overrides();
+        // Safety: test-only environment mutation guarded by a module mutex.
+        unsafe {
+            env::set_var("OPENROUTER_API_KEY", "env-key");
+            env::set_var("OPENROUTER_BASE_URL", "https://env.example/v1");
+        }
         let mut config = ConfigToml {
             provider: ProviderKind::Openrouter,
             ..ConfigToml::default()
@@ -5181,8 +5186,11 @@ unix_socket_path = "/tmp/cw-hooks.sock"
             .resolve_runtime_options(&CliRuntimeOverrides::default())
             .expect("runtime options");
 
+        // The file's key wins: an `auth set` outranks a stale shell key.
         assert_eq!(resolved.api_key.as_deref(), Some("file-key"));
-        assert_eq!(resolved.base_url, "https://or-mirror.example/v1");
+        // The endpoint does not: it is env-first, so a file `base_url`
+        // applies only while the shell exports no `OPENROUTER_BASE_URL`.
+        assert_eq!(resolved.base_url, "https://env.example/v1");
     }
 
     #[test]
