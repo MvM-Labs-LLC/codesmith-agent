@@ -3873,7 +3873,9 @@ mod tests {
     #[test]
     fn kv_natives_round_trip_through_script() {
         let dir = TempDir::new().unwrap();
-        // Top-level set runs at load; a tool reads it back at call time.
+
+        // Top-level set runs at load and persists; a tool reads it back at
+        // call time.
         let script = r#"
             mod_state_set("ci", "green");
             mod_state_set("count", 42);
@@ -3888,6 +3890,25 @@ mod tests {
         )
         .expect("load");
         assert_eq!(m.registrations.len(), 1);
+        // The set side ran at load and persisted both values.
+        let kv = ModKvStore::new(dir.path().join("global-kv-mod.json"));
+        assert_eq!(kv.get("ci"), Some(serde_json::json!("green")));
+        assert_eq!(kv.get("count"), Some(serde_json::json!(42)));
+        // The get side: the registered tool reads them back at call time.
+        let runner = crate::ExtensionRunner::new();
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        rt.block_on(runner.load(&m)).expect("configure");
+        runner.bind_core(Arc::new(PerModCtx));
+        let (_, ci_read) = runner
+            .bound_tools()
+            .into_iter()
+            .find(|(name, _)| name == "ci_read")
+            .expect("ci_read bound");
+        let out = rt
+            .block_on(ci_read.execute(serde_json::json!({}), &PerModCtx))
+            .expect("ci_read runs");
+        assert!(out.success, "{}", out.content);
+        assert_eq!(out.content, "green");
     }
 
     #[test]
