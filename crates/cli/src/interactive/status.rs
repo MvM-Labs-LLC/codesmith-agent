@@ -358,10 +358,38 @@ mod tests {
     fn context_estimate_wins_over_reported() {
         // a small conversation with an inflated reported value keeps the
         // (smaller) estimate — the #115 anti-bounce rule
-        let (used, _, _) =
+        let small = crate::models::Message {
+            role: "user".to_string(),
+            content: vec![crate::models::ContentBlock::Text {
+                text: "hello".to_string(),
+                cache_control: None,
+            }],
+        };
+        let (used, _, pct) = context_usage(
+            std::slice::from_ref(&small),
+            None,
+            Some(100_000),
+            Some(128_000),
+        )
+        .unwrap();
+        let estimate = i64::try_from(estimate_input_tokens_conservative(
+            std::slice::from_ref(&small),
+            None,
+        ))
+        .unwrap();
+        assert_eq!(
+            used, estimate,
+            "the smaller estimate wins over the inflated report (#115)"
+        );
+        assert!(
+            pct < 78.0,
+            "the reported sum must not bounce the percent up: {pct}"
+        );
+
+        // a huge estimate still clamps to the window; reported 0 never wins
+        let (used, max, _) =
             context_usage(&[huge_user_message()], None, Some(0), Some(128_000)).unwrap();
-        // the huge estimate still clamps to the window; reported 0 never wins
-        assert!(used > 0);
+        assert_eq!(used, i64::from(max));
     }
 
     #[test]
