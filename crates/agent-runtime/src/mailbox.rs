@@ -487,10 +487,13 @@ mod tests {
         let env = rx.recv().await.expect("buffered envelope");
         assert_eq!(env.seq, 1);
 
-        // After closing AND dropping the sender, recv must yield None.
+        // After closing AND dropping the sender, recv must yield None —
+        // and must return at all: a timeout is not an ended stream.
         mb.close();
         drop(mb);
-        let next = rx.recv_timeout(Duration::from_millis(100)).await;
+        let next = tokio::time::timeout(Duration::from_millis(500), rx.recv())
+            .await
+            .expect("recv must return after close + drop, not hang");
         assert!(next.is_none(), "drained + dropped → recv yields None");
     }
 
