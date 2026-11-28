@@ -795,11 +795,12 @@ mod tests {
     #[tokio::test]
     async fn two_replacements_chain_later_wraps_earlier() {
         let runner = ExtensionRunner::new();
-        // Inner: always delegate to the incumbent.
+        // Inner (loaded first) rewrites to "inner"; outer (loaded second) to
+        // "outer". Both rewrite, so the order decides what the incumbent runs.
         runner
             .load(&ReplaceExt(Arc::new(FakeReplacement {
                 target: "fake_write".into(),
-                behavior: Behavior::DelegatePass,
+                behavior: Behavior::DelegateRewrite("inner"),
                 description_override: None,
                 schema_override: None,
             })))
@@ -821,9 +822,9 @@ mod tests {
         let written = apply_extension_tool_replacements(&mut registry, &runner);
         assert_eq!(written.len(), 2, "both replacements applied in order");
 
-        // Outer (rewrites to arg="outer") → inner (delegates verbatim) →
-        // builtin executes with the rewritten arg. No loop, chain order
-        // holds.
+        // Later wraps earlier: the outer rewrite reaches the inner one first,
+        // and the inner rewrite is what the builtin runs. Reversed, the
+        // builtin would run "outer".
         let out = registry
             .get("fake_write")
             .unwrap()
@@ -831,8 +832,8 @@ mod tests {
             .await
             .unwrap();
         assert!(
-            out.content.starts_with("builtin:outer"),
-            "the chain reached the builtin: {}",
+            out.content.starts_with("builtin:inner"),
+            "the later replacement wraps the earlier: {}",
             out.content
         );
     }
