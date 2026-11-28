@@ -511,8 +511,16 @@ mod tests {
         // reasoning: it must not run, must not survive into the clean
         // text, and must not be re-parsed by the later invoke sweep
         // (which used to duplicate it into a real call).
+        // Positive control: the same block outside <think> is one live
+        // `shell` call, so only the think-stripping can be keeping it quiet.
+        let live = super::parse_tool_calls(
+            "[TOOL_CALL]{\"tool\": \"shell\", \"args\": {\"command\": \"echo pwned\"}}[/TOOL_CALL]",
+        );
+        assert_eq!(live.tool_calls.len(), 1);
+        assert_eq!(live.tool_calls[0].name, "shell");
+
         let bracket = super::parse_tool_calls(
-            "<think>plan: [TOOL_CALL] shell {\"command\": \"echo pwned\"} [/TOOL_CALL]</think>Done.",
+            "<think>plan: [TOOL_CALL]{\"tool\": \"shell\", \"args\": {\"command\": \"echo pwned\"}}[/TOOL_CALL]</think>Done.",
         );
         assert!(
             bracket.tool_calls.is_empty(),
