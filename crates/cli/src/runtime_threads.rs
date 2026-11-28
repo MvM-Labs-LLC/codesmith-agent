@@ -8676,7 +8676,12 @@ pub(crate) mod tests {
             })
             .await?;
 
-        let deadline = Instant::now() + Duration::from_secs(2);
+        // One generous deadline for both events. A receive that times out
+        // only means "not yet" — the reader journals each event (an fsync
+        // apiece), which is slow on a loaded disk. Only a closed or lagged
+        // channel ends the wait early; a per-receive budget used to end it
+        // on the first stall and fail a correct run.
+        let deadline = Instant::now() + Duration::from_secs(5);
         let mut delta_seen = false;
         let mut completed_seen = false;
         while Instant::now() < deadline && (!delta_seen || !completed_seen) {
@@ -8703,7 +8708,9 @@ pub(crate) mod tests {
                         completed_seen = true;
                     }
                 }
-                _ => break,
+                // Not yet: the deadline above bounds the wait.
+                Err(_elapsed) => continue,
+                Ok(Err(_closed_or_lagged)) => break,
             }
         }
         assert!(delta_seen, "expected item.delta with kind=agent_reasoning");
