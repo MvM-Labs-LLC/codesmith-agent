@@ -439,11 +439,18 @@ mod tests {
         ]);
         let (admitted, dropped) =
             admit_notifications(&page, &settings, &mut std::collections::HashSet::new());
-        assert_eq!(admitted.len(), 1);
-        assert!(
-            dropped
-                .iter()
-                .any(|(_, reason)| *reason == DropReason::RepoNotAllowed)
+        // Which one survives is the property: a flipped allow-list admits
+        // and drops the same number of notifications.
+        assert_eq!(
+            admitted.iter().map(|n| n.id.as_str()).collect::<Vec<_>>(),
+            vec!["1"]
+        );
+        assert_eq!(
+            dropped,
+            vec![(
+                "2:other/org:mention".to_string(),
+                DropReason::RepoNotAllowed
+            )]
         );
     }
 
