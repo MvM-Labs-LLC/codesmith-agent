@@ -6332,8 +6332,15 @@ pub(crate) enum ExecStreamEvent {
     Error { error: String },
 }
 
+/// The JSON line `emit_exec_stream_event` puts on stdout for `event`: one
+/// object whose `type` is the wire tag of its variant, and no newline of its
+/// own.
+fn exec_stream_event_json(event: &ExecStreamEvent) -> Result<String> {
+    serde_json::to_string(event).map_err(Into::into)
+}
+
 pub(crate) fn emit_exec_stream_event(event: &ExecStreamEvent) -> Result<()> {
-    println!("{}", serde_json::to_string(event)?);
+    println!("{}", exec_stream_event_json(event)?);
     Ok(())
 }
 
@@ -9490,39 +9497,62 @@ mod dispatch_helper_tests {
 
     #[test]
     fn emit_exec_stream_event_serializes_every_variant() {
-        let events = [
-            ExecStreamEvent::Content {
-                content: "hi".to_string(),
-            },
-            ExecStreamEvent::ToolUse {
-                name: "read_file".to_string(),
-                id: "t1".to_string(),
-                input: serde_json::json!({"path": "x"}),
-            },
-            ExecStreamEvent::ToolResult {
-                id: "t1".to_string(),
-                output: "ok".to_string(),
-                status: "success".to_string(),
-            },
-            ExecStreamEvent::SessionCapture {
-                content: "capture".to_string(),
-            },
-            ExecStreamEvent::Metadata {
-                meta: ExecStreamMeta {
-                    model: "m".to_string(),
-                    input_tokens: 1,
-                    output_tokens: 2,
-                    session_id: "s".to_string(),
-                    status: Some("done".to_string()),
+        // Each variant with the wire tag a harness reads off its line.
+        for (event, tag) in [
+            (
+                ExecStreamEvent::Content {
+                    content: "hi".to_string(),
                 },
-            },
-            ExecStreamEvent::Done,
-            ExecStreamEvent::Error {
-                error: "boom".to_string(),
-            },
-        ];
-        for event in &events {
-            emit_exec_stream_event(event).expect("stream event must serialize");
+                "content",
+            ),
+            (
+                ExecStreamEvent::ToolUse {
+                    name: "read_file".to_string(),
+                    id: "t1".to_string(),
+                    input: serde_json::json!({"path": "x"}),
+                },
+                "tool_use",
+            ),
+            (
+                ExecStreamEvent::ToolResult {
+                    id: "t1".to_string(),
+                    output: "ok".to_string(),
+                    status: "success".to_string(),
+                },
+                "tool_result",
+            ),
+            (
+                ExecStreamEvent::SessionCapture {
+                    content: "capture".to_string(),
+                },
+                "session_capture",
+            ),
+            (
+                ExecStreamEvent::Metadata {
+                    meta: ExecStreamMeta {
+                        model: "m".to_string(),
+                        input_tokens: 1,
+                        output_tokens: 2,
+                        session_id: "s".to_string(),
+                        status: Some("done".to_string()),
+                    },
+                },
+                "metadata",
+            ),
+            (ExecStreamEvent::Done, "done"),
+            (
+                ExecStreamEvent::Error {
+                    error: "boom".to_string(),
+                },
+                "error",
+            ),
+        ] {
+            // The line `emit_exec_stream_event` prints: one JSON object,
+            // no newline of its own.
+            let line = exec_stream_event_json(&event).expect("stream event must serialize");
+            assert!(!line.contains('\n'), "{tag} must be one line: {line}");
+            let value: serde_json::Value = serde_json::from_str(&line).expect("the line is JSON");
+            assert_eq!(value["type"], tag, "the wire tag of the line: {line}");
         }
     }
 
