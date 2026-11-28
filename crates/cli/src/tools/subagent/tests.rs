@@ -4211,7 +4211,10 @@ fn a_read_only_session_names_the_real_cause_of_the_refusal() {
 /// what the caller had just done.
 #[tokio::test]
 async fn a_read_only_run_names_plan_mode_as_the_cause() {
-    let runtime = stub_runtime().with_children_read_only(true);
+    let recorder = Arc::new(RecordingJournal(std::sync::Mutex::new(Vec::new())));
+    let mut runtime = stub_runtime().with_children_read_only(true);
+    runtime.parent_agent_id = Some("agent_parent".to_string());
+    runtime.child_journal_factory = Some(Arc::new(RecordingJournalFactory(recorder.clone())));
     let (_tx, rx) = mpsc::channel(4);
 
     let err = run_subagent(
@@ -4234,6 +4237,13 @@ async fn a_read_only_run_names_plan_mode_as_the_cause() {
     let message = err.to_string();
     assert!(message.contains("read-only in this session"), "{message}");
     assert!(!message.contains("'explore'"), "{message}");
+    // The journal the spawn opened is closed with the same cause.
+    let events = recorder.0.lock().unwrap();
+    assert_eq!(
+        events.as_slice(),
+        ["started".to_string(), format!("failed:{message}")],
+        "a refused read-only spawn leaves a durable Started -> Failed pair"
+    );
 }
 
 /// The veto reaches every generation: a CHILD runtime (depth 1) derived
@@ -6175,28 +6185,30 @@ async fn close_child_journal_with_failure_records_started_then_failed() {
     );
 }
 
-/// A factory whose journals are always opened — proves the spawn path wires
-/// the journal in before the tool surface is validated.
+/// A factory that hands every child the one journal it was built with, so a
+/// test holds the events a refused spawn writes.
 #[derive(Debug)]
-struct RecordingJournalFactory;
+struct RecordingJournalFactory(Arc<dyn ChildSessionJournal>);
 
 impl ChildSessionJournalFactory for RecordingJournalFactory {
     fn open(
         &self,
         _descriptor: ChildSessionDescriptor,
     ) -> Option<std::sync::Arc<dyn ChildSessionJournal>> {
-        Some(Arc::new(RecordingJournal(
-            std::sync::Mutex::new(Vec::new()),
-        )))
+        Some(self.0.clone())
     }
 }
 
 #[tokio::test]
 async fn run_subagent_refuses_unavailable_tools_and_closes_the_journal() {
     let workspace = tempdir().expect("tempdir");
+    let recorder = Arc::new(RecordingJournal(std::sync::Mutex::new(Vec::new())));
     let mut runtime = stub_runtime();
     runtime.context = ToolContext::new(workspace.path().to_path_buf());
-    runtime.child_journal_factory = Some(Arc::new(RecordingJournalFactory));
+    runtime.child_journal_factory = Some(Arc::new(RecordingJournalFactory(recorder.clone())));
+    // A child session is opened for a parent id: with none the factory is
+    // never asked and there is no journal to close.
+    runtime.parent_agent_id = Some("agent_parent".to_string());
     let (_input_tx, input_rx) = mpsc::channel(CHILD_INPUT_CAPACITY);
 
     // A requested tool the registry does not carry refuses the child before
@@ -6222,6 +6234,13 @@ async fn run_subagent_refuses_unavailable_tools_and_closes_the_journal() {
         err.to_string()
             .contains("Sub-agent requested unavailable tools: no_such_tool"),
         "{err}"
+    );
+    // The journal the spawn opened is closed with the same cause.
+    let events = recorder.0.lock().unwrap();
+    assert_eq!(
+        events.as_slice(),
+        ["started".to_string(), format!("failed:{err}")],
+        "a refused spawn leaves a durable Started -> Failed pair"
     );
 }
 
