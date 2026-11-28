@@ -3037,14 +3037,30 @@ mod tests {
         assert!(m.is_err());
     }
 
-    /// Default equivalence: with no extensions loaded, serial and
-    /// waterfall dispatches keep their default outcomes — the on_event
-    /// surface adds a registration path, not a default behavior.
+    /// Default equivalence: with an on_event listener loaded for another
+    /// kind, the serial and waterfall dispatches keep their default
+    /// outcomes and never reach it — the on_event surface adds a
+    /// registration path, not a default behavior. It still fires on its
+    /// own kind.
     #[test]
     fn on_event_surface_changes_no_extension_defaults() {
+        // A listener on the surface, for a kind neither dispatch below
+        // carries: it must not reach them, and must still be live.
+        let dir = TempDir::new().unwrap();
+        let m = RhaiMod::load(
+            &discovered_for(
+                &dir,
+                "end-listener",
+                r#"on_event("turn-end", |e| { mod_state_set("saw", e.turn_id); });"#,
+            ),
+            kv_for(&dir, "end-listener"),
+            hub(),
+        )
+        .expect("load");
         let runner = crate::ExtensionRunner::new();
-        runner.bind_core(Arc::new(PerModCtx));
         let rt = tokio::runtime::Runtime::new().unwrap();
+        rt.block_on(runner.load(&m)).expect("configure");
+        runner.bind_core(Arc::new(PerModCtx));
         let vetoable = rt.block_on(runner.emit(ExtensionEvent::SessionBeforeFork));
         assert!(matches!(
             vetoable.outcome,
@@ -3064,6 +3080,28 @@ mod tests {
             ExtensionEvent::ToolCall(e) => assert_eq!(e.input["command"], "ls"),
             other => panic!("expected ToolCall, got {other:?}"),
         }
+        // Neither dispatch reached the listener…
+        assert_eq!(
+            kv_for(&dir, "end-listener").get("saw"),
+            None,
+            "a listener for another kind must not run"
+        );
+        // …and it is live for its own.
+        let out = rt.block_on(runner.emit(ExtensionEvent::TurnEnd {
+            steps: 0,
+            tool_calls: 0,
+            usage: codesmith_agent::models::Usage::default(),
+            turn_id: "t9".into(),
+            reason: codesmith_agent::extension::TurnEndReason::NoToolCalls,
+        }));
+        assert!(matches!(
+            out.outcome,
+            codesmith_agent::extension::HandlerOutcome::Continue
+        ));
+        assert_eq!(
+            kv_for(&dir, "end-listener").get("saw"),
+            Some(serde_json::json!("t9"))
+        );
     }
 
     #[test]
