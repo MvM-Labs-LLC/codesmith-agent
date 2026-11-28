@@ -318,6 +318,8 @@ mod tests {
     use std::path::Path;
     use tempfile::tempdir;
 
+    /// Git is required to build this workspace, so a test that needs it says
+    /// so instead of passing silently where it is not installed.
     fn git_available() -> bool {
         codesmith_agent_runtime::dependencies::Git::available()
     }
@@ -358,9 +360,7 @@ mod tests {
 
     #[tokio::test]
     async fn diagnostics_detects_git_repo_when_available() {
-        if !git_available() {
-            return;
-        }
+        assert!(git_available(), "git-backed test needs git on PATH");
         let tmp = tempdir().expect("tempdir");
         init_git_repo(tmp.path());
 

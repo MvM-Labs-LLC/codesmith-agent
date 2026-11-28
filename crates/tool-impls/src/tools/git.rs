@@ -386,6 +386,8 @@ mod tests {
     use std::fs;
     use tempfile::tempdir;
 
+    /// Git is required to build this workspace, so a test that needs it says
+    /// so instead of passing silently where it is not installed.
     fn git_available() -> bool {
         codesmith_agent_runtime::dependencies::Git::available()
     }
@@ -417,9 +419,7 @@ mod tests {
     /// the main checkout.
     #[tokio::test]
     async fn git_status_follows_the_session_cwd_into_a_worktree() {
-        if !git_available() {
-            return;
-        }
+        assert!(git_available(), "git-backed test needs git on PATH");
         let tmp = tempdir().expect("tempdir");
         init_git_repo(tmp.path());
         fs::write(tmp.path().join("file.txt"), "one\n").expect("write");
@@ -446,9 +446,7 @@ mod tests {
     /// root stays the scope, as it would in a terminal.
     #[tokio::test]
     async fn git_status_from_a_subdirectory_still_covers_the_workspace() {
-        if !git_available() {
-            return;
-        }
+        assert!(git_available(), "git-backed test needs git on PATH");
         let tmp = tempdir().expect("tempdir");
         init_git_repo(tmp.path());
         fs::create_dir_all(tmp.path().join("sub")).expect("mkdir");
@@ -467,9 +465,7 @@ mod tests {
 
     #[tokio::test]
     async fn git_status_reports_branch_and_changes() {
-        if !git_available() {
-            return;
-        }
+        assert!(git_available(), "git-backed test needs git on PATH");
         let tmp = tempdir().expect("tempdir");
         init_git_repo(tmp.path());
 
@@ -489,9 +485,7 @@ mod tests {
 
     #[tokio::test]
     async fn git_status_reports_unquoted_unicode_paths() {
-        if !git_available() {
-            return;
-        }
+        assert!(git_available(), "git-backed test needs git on PATH");
 
         let tmp = tempdir().expect("tempdir");
         init_git_repo(tmp.path());
@@ -521,9 +515,7 @@ mod tests {
 
     #[tokio::test]
     async fn git_diff_supports_cached_and_path_scoping() {
-        if !git_available() {
-            return;
-        }
+        assert!(git_available(), "git-backed test needs git on PATH");
         let tmp = tempdir().expect("tempdir");
         init_git_repo(tmp.path());
 
@@ -568,9 +560,7 @@ mod tests {
 
     #[tokio::test]
     async fn git_diff_reports_unquoted_unicode_paths() {
-        if !git_available() {
-            return;
-        }
+        assert!(git_available(), "git-backed test needs git on PATH");
 
         let tmp = tempdir().expect("tempdir");
         init_git_repo(tmp.path());

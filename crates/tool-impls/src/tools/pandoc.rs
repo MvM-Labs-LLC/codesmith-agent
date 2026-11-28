@@ -309,8 +309,14 @@ mod tests {
     use std::fs;
     use tempfile::tempdir;
 
-    fn pandoc_present() -> bool {
-        codesmith_agent_runtime::dependencies::resolve_pandoc().is_some()
+    /// pandoc is an optional install and no CI lane installs it: a test that
+    /// needs it is `#[ignore]`d with the reason and, run `--ignored` where
+    /// pandoc is not on PATH, fails naming it.
+    fn require_pandoc() {
+        assert!(
+            codesmith_agent_runtime::dependencies::resolve_pandoc().is_some(),
+            "pandoc-backed test needs pandoc on PATH"
+        );
     }
 
     #[test]
@@ -409,13 +415,9 @@ mod tests {
     }
 
     #[tokio::test]
+    #[ignore = "needs pandoc on PATH"]
     async fn pandoc_convert_roundtrips_markdown_to_html_inline() {
-        if !pandoc_present() {
-            // Tool wouldn't be registered without pandoc; mirror the
-            // catalog-build behaviour.
-            eprintln!("skipping: pandoc not installed");
-            return;
-        }
+        require_pandoc();
         let tmp = tempdir().expect("tempdir");
         let src = tmp.path().join("note.md");
         fs::write(&src, "# Title\n\nA paragraph with `inline code`.\n").unwrap();
@@ -441,11 +443,9 @@ mod tests {
     }
 
     #[tokio::test]
+    #[ignore = "needs pandoc on PATH"]
     async fn pandoc_convert_writes_output_path_and_reports_summary() {
-        if !pandoc_present() {
-            eprintln!("skipping: pandoc not installed");
-            return;
-        }
+        require_pandoc();
         let tmp = tempdir().expect("tempdir");
         let src = tmp.path().join("note.md");
         fs::write(&src, "# Title\n").unwrap();
@@ -474,11 +474,9 @@ mod tests {
     /// document is missing its figure, and the result used to be a clean
     /// success.
     #[tokio::test]
+    #[ignore = "needs pandoc on PATH"]
     async fn pandoc_convert_surfaces_warnings_from_a_successful_run() {
-        if !pandoc_present() {
-            eprintln!("skipping: pandoc not installed");
-            return;
-        }
+        require_pandoc();
         let tmp = tempdir().expect("tempdir");
         fs::write(tmp.path().join("note.md"), "![x](missing.png)\n").unwrap();
         let ctx = ToolContext::new(tmp.path().to_path_buf());

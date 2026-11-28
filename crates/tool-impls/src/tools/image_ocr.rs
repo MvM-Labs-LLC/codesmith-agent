@@ -324,14 +324,12 @@ mod tests {
         );
     }
 
+    /// Needs an OCR backend: macOS always has Vision; elsewhere it is
+    /// tesseract, and where that is not on PATH this is `ignored` (run it
+    /// with `--ignored`) — never an unasserted pass.
+    #[cfg_attr(not(target_os = "macos"), ignore = "requires tesseract on PATH")]
     #[tokio::test]
     async fn image_ocr_recovers_hello_from_fixture_image() {
-        if !ocr_available() {
-            // Tool wouldn't be registered without a local OCR backend — mirror
-            // that here so the suite stays green on CI images that
-            // intentionally omit OCR tooling.
-            return;
-        }
         let fixture = ocr_fixture_path();
         let tmp = tempdir().expect("tempdir");
         // Stage the fixture under the workspace so the path resolver

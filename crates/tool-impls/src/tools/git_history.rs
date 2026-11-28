@@ -550,6 +550,8 @@ mod tests {
     use std::path::Path;
     use tempfile::tempdir;
 
+    /// Git is required to build this workspace, so a test that needs it says
+    /// so instead of passing silently where it is not installed.
     fn git_available() -> bool {
         codesmith_agent_runtime::dependencies::Git::available()
     }
@@ -576,9 +578,7 @@ mod tests {
     /// workspace included.
     #[tokio::test]
     async fn git_show_is_scoped_to_the_workspace() {
-        if !git_available() {
-            return;
-        }
+        assert!(git_available(), "git-backed test needs git on PATH");
 
         let tmp = tempdir().expect("tempdir");
         init_git_repo(tmp.path());
@@ -622,9 +622,7 @@ mod tests {
 
     #[tokio::test]
     async fn git_log_lists_recent_commits() {
-        if !git_available() {
-            return;
-        }
+        assert!(git_available(), "git-backed test needs git on PATH");
 
         let tmp = tempdir().expect("tempdir");
         init_git_repo(tmp.path());
@@ -644,9 +642,7 @@ mod tests {
 
     #[tokio::test]
     async fn git_show_returns_patch_for_revision() {
-        if !git_available() {
-            return;
-        }
+        assert!(git_available(), "git-backed test needs git on PATH");
 
         let tmp = tempdir().expect("tempdir");
         init_git_repo(tmp.path());
@@ -667,9 +663,7 @@ mod tests {
 
     #[tokio::test]
     async fn git_blame_reports_author_for_range() {
-        if !git_available() {
-            return;
-        }
+        assert!(git_available(), "git-backed test needs git on PATH");
 
         let tmp = tempdir().expect("tempdir");
         init_git_repo(tmp.path());
@@ -697,14 +691,10 @@ mod tests {
         assert!(result.content.contains("Test User"));
     }
 
+    /// Needs no git: the file check answers before any command would run.
     #[tokio::test]
     async fn git_blame_errors_for_non_file_path() {
-        if !git_available() {
-            return;
-        }
-
         let tmp = tempdir().expect("tempdir");
-        init_git_repo(tmp.path());
 
         let ctx = ToolContext::new(tmp.path());
         let result = GitBlameTool
