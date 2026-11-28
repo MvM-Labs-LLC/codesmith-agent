@@ -449,6 +449,9 @@ pub(crate) mod tests {
         async fn shutdown(&self) {}
     }
 
+    /// The `enabled = false` guard alone answers `None`: a transport that
+    /// would report an error if reached is installed, so with the guard
+    /// gone the result is a block — and no real server is forked either way.
     #[tokio::test]
     async fn returns_none_when_disabled() {
         let mgr = LspManager::new(
@@ -461,7 +464,21 @@ pub(crate) mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("foo.rs");
         tokio::fs::write(&path, b"fn main() {}").await.unwrap();
+        let fake = Arc::new(FakeTransport::new(vec![Diagnostic {
+            line: 1,
+            column: 1,
+            severity: Severity::Error,
+            message: "must not be reported while disabled".to_string(),
+        }]));
+        mgr.install_test_transport(Language::Rust, fake.clone())
+            .await;
+
         assert!(mgr.diagnostics_for(&path, 1).await.is_none());
+        assert_eq!(
+            fake.call_count(),
+            0,
+            "a disabled manager must not consult the server"
+        );
     }
 
     #[tokio::test]
@@ -651,6 +668,8 @@ pub(crate) mod tests {
 
     // === round-4 TODO-45: navigation_request =================================
 
+    /// Same guard on the navigation path: the scripted transport would
+    /// answer if reached.
     #[tokio::test]
     async fn navigation_request_returns_none_when_disabled() {
         let mgr = LspManager::new(
@@ -663,10 +682,22 @@ pub(crate) mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("foo.rs");
         tokio::fs::write(&path, b"fn main() {}").await.unwrap();
+        let fake = Arc::new(FakeTransport::with_responses(
+            Vec::new(),
+            vec![Ok(json!({ "ok": true }))],
+        ));
+        mgr.install_test_transport(Language::Rust, fake.clone())
+            .await;
+
         assert!(
             mgr.navigation_request(&path, LspNavigationMethod::Hover, json!({}))
                 .await
                 .is_none()
+        );
+        assert_eq!(
+            fake.call_count(),
+            0,
+            "a disabled manager must not consult the server"
         );
     }
 
