@@ -7794,6 +7794,7 @@ mod project_config_tests {
     /// never applied: the session ran on the config/default posture.
     #[test]
     fn cli_approval_and_sandbox_flags_reach_the_config() {
+        let _guard = codesmith_agent_runtime::test_support::lock_test_env();
         let tmp = tempdir().expect("tempdir");
         with_home_dir(tmp.path(), || {
             let cli = Cli::try_parse_from([
@@ -7878,6 +7879,7 @@ mod project_config_tests {
     /// policy, and the allowlists ran before the tier was folded in.
     #[test]
     fn a_preset_cannot_set_a_posture_the_requirements_forbid() {
+        let _guard = codesmith_agent_runtime::test_support::lock_test_env();
         let tmp = tempdir().expect("tempdir");
         let requirements = tmp.path().join("requirements.toml");
         fs::write(&requirements, "allowed_approval_policies = [\"never\"]\n")
