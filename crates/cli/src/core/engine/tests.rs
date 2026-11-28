@@ -51,7 +51,6 @@ use std::ffi::OsString;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::LazyLock;
-use std::time::Instant;
 use tempfile::tempdir;
 
 const WORKING_SET_SUMMARY_MARKER: &str = "## Repo Working Set";
@@ -1231,21 +1230,6 @@ fn tool_error_messages_include_actionable_hints() {
     let timeout = ToolError::Timeout { seconds: 5 };
     let formatted = format_tool_error(&timeout, "exec_shell");
     assert!(formatted.contains("timed out"));
-}
-
-#[test]
-fn tool_exec_outcome_tracks_duration() {
-    let outcome = ToolExecOutcome {
-        index: 0,
-        id: "tool-1".to_string(),
-        name: "grep_files".to_string(),
-        input: json!({"pattern": "test"}),
-        context_patch: None,
-        started_at: Instant::now(),
-        result: Ok(ToolResult::success("ok")),
-    };
-
-    assert!(outcome.started_at.elapsed().as_nanos() > 0);
 }
 
 /// Deferral is declared per tool (`ToolSpec::defer_loading`), with exactly two

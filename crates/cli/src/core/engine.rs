@@ -60,7 +60,6 @@ pub use codesmith_agent_runtime::engine::{
     TOOL_CALL_START_MARKERS,
     TURN_MAX_OUTPUT_TOKENS,
     // dispatch
-    ToolExecOutcome,
     ToolExecutionBatch,
     ToolExecutionPlan,
     active_tools_for_step,
