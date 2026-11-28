@@ -319,8 +319,12 @@ mod tests {
         );
     }
 
-    #[test]
-    fn supported_target_formats_match_schema_enum() {
+    /// The enum is the whitelist constant, so the equality alone cannot
+    /// fail. What can drift is `execute`: a value the schema offers must get
+    /// past its whitelist check — a missing source is refused next, before
+    /// any pandoc would spawn.
+    #[tokio::test]
+    async fn supported_target_formats_match_schema_enum() {
         let tool = PandocConvertTool;
         let schema = tool.input_schema();
         let enum_vals = schema
@@ -334,6 +338,23 @@ mod tests {
             from_schema, SUPPORTED_TARGET_FORMATS,
             "schema enum must mirror the SUPPORTED_TARGET_FORMATS constant exactly",
         );
+
+        let tmp = tempdir().expect("tempdir");
+        let ctx = ToolContext::new(tmp.path().to_path_buf());
+        for value in from_schema {
+            let err = tool
+                .execute(
+                    json!({"source_path": "missing.md", "target_format": value}),
+                    &ctx,
+                )
+                .await
+                .expect_err("a missing source is refused")
+                .to_string();
+            assert!(
+                err.contains("source_path does not exist"),
+                "`{value}` is in the schema enum and must pass the whitelist: {err}"
+            );
+        }
     }
 
     #[test]
