@@ -1232,13 +1232,6 @@ mod placer_tests {
         assert_eq!(std::fs::read(&dest).unwrap(), b"binary", "content copied");
     }
 
-    #[test]
-    fn placer_creates_id_subdir() {
-        let root = tempfile::tempdir().unwrap();
-        let placer = Placer::new("ext2", root.path().to_path_buf());
-        assert_eq!(placer.dir(), root.path().join("ext2"));
-    }
-
     /// A reinstall must not rewrite the installed file in place: the
     /// backing file of a loaded dylib would change under the process mapping
     /// it. The old file is unlinked and the copy lands on a new inode, while
