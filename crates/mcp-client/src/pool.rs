@@ -5399,20 +5399,26 @@ mod tests {
         }
     }
 
-    /// Transport whose response arrives only after a fixed delay — used to
-    /// observe whether two pool calls overlap in time.
-    struct DelayingValueTransport {
-        delay: std::time::Duration,
+    /// Transport whose answer waits at a two-party barrier: both calls have
+    /// to be in a round trip at once for either to get one.
+    struct RendezvousTransport {
+        barrier: Arc<tokio::sync::Barrier>,
     }
 
     #[async_trait::async_trait]
-    impl McpTransport for DelayingValueTransport {
+    impl McpTransport for RendezvousTransport {
         async fn send(&mut self, _msg: Vec<u8>) -> Result<()> {
             Ok(())
         }
 
         async fn recv(&mut self) -> Result<Vec<u8>> {
-            tokio::time::sleep(self.delay).await;
+            // Bounded: a serialized pool fails its first call here instead
+            // of hanging the test.
+            tokio::time::timeout(Duration::from_secs(5), self.barrier.wait())
+                .await
+                .map_err(|_| {
+                    anyhow::anyhow!("the other server's call never entered its round trip")
+                })?;
             Ok(json_frame(serde_json::json!({
                 "jsonrpc": "2.0",
                 "id": 1,
@@ -5422,38 +5428,32 @@ mod tests {
     }
 
     /// Concurrency regression for the pool-wide lock removal: calls to two
-    /// *different* servers must overlap. Each transport stalls 200 ms, so a
-    /// pool-level serialization across the round trip would take ≥400 ms;
-    /// the overlap margin fails loud well before that. Calls to the *same*
+    /// *different* servers must overlap — each transport's answer waits for
+    /// the other's, so a serialization across the round trip fails the
+    /// calls at the bound, with no clock to keep. Calls to the *same*
     /// server still serialize by design (one request-ID correlation loop
     /// per connection).
     #[tokio::test]
     async fn concurrent_calls_to_different_servers_overlap() {
-        let conn_alpha = test_connection(Box::new(DelayingValueTransport {
-            delay: std::time::Duration::from_millis(200),
-        }));
-        let conn_beta = test_connection(Box::new(DelayingValueTransport {
-            delay: std::time::Duration::from_millis(200),
-        }));
+        let barrier = Arc::new(tokio::sync::Barrier::new(2));
+        let rendezvous = || {
+            test_connection(Box::new(RendezvousTransport {
+                barrier: Arc::clone(&barrier),
+            }))
+        };
 
         let pool = McpPool::new(McpConfig::default());
         pool.add_server_for_test("alpha", test_server_config());
         pool.add_server_for_test("beta", test_server_config());
-        pool.insert_ready_for_test("alpha", conn_alpha);
-        pool.insert_ready_for_test("beta", conn_beta);
+        pool.insert_ready_for_test("alpha", rendezvous());
+        pool.insert_ready_for_test("beta", rendezvous());
 
-        let started = std::time::Instant::now();
         let (alpha, beta) = tokio::join!(
             pool.call_tool("mcp__alpha__mock", serde_json::json!({})),
             pool.call_tool("mcp__beta__mock", serde_json::json!({})),
         );
         alpha.expect("alpha call");
         beta.expect("beta call");
-        let elapsed = started.elapsed();
-        assert!(
-            elapsed < std::time::Duration::from_millis(300),
-            "cross-server MCP calls serialized on a pool-wide lock: {elapsed:?}"
-        );
     }
 
     // ENV_LOCK serializes the whole async test (env mutation): the guard
