@@ -3704,14 +3704,12 @@ mod tests {
     }
 
     #[test]
-    fn codesmith_env_knobs_override_deepseek_aliases() {
+    fn codesmith_env_knobs_are_read() {
         let _lock = env_lock();
         let _env = EnvGuard::without_runtime_overrides();
         // Safety: test-only environment mutation guarded by a module mutex.
         unsafe {
-            env::set_var("CODESMITH_YOLO", "false");
             env::set_var("CODESMITH_YOLO", "true");
-            env::set_var("CODESMITH_APPROVAL_POLICY", "never");
             env::set_var("CODESMITH_APPROVAL_POLICY", "on-request");
         }
 
