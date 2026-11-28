@@ -1909,11 +1909,13 @@ mod coverage_tests {
     /// unconditionally, so without this the test would rewrite the
     /// developer's real settings file.
     struct ScratchEnv {
-        _home: tempfile::TempDir,
-        _lock: std::sync::MutexGuard<'static, ()>,
+        // Declared before the lock so they drop before it: the restores
+        // must run while this test still holds the env lock.
         _home_guard: codesmith_agent_runtime::test_support::EnvVarGuard,
         _smith_home_guard: codesmith_agent_runtime::test_support::EnvVarGuard,
         _config_guard: codesmith_agent_runtime::test_support::EnvVarGuard,
+        _lock: std::sync::MutexGuard<'static, ()>,
+        _home: tempfile::TempDir,
     }
 
     fn scratch_env() -> ScratchEnv {
