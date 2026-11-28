@@ -1659,10 +1659,7 @@ mod tests {
             "React Minimal",
             "0.1.0",
             source,
-            codesmith_extensions::script::kv::ModKvStore::new(std::env::temp_dir().join(format!(
-                "codesmith-rhai-loop-test-{}.json",
-                std::process::id()
-            ))),
+            codesmith_extensions::script::kv::ModKvStore::ephemeral(),
             std::sync::Arc::new(codesmith_agent::extension::MessageProjectionHub::new()),
         )
         .expect("load react-min");
@@ -1738,11 +1735,7 @@ mod tests {
                 mod_state_set("messages", out.messages);
             }
         "#;
-        let kv =
-            codesmith_extensions::script::kv::ModKvStore::new(std::env::temp_dir().join(format!(
-                "codesmith-rhai-compact-now-test-{}.json",
-                std::process::id()
-            )));
+        let kv = codesmith_extensions::script::kv::ModKvStore::ephemeral();
         let rhai_mod = codesmith_extensions::script::RhaiMod::load_source(
             "compact-probe",
             "Compact Probe",
@@ -1820,9 +1813,7 @@ mod tests {
     /// revision counter in the mod's KV.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn goal_loop_drives_to_complete_with_a_revision() {
-        let kv = codesmith_extensions::script::kv::ModKvStore::new(std::env::temp_dir().join(
-            format!("codesmith-goal-loop-test-{}.json", std::process::id()),
-        ));
+        let kv = codesmith_extensions::script::kv::ModKvStore::ephemeral();
         let rhai_mod = codesmith_extensions::script::RhaiMod::load_source(
             "goal-loop",
             "Goal Loop",
@@ -1889,9 +1880,7 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn verify_loop_leaves_an_edit_batch_paired() {
         let calls = std::sync::Arc::new(Mutex::new(Vec::<String>::new()));
-        let kv = codesmith_extensions::script::kv::ModKvStore::new(std::env::temp_dir().join(
-            format!("codesmith-verify-loop-test-{}.json", std::process::id()),
-        ));
+        let kv = codesmith_extensions::script::kv::ModKvStore::ephemeral();
         let rhai_mod = codesmith_extensions::script::RhaiMod::load_source(
             "verify-loop",
             "Verify Loop",
