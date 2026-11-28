@@ -1084,9 +1084,14 @@ mod tests {
     /// assuming a fixed `../../CHANGELOG.md` layout. The workspace root is
     /// the common case, but the walk also tolerates deeper crate layouts and
     /// the packaged-crate case (where the workspace root has been stripped
-    /// out): if no `CHANGELOG.md` is reachable, the gate quietly skips
-    /// rather than panicking, so consumers running the suite outside the
-    /// workspace checkout don't see a spurious failure.
+    /// out). There, and only there, an unreachable `CHANGELOG.md` skips
+    /// quietly; inside a workspace — an ancestor `Cargo.toml` with a
+    /// `[workspace` table — it fails loud, because a renamed or moved file
+    /// is exactly the state this gate exists for.
+    ///
+    /// Known limitation: `misc_cmds.rs` embeds `../../CHANGELOG.md` at
+    /// compile time, so the crate does not build without the file and the
+    /// skip is reachable only for a test binary built while it was there.
     #[test]
     fn changelog_entry_exists_for_current_package_version() {
         let version = env!("CARGO_PKG_VERSION");
@@ -1096,6 +1101,20 @@ mod tests {
             .map(|dir| dir.join("CHANGELOG.md"))
             .find(|candidate| candidate.is_file())
         else {
+            // The quiet skip is for a packaged crate only. Inside a
+            // workspace — an ancestor `Cargo.toml` with a `[workspace`
+            // table — a missing CHANGELOG is exactly what this gate
+            // exists for: fail loud.
+            let in_workspace = manifest_dir.ancestors().any(|dir| {
+                std::fs::read_to_string(dir.join("Cargo.toml"))
+                    .is_ok_and(|manifest| manifest.contains("[workspace"))
+            });
+            assert!(
+                !in_workspace,
+                "CHANGELOG.md not found above {} in a workspace checkout: the release gate \
+                 cannot run. Was the file renamed or moved?",
+                manifest_dir.display()
+            );
             eprintln!(
                 "changelog_entry_exists_for_current_package_version: no \
                  CHANGELOG.md found above {} — skipping (this gate only \
