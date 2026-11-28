@@ -2260,22 +2260,48 @@ mod tests {
         assert!(format!("{err}").contains("PDF extract failed"));
     }
 
+    /// Answers every fetch with a page that names the URL it was asked for
+    /// and carries one link. `MockWebService` gives every call the same
+    /// stored outcome, so it cannot show which URL a `click` fetched.
+    struct UrlEchoService;
+
+    #[async_trait::async_trait]
+    impl codesmith_agent_runtime::web_service::WebService for UrlEchoService {
+        async fn search(&self, _req: SearchRequest) -> Result<SearchOutcome, WebError> {
+            Err(WebError::new(
+                WebErrorKind::Config,
+                "UrlEchoService answers fetches only",
+            ))
+        }
+
+        async fn fetch(&self, req: FetchRequest) -> Result<FetchOutcome, WebError> {
+            Ok(FetchOutcome {
+                url: req.url.clone(),
+                status: 200,
+                headers: BTreeMap::new(),
+                content_type: "text/html".to_string(),
+                body: format!(
+                    "<html><body><p>fetched {}</p><p>second paragraph</p>\
+                     <a href=\"https://example.com/next\">Next page</a></body></html>",
+                    req.url
+                )
+                .into_bytes(),
+                truncated: false,
+            })
+        }
+
+        fn search_hosts(&self) -> Vec<String> {
+            Vec::new()
+        }
+    }
+
     #[tokio::test]
     async fn click_follows_stored_links_and_open_respects_lineno() {
         let _lock = lock_web_run_tests();
         reset_web_run_state();
-        let service = MockWebService::ok().with_fetch(Ok(FetchOutcome {
-            url: "https://example.com/article".to_string(),
-            status: 200,
-            headers: BTreeMap::new(),
-            content_type: "text/html".to_string(),
-            body: b"<html><head><title>Article</title></head><body>\
-                    <p>first paragraph</p><p>second paragraph</p>\
-                    <a href=\"https://example.com/next\">Next page</a></body></html>"
-                .to_vec(),
-            truncated: false,
-        }));
-        let ctx = service_ctx(service);
+        let ctx = ToolContext::new(PathBuf::from("."))
+            .with_state_namespace("web-run-tests".to_string())
+            .with_web_service(Arc::new(UrlEchoService));
 
         // Open at line 2 — the view starts there.
         let result = WebRunTool
@@ -2290,19 +2316,21 @@ mod tests {
         assert_eq!(opens[0]["line_start"], 2, "{parsed}");
         let view_ref = opens[0]["ref_id"].as_str().unwrap().to_string();
 
-        // Click link 1 — the target fetches through the service again.
+        // Click link 1 — the link's target is what gets fetched, through the
+        // service: the view names the URL it was answered for.
         let clicked = WebRunTool
             .execute(json!({"click": [{"ref_id": view_ref, "id": 1}]}), &ctx)
             .await
             .expect("click");
         let parsed: serde_json::Value = serde_json::from_str(&clicked.content).unwrap();
         let clicks = parsed["click"].as_array().unwrap();
+        assert_eq!(clicks[0]["url"], "https://example.com/next", "{parsed}");
         assert!(
             clicks[0]["content"]
                 .as_str()
                 .unwrap()
-                .contains("first paragraph"),
-            "{parsed}"
+                .contains("fetched https://example.com/next"),
+            "the click view is the fetched target: {parsed}"
         );
 
         // Find reports the lines that matched.
