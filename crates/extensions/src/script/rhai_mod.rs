@@ -4997,23 +4997,8 @@ mod tests {
     }
     impl codesmith_agent::extension::ExtensionCommandContext for PolicyCtx {}
 
-    /// The process-global policy snapshot is shared by every runner in
-    /// this test binary (each flush publishes the whole map); the tests
-    /// that assert exact snapshot contents serialize through this guard
-    /// (same posture as agent-runtime's `output_policy.rs` tests). Runner
-    /// handler tests elsewhere still flush unguarded — the same exposure
-    /// as before this lock existed.
-    fn policy_test_lock() -> std::sync::MutexGuard<'static, ()> {
-        static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
-        match LOCK.lock() {
-            Ok(g) => g,
-            Err(poisoned) => poisoned.into_inner(),
-        }
-    }
-
     #[test]
     fn register_policy_captures_validates_and_flushes() {
-        let _guard = policy_test_lock();
         let dir = TempDir::new().unwrap();
         // Unknown kind fails the load (fail loud).
         let bad = RhaiMod::load(
@@ -5028,7 +5013,7 @@ mod tests {
         assert!(bad.is_err(), "{bad:?}");
 
         // Valid registration: captured at load, replayed at configure,
-        // flushed last-wins, published to the process-global snapshot.
+        // flushed last-wins, published to the bound store.
         let first = RhaiMod::load(
             &discovered_for(
                 &dir,
@@ -5051,6 +5036,11 @@ mod tests {
         .unwrap();
 
         let runner = crate::ExtensionRunner::new();
+        // A store of this test's own. The un-bound default is the
+        // process-wide one, which every other runner in this binary
+        // republishes on its own flush — unlocked.
+        let store = codesmith_agent::policy::PolicyStore::new();
+        runner.bind_policy_store(store.clone());
         let rt = tokio::runtime::Runtime::new().unwrap();
         rt.block_on(runner.load(&first)).unwrap();
         rt.block_on(runner.load(&second)).unwrap();
@@ -5062,28 +5052,24 @@ mod tests {
             Some(serde_json::json!({"context_radius": 7}))
         );
         assert_eq!(
-            codesmith_agent::policy::published_policy(
-                codesmith_agent::policy::PolicyKind::OutputDiff
-            ),
+            store.get(codesmith_agent::policy::PolicyKind::OutputDiff),
             Some(serde_json::json!({"context_radius": 7}))
         );
         runner.clear_policies();
         assert!(
-            codesmith_agent::policy::published_policy(
-                codesmith_agent::policy::PolicyKind::OutputDiff
-            )
-            .is_none()
+            store
+                .get(codesmith_agent::policy::PolicyKind::OutputDiff)
+                .is_none()
         );
     }
 
     /// Unloading a mod that registered policy overrides leaves no residue:
-    /// the process snapshot falls back per kind (builtin default for a
+    /// published set falls back per kind (builtin default for a
     /// kind only the unloaded mod touched; a survivor's override still
     /// effective for shared kinds), and the resolved-policy view's source
     /// falls back to the builtin id.
     #[test]
     fn unload_policy_mod_falls_back_and_survivor_overrides_stay() {
-        let _guard = policy_test_lock();
         let dir = TempDir::new().unwrap();
         // pol-a overrides output-diff + compact-policy; pol-b overrides
         // output-diff (last-wins over pol-a) + shell-output.
@@ -5111,6 +5097,9 @@ mod tests {
         .unwrap();
 
         let runner = crate::ExtensionRunner::new();
+        // This test's own store — see the test above.
+        let store = codesmith_agent::policy::PolicyStore::new();
+        runner.bind_policy_store(store.clone());
         let rt = tokio::runtime::Runtime::new().unwrap();
         runner.bind_core(std::sync::Arc::new(PolicyCtx));
         // Builtin tier first — the baseline the fallbacks must land on.
@@ -5153,9 +5142,7 @@ mod tests {
             ]
         );
         assert_eq!(
-            codesmith_agent::policy::published_policy(
-                codesmith_agent::policy::PolicyKind::OutputDiff
-            ),
+            store.get(codesmith_agent::policy::PolicyKind::OutputDiff),
             Some(serde_json::json!({"context_radius": 7}))
         );
 
@@ -5166,15 +5153,11 @@ mod tests {
         assert!(outcome.errors.is_empty(), "{outcome:?}");
         // Survivor's override still effective (not fallen back to builtin).
         assert_eq!(
-            codesmith_agent::policy::published_policy(
-                codesmith_agent::policy::PolicyKind::OutputDiff
-            ),
+            store.get(codesmith_agent::policy::PolicyKind::OutputDiff),
             Some(serde_json::json!({"context_radius": 7}))
         );
         assert_eq!(
-            codesmith_agent::policy::published_policy(
-                codesmith_agent::policy::PolicyKind::ShellOutput
-            ),
+            store.get(codesmith_agent::policy::PolicyKind::ShellOutput),
             Some(serde_json::json!({"max_output_size": 9000}))
         );
         // pol-a-only kind falls back to the builtin default (drift guard:
@@ -5184,9 +5167,7 @@ mod tests {
             .find(|(kind, _)| *kind == codesmith_agent::policy::PolicyKind::CompactPolicy)
             .map(|(_, config)| config);
         assert_eq!(
-            codesmith_agent::policy::published_policy(
-                codesmith_agent::policy::PolicyKind::CompactPolicy
-            ),
+            store.get(codesmith_agent::policy::PolicyKind::CompactPolicy),
             builtin_compact
         );
         // The view's source falls back to the builtin id too.
