@@ -1070,10 +1070,11 @@ mod tests {
     }
 
     /// A delta block closed while still deferred (Name(A), Name(B), …) that
-    /// never received argument deltas gets its authoritative arguments
-    /// back-filled via a synthetic InputJsonDelta on its (already stopped)
-    /// block index — the engine keeps the build alive after
-    /// ContentBlockStop and prefers `input_buf` at finalize time.
+    /// never received argument deltas gets the trailing complete ToolCall
+    /// re-issued as an authoritative `ContentBlockStart` (full name + input)
+    /// on the same index, followed by a new `ContentBlockStop`. No synthetic
+    /// post-Stop `InputJsonDelta` is emitted — that reached final assembly
+    /// only, not the Stop-time announce/early-dispatch.
     #[tokio::test]
     async fn closed_unstarted_block_gets_backfilled_input() {
         let resp = raw_stream(vec![
@@ -1118,6 +1119,33 @@ mod tests {
         assert_eq!(
             authoritative.expect("call_a authoritative Start re-issued on index 0"),
             serde_json::json!({"p": 7})
+        );
+        // The re-issue is a Start followed by a NEW Stop on the same index
+        // (that Stop is what finalizes the rebuilt block), and the Start
+        // alone carries the arguments: no InputJsonDelta for index 0.
+        let block_events: Vec<(&str, u32)> = events
+            .iter()
+            .filter_map(|ev| match ev {
+                StreamEvent::ContentBlockStart { index, .. } => Some(("start", *index)),
+                StreamEvent::ContentBlockDelta {
+                    index,
+                    delta: Delta::InputJsonDelta { .. },
+                } => Some(("input_json", *index)),
+                StreamEvent::ContentBlockStop { index } => Some(("stop", *index)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            block_events,
+            [
+                ("start", 0),
+                ("stop", 0),
+                ("start", 1),
+                ("input_json", 1),
+                ("start", 0),
+                ("stop", 0),
+                ("stop", 1),
+            ]
         );
     }
 }
