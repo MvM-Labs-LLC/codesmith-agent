@@ -11700,8 +11700,56 @@ context_window = 200000
         assert!(parse_err.to_string().contains("broken.toml"));
     }
 
+    /// A `MakeWriter` whose writers all append to one shared buffer.
+    #[derive(Clone, Default)]
+    struct WarningBuffer(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+
+    impl std::io::Write for WarningBuffer {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0
+                .lock()
+                .expect("warning buffer")
+                .extend_from_slice(buf);
+            Ok(buf.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    impl tracing_subscriber::fmt::MakeWriter<'_> for WarningBuffer {
+        type Writer = Self;
+
+        fn make_writer(&self) -> Self::Writer {
+            self.clone()
+        }
+    }
+
+    /// The `WARN`+ `tracing` events one synchronous call emits, as text.
+    /// `with_default` installs the subscriber for this thread only: no
+    /// global subscriber is replaced and nothing outlives the call.
+    fn captured_warnings(run: impl FnOnce()) -> String {
+        let buffer = WarningBuffer::default();
+        let subscriber = tracing_subscriber::fmt()
+            .with_ansi(false)
+            .with_max_level(tracing::Level::WARN)
+            .with_writer(buffer.clone())
+            .finish();
+        tracing::subscriber::with_default(subscriber, run);
+        let bytes = buffer.0.lock().expect("warning buffer").clone();
+        String::from_utf8_lossy(&bytes).into_owned()
+    }
+
     #[test]
     fn warn_on_misplaced_root_base_url_covers_provider_table_arm() {
+        // The warning is the function's only output: each case runs
+        // under a scoped subscriber and asserts on what it emitted.
+        let warns = |config: &Config| {
+            captured_warnings(|| config.warn_on_misplaced_root_base_url())
+                .contains("is ignored for the")
+        };
+
         // Root base_url + a non-DeepSeek provider with a per-provider
         // base_url: the provider table is consulted and the root field is
         // dead config — no warning.
@@ -11715,7 +11763,10 @@ context_window = 200000
             "#,
         )
         .expect("config");
-        config.warn_on_misplaced_root_base_url();
+        assert!(
+            !warns(&config),
+            "a per-provider base_url wins: the root field is dead config, nothing to warn about"
+        );
 
         // Without a per-provider base_url the same config reaches the warning.
         let warning: Config = toml::from_str(
@@ -11725,7 +11776,10 @@ context_window = 200000
             "#,
         )
         .expect("config");
-        warning.warn_on_misplaced_root_base_url();
+        assert!(
+            warns(&warning),
+            "no per-provider base_url: the root field is silently ignored, so it must be warned about"
+        );
 
         // DeepSeek reads the root field — no warning path.
         let deepseek: Config = toml::from_str(
@@ -11735,10 +11789,13 @@ context_window = 200000
             "#,
         )
         .expect("config");
-        deepseek.warn_on_misplaced_root_base_url();
+        assert!(
+            !warns(&deepseek),
+            "DeepSeek reads the root field: no warning"
+        );
 
         // No root base_url at all — early return.
-        Config::default().warn_on_misplaced_root_base_url();
+        assert!(!warns(&Config::default()), "no root base_url: no warning");
     }
 
     #[test]
