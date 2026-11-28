@@ -430,8 +430,29 @@ mod tests {
     fn activated_serializes_as_toml_array() {
         let (dir, mut store) = fresh();
         store.activate("m1", "hash-m1").unwrap();
+        store.activate("m2", "hash-m2").unwrap();
         let raw = fs::read_to_string(dir.path().join(STATE_FILE_NAME)).unwrap();
-        assert!(raw.contains("activated"), "raw: {raw}");
-        assert!(raw.contains("m1"));
+        // Parsed, not substring-matched: `activated` and `disabled` are
+        // arrays of ids — the shape older binaries parse — and the hashes
+        // sit in their own table.
+        let value: toml::Value = toml::from_str(&raw).unwrap();
+        let ids = |key: &str| -> Option<Vec<String>> {
+            value.get(key)?.as_array().map(|items| {
+                items
+                    .iter()
+                    .map(|item| item.as_str().unwrap().to_string())
+                    .collect()
+            })
+        };
+        assert_eq!(
+            ids("activated"),
+            Some(vec!["m1".to_string(), "m2".to_string()])
+        );
+        assert_eq!(ids("disabled"), Some(Vec::new()));
+        let hash = value
+            .get("activation_hashes")
+            .and_then(|hashes| hashes.get("m1"))
+            .and_then(toml::Value::as_str);
+        assert_eq!(hash, Some("hash-m1"));
     }
 }
