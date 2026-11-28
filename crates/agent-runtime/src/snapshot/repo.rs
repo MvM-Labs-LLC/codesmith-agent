@@ -1045,7 +1045,9 @@ mod tests {
 
     /// Holds the home directory pinned to a tempdir for the lifetime of a test. Also
     /// owns the process-wide env-var mutex so tests across modules
-    /// don't trample each other's home env vars.
+    /// don't trample each other's home env vars. `CODESMITH_HOME` is pinned
+    /// with it: the side repo resolves through `codesmith_home()`, which
+    /// prefers that variable over `HOME`.
     pub(super) struct ScopedHome {
         prev_vars: Vec<(&'static str, Option<std::ffi::OsString>)>,
         _guard: MutexGuard<'static, ()>,
@@ -1065,14 +1067,21 @@ mod tests {
     }
     pub(super) fn scoped_home(home: &Path) -> ScopedHome {
         let guard = lock_test_env();
-        let prev_vars = ["HOME", "USERPROFILE", "HOMEDRIVE", "HOMEPATH"]
-            .into_iter()
-            .map(|key| (key, std::env::var_os(key)))
-            .collect();
+        let prev_vars = [
+            "HOME",
+            "USERPROFILE",
+            "HOMEDRIVE",
+            "HOMEPATH",
+            "CODESMITH_HOME",
+        ]
+        .into_iter()
+        .map(|key| (key, std::env::var_os(key)))
+        .collect();
         // SAFETY: serialised by the global env lock.
         unsafe {
             std::env::set_var("HOME", home);
             std::env::set_var("USERPROFILE", home);
+            std::env::set_var("CODESMITH_HOME", home);
             std::env::remove_var("HOMEDRIVE");
             std::env::remove_var("HOMEPATH");
         }
@@ -1082,10 +1091,10 @@ mod tests {
         }
     }
 
-    /// Build a side-repo whose snapshot dir lives under the same
-    /// tempdir we're using for `HOME` — so the inner `dirs::home_dir()`
-    /// lookup stays inside our sandbox. Returns the guard alongside so
-    /// the caller can keep HOME pinned for the rest of the test.
+    /// Build a side-repo whose snapshot dir lives under the tempdir that
+    /// `HOME` and `CODESMITH_HOME` are pinned to — so the inner
+    /// `codesmith_home()` lookup stays inside our sandbox. Returns the guard
+    /// alongside so the caller can keep them pinned for the rest of the test.
     fn make_repo(tmp: &Path) -> (SnapshotRepo, ScopedHome) {
         let workspace = tmp.join("workspace");
         std::fs::create_dir_all(&workspace).unwrap();

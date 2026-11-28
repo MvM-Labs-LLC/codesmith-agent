@@ -45,47 +45,16 @@ pub fn prune_workspace_snapshots(workspace: &Path, max_age: Duration) {
 }
 
 #[cfg(test)]
-#[allow(unsafe_code)] // tests mutate HOME under the process-wide env lock (2024-edition set_var is unsafe)
 mod tests {
     use super::*;
-    use crate::test_support::lock_test_env;
-    use std::sync::MutexGuard;
+    use crate::test_support::HermeticEnv;
     use tempfile::tempdir;
-
-    /// Same guard shape as in `repo::tests` — pins HOME for the lifetime
-    /// of one test under the process-wide env mutex.
-    struct ScopedHome {
-        prev: Option<std::ffi::OsString>,
-        _guard: MutexGuard<'static, ()>,
-    }
-    impl Drop for ScopedHome {
-        fn drop(&mut self) {
-            // SAFETY: process-wide lock still held.
-            unsafe {
-                match self.prev.take() {
-                    Some(v) => std::env::set_var("HOME", v),
-                    None => std::env::remove_var("HOME"),
-                }
-            }
-        }
-    }
-    fn scoped_home(home: &std::path::Path) -> ScopedHome {
-        let guard = lock_test_env();
-        let prev = std::env::var_os("HOME");
-        // SAFETY: serialised by the global env lock.
-        unsafe {
-            std::env::set_var("HOME", home);
-        }
-        ScopedHome {
-            prev,
-            _guard: guard,
-        }
-    }
 
     #[test]
     fn prune_no_repo_returns_zero() {
         let tmp = tempdir().unwrap();
-        let _home = scoped_home(tmp.path());
+        // The side repo resolves through `CODESMITH_HOME`, not `HOME`.
+        let _home = HermeticEnv::new();
         let removed = prune_older_than(tmp.path(), DEFAULT_MAX_AGE).unwrap();
         assert_eq!(removed, 0);
     }
@@ -93,7 +62,7 @@ mod tests {
     #[test]
     fn prune_with_existing_repo_zero_age_clears_all() {
         let tmp = tempdir().unwrap();
-        let _home = scoped_home(tmp.path());
+        let _home = HermeticEnv::new();
         let workspace = tmp.path().join("ws");
         std::fs::create_dir_all(&workspace).unwrap();
         let repo = SnapshotRepo::open_or_init(&workspace).unwrap();
