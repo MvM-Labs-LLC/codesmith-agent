@@ -371,17 +371,14 @@ fn macos_display_notification(msg: &str) {
 
 #[cfg(test)]
 mod tests {
-    use std::sync::{Mutex, OnceLock};
-
     use super::*;
 
     /// Serialise all tests that mutate `TERM_PROGRAM` to prevent data races
-    /// when the test harness runs them in parallel threads.
+    /// when the test harness runs them in parallel threads — on the crate's
+    /// process-wide lock, which every other env-mutating test holds: a
+    /// private mutex let `TERM_PROGRAM` change under their feet.
     fn env_lock() -> std::sync::MutexGuard<'static, ()> {
-        static LOCK: OnceLock<Mutex<()>> = OnceLock::new();
-        LOCK.get_or_init(|| Mutex::new(()))
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
+        codesmith_agent_runtime::test_support::lock_test_env()
     }
 
     fn capture(
