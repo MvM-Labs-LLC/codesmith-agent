@@ -6921,6 +6921,17 @@ modle = "x"
         // sources used by `Config::provider_api_key` (in-memory override,
         // env var, config-file slot).
         let _lock = lock_test_env();
+        let tmp = tempfile::tempdir()?;
+        let _guard = EnvGuard::new(tmp.path());
+        // A DeepSeek key source EnvGuard does not cover.
+        let _knobs = KnobGuard::new(&["CODESMITH_API_KEY"]);
+        // Control: no key anywhere reads as none, so each yes below comes
+        // from the slot it names and not from the shell.
+        assert!(
+            !has_api_key(&Config::default()),
+            "no key anywhere must read as no key"
+        );
+
         // Explicit in-memory key wins over every other source per
         // `Config::provider_api_key`'s "Path 0" override.
         let cfg = Config {
@@ -6933,17 +6944,11 @@ modle = "x"
         );
 
         // Env var path.
-        let env_cfg = Config::default();
-        unsafe {
-            std::env::set_var("DEEPSEEK_API_KEY", "sk-test-from-env");
-        }
+        let _env = EnvVarGuard::set("DEEPSEEK_API_KEY", "sk-test-from-env");
         assert!(
-            has_api_key(&env_cfg),
+            has_api_key(&Config::default()),
             "env-var key must be detected even with empty config"
         );
-        unsafe {
-            std::env::remove_var("DEEPSEEK_API_KEY");
-        }
         Ok(())
     }
 
@@ -6994,7 +6999,13 @@ modle = "x"
     }
 
     #[test]
-    fn has_api_key_uses_active_provider_scoped_config_key() {
+    fn has_api_key_uses_active_provider_scoped_config_key() -> Result<()> {
+        // The environment is consulted first. EnvGuard clears every
+        // provider key: without it an exported key answers for a config
+        // slot the test is named for and never reaches.
+        let _lock = lock_test_env();
+        let tmp = tempfile::tempdir()?;
+        let _guard = EnvGuard::new(tmp.path());
         for provider in [
             "openai",
             "wanjie-ark",
@@ -7003,6 +7014,13 @@ modle = "x"
             "fireworks",
             "siliconflow",
         ] {
+            // Control: the same provider with no key anywhere.
+            let keyless = Config {
+                provider: Some(provider.to_string()),
+                ..Config::default()
+            };
+            assert!(!has_api_key(&keyless), "{provider}: no key anywhere");
+
             let config = config_with_provider_scoped_key(provider, "provider-config-key");
 
             assert!(
@@ -7010,6 +7028,7 @@ modle = "x"
                 "active provider config key must satisfy onboarding auth check for {provider}"
             );
         }
+        Ok(())
     }
 
     #[test]
@@ -7045,8 +7064,21 @@ modle = "x"
     }
 
     #[test]
-    fn has_api_key_uses_root_config_key_for_deepseek_variants() {
+    fn has_api_key_uses_root_config_key_for_deepseek_variants() -> Result<()> {
+        // The environment is consulted first; `CODESMITH_API_KEY` is a
+        // DeepSeek key source EnvGuard does not cover.
+        let _lock = lock_test_env();
+        let tmp = tempfile::tempdir()?;
+        let _guard = EnvGuard::new(tmp.path());
+        let _knobs = KnobGuard::new(&["CODESMITH_API_KEY"]);
         for provider in ["deepseek", "deepseek-cn"] {
+            // Control: the same provider with no key anywhere.
+            let keyless = Config {
+                provider: Some(provider.to_string()),
+                ..Config::default()
+            };
+            assert!(!has_api_key(&keyless), "{provider}: no key anywhere");
+
             let config = Config {
                 provider: Some(provider.to_string()),
                 api_key: Some("root-config-key".to_string()),
@@ -7058,6 +7090,7 @@ modle = "x"
                 "root config api_key must satisfy onboarding auth check for {provider}"
             );
         }
+        Ok(())
     }
 
     /// Regression for #343: explicit in-memory `api_key` (non-empty,
@@ -7945,6 +7978,10 @@ modle = "x"
     #[test]
     fn loopback_deepseek_base_url_runs_without_api_key() -> Result<()> {
         let _lock = lock_test_env();
+        // With `DEEPSEEK_API_KEY` exported the resolver below reads it
+        // before the loopback rule; the guard keeps the answer the test's.
+        let tmp = tempfile::tempdir()?;
+        let _guard = EnvGuard::new(tmp.path());
         let config = Config {
             base_url: Some("http://127.0.0.1:8000/v1".to_string()),
             ..Default::default()
@@ -9879,13 +9916,26 @@ api_key = "moonshot-platform-key"
     }
 
     #[test]
-    fn has_api_key_for_uses_root_config_key_for_deepseek_variants() {
+    fn has_api_key_for_uses_root_config_key_for_deepseek_variants() -> Result<()> {
+        // The environment is consulted first; `CODESMITH_API_KEY` is a
+        // DeepSeek key source EnvGuard does not cover.
+        let _lock = lock_test_env();
+        let tmp = tempfile::tempdir()?;
+        let _guard = EnvGuard::new(tmp.path());
+        let _knobs = KnobGuard::new(&["CODESMITH_API_KEY"]);
+        // Control: with no root key and no key in the environment.
+        assert!(
+            !has_api_key_for(&Config::default(), ApiProvider::Deepseek),
+            "no key anywhere must read as no key"
+        );
+
         let config = Config {
             api_key: Some("root-config-key".to_string()),
             ..Config::default()
         };
 
         assert!(has_api_key_for(&config, ApiProvider::Deepseek));
+        Ok(())
     }
 
     #[test]
