@@ -536,11 +536,14 @@ mod tests {
     #[test]
     fn arrow_syntax_with_unbalanced_braces_does_not_panic() {
         // Truncated streaming text: the `{` never closes. The old slicing
-        // `[start..end_idx - 1]` underflowed to usize::MAX and panicked.
-        let text = "[TOOL_CALL]\n{tool => \"list_dir\", args => {\"path\": \"src";
+        // `[start..end_idx - 1]` underflowed and panicked. The block is
+        // closed, so the body really reaches the arrow parser: without the
+        // closing tag nothing is parsed and any assertion would hold.
+        let text = "[TOOL_CALL]\n{tool => \"list_dir\", args => {\"path\": \"src\n[/TOOL_CALL]";
         let result = parse_tool_calls(text);
-        // Best-effort parse of the remainder — the contract is "no panic".
-        assert!(!result.tool_calls.is_empty() || result.clean_text.len() <= text.len());
+        // Best effort: the call is recognised and the truncated value dropped.
+        assert_eq!(result.tool_calls.len(), 1, "parsed best-effort, no panic");
+        assert_eq!(result.tool_calls[0].name, "list_dir");
     }
 
     #[test]
