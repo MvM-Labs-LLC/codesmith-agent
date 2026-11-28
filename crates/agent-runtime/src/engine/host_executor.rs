@@ -5313,6 +5313,11 @@ mod tests {
     /// - `StallAfter` streams the events (all `Ok`) then stalls forever —
     /// a stall *after* content was produced, so the watchdog abort lands in
     /// the `Partial` arm (surface, don't retry).
+    /// - `EventsAwaiting(head, wait, tail)` yields `head`, then awaits
+    ///   `wait`, then yields `tail` — an explicit scheduling point
+    ///   mid-stream, where the runtime runs whatever else is ready (a
+    ///   speculatively started tool, for instance). Returns
+    ///   `StreamReduceOutcome::Complete`.
     enum MockRound {
         Events(Vec<StreamEvent>),
         StreamErr(String),
@@ -5320,6 +5325,11 @@ mod tests {
         StreamOpenErr(String),
         Stall,
         StallAfter(Vec<StreamEvent>),
+        EventsAwaiting(
+            Vec<StreamEvent>,
+            Pin<Box<dyn Future<Output = ()> + Send>>,
+            Vec<StreamEvent>,
+        ),
     }
 
     struct MockLlm {
@@ -5562,6 +5572,22 @@ mod tests {
                         Ok(Box::pin(
                             futures_util::stream::iter(items)
                                 .chain(futures_util::stream::pending()),
+                        ) as StreamEventBox)
+                    }
+                    // The wait produces no stream item: it only holds the
+                    // tail back until it completes.
+                    MockRound::EventsAwaiting(head, wait, tail) => {
+                        use futures_util::StreamExt as _;
+                        let head: Vec<Result<StreamEvent>> = head.into_iter().map(Ok).collect();
+                        let tail: Vec<Result<StreamEvent>> = tail.into_iter().map(Ok).collect();
+                        Ok(Box::pin(
+                            futures_util::stream::iter(head).chain(
+                                futures_util::stream::once(async move {
+                                    wait.await;
+                                    tail
+                                })
+                                .flat_map(futures_util::stream::iter),
+                            ),
                         ) as StreamEventBox)
                     }
                 }
@@ -15484,7 +15510,7 @@ mod tests {
     /// streaming (before the executor's tool loop) — the hallmark of
     /// early-tool-start. `Notify::notify_one` stores a permit if no waiter is
     /// registered yet, so the signal survives a scheduling gap between the
-    /// early dispatch and the test's `notified().await`.
+    /// early dispatch and the stream's `notified().await`.
     struct SignalingSpec {
         notify: Arc<tokio::sync::Notify>,
     }
@@ -15594,10 +15620,12 @@ mod tests {
     }
 
     /// The read-only tool is dispatched **during** streaming (at
-    /// `ContentBlockStop`), before the executor reaches the tool loop. Proven
-    /// by running the executor on a spawned task and awaiting the tool's
-    /// `Notify` signal — which fires from inside the spawned early task, so it
-    /// can only arrive before the executor returns.
+    /// `ContentBlockStop`), before the executor reaches the tool loop. The
+    /// first round stops after the tool block and ends only once the tool has
+    /// signalled, so the stream — and with it `run` — cannot finish unless
+    /// `execute` ran before `MessageStop`. Without the speculative dispatch the
+    /// tool would first run at execute time, which needs the ended stream:
+    /// nothing ever signals, and the run times out.
     #[tokio::test]
     async fn early_start_dispatches_readonly_tool_during_stream() {
         let tmp = tempdir().expect("tempdir");
@@ -15611,15 +15639,19 @@ mod tests {
         let mut sess = fresh_session();
         let callback: Arc<dyn Callback> = Arc::new(codesmith_agent::callback::NoopCallback);
 
-        // Call 1: text + tool_use(signal). Call 2: text-only → NoToolCalls.
+        // Call 1: text + tool_use(signal); its `finish` waits for the tool's
+        // own signal. Call 2: text-only → NoToolCalls.
         let mut call1 = text_block(0, "let me signal");
         call1.extend(tool_use_block(1, "s1", "signal", r#"{"x":1}"#));
-        call1.extend(finish("tool_use"));
-        let mut call2 = text_block(0, "done");
-        call2.extend(finish("end_turn"));
+        let signal: Pin<Box<dyn Future<Output = ()> + Send>> =
+            Box::pin(async move { notify.notified().await });
+        let mock = MockLlm::with_rounds(vec![
+            MockRound::EventsAwaiting(call1, signal, finish("tool_use")),
+            MockRound::Events(end_call()),
+        ]);
 
         let executor = HostAgentExecutor::new(
-            Arc::new(MockLlm::new(vec![call1, call2])),
+            Arc::new(mock),
             tools,
             callback,
             AgentExecutorConfig::default(),
@@ -15633,25 +15665,14 @@ mod tests {
             None,
             None,
         );
-
-        // Run on a spawned task so the test can observe the tool's signal
-        // mid-run. The `run` future borrows the executor + session, so move
-        // them into the spawned block — the block owns them and is `'static`.
-        let handle = tokio::spawn(async move {
-            let mut history = SessionChatHistory::new(&mut sess);
-            executor
-                .run(&mut history, "signal please".to_string())
-                .await
-        });
-
-        // The early dispatch fires `notify_one` from inside the spawned early
-        // task (during streaming). If early-start were absent, the tool would
-        // only run at execute time — but the executor hasn't returned yet
-        // (it's still inside `run`), so no execute-time call has happened
-        // either. The only way this `notified` resolves is the early dispatch.
-        notify.notified().await;
-
-        let reason = handle.await.expect("executor task panicked").expect("run");
+        let mut history = SessionChatHistory::new(&mut sess);
+        let reason = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            executor.run(&mut history, "signal please".to_string()),
+        )
+        .await
+        .expect("the tool must run before the stream ends (early dispatch)")
+        .expect("run");
         assert_eq!(reason, StopReason::NoToolCalls);
     }
 
@@ -15797,26 +15818,18 @@ mod tests {
         );
     }
 
-    /// A non-read-only tool (WritesFiles) is **not** early-dispatched. It runs
-    /// once at execute time (not during streaming). Proven by the call count
-    /// staying at 1 (if it were early-dispatched + re-run, it'd be 2 — but
-    /// early-start-safe correctly excludes it, so it's just 1 execute-time
-    /// run). The `early_start_safe_disqualifies_non_readonly` unit test covers
-    /// the gate; this integration test confirms the executor respects it.
+    /// A non-read-only tool (WritesFiles) is **not** early-dispatched: nothing
+    /// runs it before the approval answer, so a denial leaves it unrun and an
+    /// approval runs it once. The first round pauses after the tool block — a
+    /// wrongly spawned speculative task would run in that pause, before the
+    /// executor reads the decision. Denied ⇒ `execute` count 0 (a speculative
+    /// dispatch would make it 1); approved ⇒ exactly 1 (a speculative run plus
+    /// the approved execute-time run — a gated call never reuses a speculative
+    /// result — would make it 2). The `early_start_safe_disqualifies_non_readonly`
+    /// unit test covers the predicate; this integration test confirms
+    /// `reduce_stream` consults it.
     #[tokio::test]
     async fn early_start_skips_non_readonly_tool() {
-        let tmp = tempdir().expect("tempdir");
-        let count = Arc::new(std::sync::atomic::AtomicU32::new(0));
-        let mut registry = ToolRegistry::new(ToolContext::new(tmp.path().to_path_buf()));
-        registry.register(Arc::new(CountingWriteSpec {
-            count: count.clone(),
-        }));
-        let tools = Arc::new(registry.to_framework_tool_set());
-
-        let mut sess = fresh_session();
-        let mut history = SessionChatHistory::new(&mut sess);
-        let callback: Arc<dyn Callback> = Arc::new(codesmith_agent::callback::NoopCallback);
-
         let mut call1 = text_block(0, "write");
         call1.extend(tool_use_block(
             1,
@@ -15824,48 +15837,74 @@ mod tests {
             "write_file",
             r#"{"path":"/tmp/x"}"#,
         ));
-        call1.extend(finish("tool_use"));
-        let mut call2 = text_block(0, "done");
-        call2.extend(finish("end_turn"));
+        for (decision, expected_runs, expected_result) in [
+            (
+                ApprovalDecision::Denied {
+                    id: "w1".to_string(),
+                },
+                0u32,
+                "denied by user",
+            ),
+            (
+                ApprovalDecision::Approved {
+                    id: "w1".to_string(),
+                },
+                1u32,
+                "wrote",
+            ),
+        ] {
+            let tmp = tempdir().expect("tempdir");
+            let count = Arc::new(std::sync::atomic::AtomicU32::new(0));
+            let mut registry = ToolRegistry::new(ToolContext::new(tmp.path().to_path_buf()));
+            registry.register(Arc::new(CountingWriteSpec {
+                count: count.clone(),
+            }));
+            let tools = Arc::new(registry.to_framework_tool_set());
+            let pause: Pin<Box<dyn Future<Output = ()> + Send>> =
+                Box::pin(tokio::time::sleep(std::time::Duration::from_millis(50)));
 
-        let (tx_approval, rx_approval) = approval_channel();
-        tx_approval
-            .send(ApprovalDecision::Approved {
-                id: "w1".to_string(),
-            })
-            .await
-            .unwrap();
-        let executor = HostAgentExecutor::new(
-            Arc::new(MockLlm::new(vec![call1, call2])),
-            tools,
-            callback,
-            AgentExecutorConfig::default(),
-            None,
-            None,
-            None,
-            Some(rx_approval),
-            None,
-            None,
-            None,
-            None,
-            None,
-        );
+            let mut sess = fresh_session();
+            let mut history = SessionChatHistory::new(&mut sess);
+            let callback: Arc<dyn Callback> = Arc::new(codesmith_agent::callback::NoopCallback);
 
-        let reason = executor
-            .run(&mut history, "write".to_string())
-            .await
-            .expect("run");
-        assert_eq!(reason, StopReason::NoToolCalls);
-        // Not early-dispatched (WritesFiles) ⇒ runs exactly once at execute
-        // time. If early-start wrongly dispatched it, the count would still
-        // be 1 (reused) — so this test alone doesn't prove "not dispatched",
-        // but combined with the unit test for the gate, it confirms the
-        // executor doesn't double-execute non-read-only tools.
-        assert_eq!(
-            count.load(std::sync::atomic::Ordering::SeqCst),
-            1,
-            "write tool runs once at execute time"
-        );
+            let (tx_approval, rx_approval) = approval_channel();
+            tx_approval
+                .send(decision)
+                .await
+                .expect("pre-push the decision");
+            let executor = HostAgentExecutor::new(
+                Arc::new(MockLlm::with_rounds(vec![
+                    MockRound::EventsAwaiting(call1.clone(), pause, finish("tool_use")),
+                    MockRound::Events(end_call()),
+                ])),
+                tools,
+                callback,
+                AgentExecutorConfig::default(),
+                None,
+                None,
+                None,
+                Some(rx_approval),
+                None,
+                None,
+                None,
+                None,
+                None,
+            );
+
+            let reason = executor
+                .run(&mut history, "write".to_string())
+                .await
+                .expect("run");
+            assert_eq!(reason, StopReason::NoToolCalls);
+            assert_eq!(
+                count.load(std::sync::atomic::Ordering::SeqCst),
+                expected_runs,
+                "expected `{expected_result}`"
+            );
+            let results = tool_result_blocks(&sess);
+            assert_eq!(results.len(), 1, "the call reports: {results:?}");
+            assert!(results[0].1.contains(expected_result), "{}", results[0].1);
+        }
     }
 
     /// A `ToolSpec` that declares `WritesFiles` (so `early_start_safe` is
