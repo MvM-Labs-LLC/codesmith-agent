@@ -902,12 +902,23 @@ mod tests {
         );
     }
 
+    /// `--rm` belongs to the unnamed arm alone. No production caller
+    /// passes `None` today: every run, the one-shot `exec` included, is a
+    /// named `-d` task that `cleanup()` removes — so the named form must
+    /// never carry `--rm` (the logs stay readable until cleanup).
     #[test]
-    fn one_shot_run_uses_rm_instead_of_name() {
+    fn only_unnamed_runs_compile_to_rm() {
         let req = request(workspace_write(), "true", "/w");
-        let args = build_run_args(None, "ubuntu:24.04", "e", None, &req);
-        assert!(args_contains(&args, "--rm"));
-        assert!(find_flag_value(&args, "--name").is_none());
+        let unnamed = build_run_args(None, "ubuntu:24.04", "e", None, &req);
+        assert!(args_contains(&unnamed, "--rm"));
+        assert!(find_flag_value(&unnamed, "--name").is_none());
+
+        let named = build_run_args(None, "ubuntu:24.04", "e", Some("t"), &req);
+        assert!(
+            !args_contains(&named, "--rm"),
+            "a named task is removed by cleanup(), not by --rm: {named:?}"
+        );
+        assert_eq!(find_flag_value(&named, "--name"), Some("t"));
     }
 
     #[test]
