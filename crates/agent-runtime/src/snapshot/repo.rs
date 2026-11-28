@@ -1156,50 +1156,50 @@ mod tests {
         assert!(!added.exists(), "restore must remove tracked added files");
     }
 
+    /// Runs `git -C <dir> <args>` and fails the test unless it exits 0.
+    fn git_ok(dir: &Path, args: &[&str]) -> std::process::Output {
+        let out = crate::dependencies::Git::command()
+            .expect("git not found")
+            .arg("-C")
+            .arg(dir)
+            .args(args)
+            .output()
+            .expect("git spawn");
+        assert!(
+            out.status.success(),
+            "fixture `git {}` in {} failed: {}",
+            args.join(" "),
+            dir.display(),
+            String::from_utf8_lossy(&out.stderr).trim()
+        );
+        out
+    }
+
     #[test]
     fn snapshot_and_restore_do_not_move_user_git_head() {
         let tmp = tempdir().unwrap();
         let workspace = tmp.path().join("workspace");
         std::fs::create_dir_all(&workspace).unwrap();
-        crate::dependencies::Git::command()
-            .expect("git not found")
-            .arg("-C")
-            .arg(&workspace)
-            .arg("init")
-            .arg("--quiet")
-            .status()
-            .unwrap();
+        git_ok(&workspace, &["init", "--quiet"]);
         std::fs::write(workspace.join("tracked.txt"), b"committed").unwrap();
-        crate::dependencies::Git::command()
-            .expect("git not found")
-            .arg("-C")
-            .arg(&workspace)
-            .arg("add")
-            .arg("tracked.txt")
-            .status()
-            .unwrap();
-        crate::dependencies::Git::command()
-            .expect("git not found")
-            .arg("-C")
-            .arg(&workspace)
-            .arg("-c")
-            .arg("user.name=user")
-            .arg("-c")
-            .arg("user.email=user@example.test")
-            .arg("commit")
-            .arg("--quiet")
-            .arg("-m")
-            .arg("init")
-            .status()
-            .unwrap();
-        let user_head_before = crate::dependencies::Git::command()
-            .expect("git not found")
-            .arg("-C")
-            .arg(&workspace)
-            .args(["rev-parse", "HEAD"])
-            .output()
-            .unwrap()
-            .stdout;
+        git_ok(&workspace, &["add", "tracked.txt"]);
+        git_ok(
+            &workspace,
+            &[
+                "-c",
+                "user.name=user",
+                "-c",
+                "user.email=user@example.test",
+                "commit",
+                "--quiet",
+                "-m",
+                "init",
+            ],
+        );
+        // `rev-parse HEAD` must succeed: an unborn HEAD — a fixture whose
+        // commit failed, say on a signing or hook setting in the user's
+        // global config — prints nothing, and "unchanged" would be `"" == ""`.
+        let user_head_before = git_ok(&workspace, &["rev-parse", "HEAD"]).stdout;
 
         let _home = scoped_home(tmp.path());
         let repo = SnapshotRepo::open_or_init(&workspace).unwrap();
@@ -1209,14 +1209,7 @@ mod tests {
         repo.snapshot("post-turn:1").unwrap();
         repo.restore(&id).unwrap();
 
-        let user_head_after = crate::dependencies::Git::command()
-            .expect("git not found")
-            .arg("-C")
-            .arg(&workspace)
-            .args(["rev-parse", "HEAD"])
-            .output()
-            .unwrap()
-            .stdout;
+        let user_head_after = git_ok(&workspace, &["rev-parse", "HEAD"]).stdout;
         assert_eq!(user_head_after, user_head_before);
         assert_eq!(
             std::fs::read_to_string(workspace.join("tracked.txt")).unwrap(),
