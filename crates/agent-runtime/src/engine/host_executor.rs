@@ -15996,10 +15996,13 @@ mod tests {
         }
     }
 
-    /// A read-only `ToolSpec` that awaits a [`tokio::sync::Barrier`] at the
-    /// start of `execute`. Used to prove two read-only tools run concurrently
-    /// in a `Parallel` batch — if the dispatch were sequential, only one tool
-    /// would reach the barrier and the test's `barrier.wait()` would time out.
+    /// A read-only, approval-gated `ToolSpec` that awaits a
+    /// [`tokio::sync::Barrier`] at the start of `execute`. Used to prove two
+    /// read-only tools run concurrently in a `Parallel` batch — if the dispatch
+    /// were sequential, only one tool would reach the barrier and the test's
+    /// `barrier.wait()` would time out. Gated on purpose: early-tool-start
+    /// never runs a gated tool during streaming, so the batch dispatch is the
+    /// only thing that can put both tools at the barrier at once.
     struct BarrierSpec {
         tool_name: &'static str,
         barrier: Arc<tokio::sync::Barrier>,
@@ -16011,13 +16014,13 @@ mod tests {
             self.tool_name
         }
         fn description(&self) -> &str {
-            "Barrier-gated read-only tool."
+            "Barrier-gated, approval-gated read-only tool."
         }
         fn input_schema(&self) -> serde_json::Value {
             serde_json::json!({ "type": "object" })
         }
         fn capabilities(&self) -> Vec<ToolCapability> {
-            vec![ToolCapability::ReadOnly]
+            vec![ToolCapability::ReadOnly, ToolCapability::RequiresApproval]
         }
         async fn execute(
             &self,
@@ -16222,7 +16225,10 @@ mod tests {
     /// Two read-only tools run concurrently: both must reach a shared
     /// `Barrier` for it to release. A sequential dispatch would deadlock (the
     /// first tool blocks on the barrier, the second never starts) — the 3 s
-    /// timeout turns that into a test failure instead of a hang.
+    /// timeout turns that into a test failure instead of a hang. Both tools
+    /// are approval-gated on purpose: ungated read-only tools are also started
+    /// speculatively during streaming, each on its own task, and would reach
+    /// the barrier under any batch dispatch.
     #[tokio::test]
     async fn parallel_readonly_tools_run_concurrently() {
         let tmp = tempdir().expect("tempdir");
@@ -16241,6 +16247,14 @@ mod tests {
 
         let mut sess = fresh_session();
         let callback: Arc<dyn Callback> = Arc::new(codesmith_agent::callback::NoopCallback);
+        // Both answers are waiting before the turn starts.
+        let (tx_approval, rx_approval) = approval_channel();
+        for id in ["t1", "t2"] {
+            tx_approval
+                .send(ApprovalDecision::Approved { id: id.to_string() })
+                .await
+                .expect("pre-approve");
+        }
 
         let mut call1 = text_block(0, "running both");
         call1.extend(tool_use_block(1, "t1", "tool_a", r#"{}"#));
@@ -16249,7 +16263,8 @@ mod tests {
         let mut call2 = text_block(0, "done");
         call2.extend(finish("end_turn"));
 
-        let executor = build_test_executor(tools, callback, vec![call1, call2]);
+        let executor =
+            build_gated_test_executor(tools, callback, vec![call1, call2], Some(rx_approval), None);
 
         let handle = tokio::spawn(async move {
             let mut history = SessionChatHistory::new(&mut sess);
