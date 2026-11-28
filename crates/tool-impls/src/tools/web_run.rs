@@ -1635,6 +1635,15 @@ mod tests {
         assert_eq!(next_turn_for_namespace("session-beta"), 0);
     }
 
+    /// On Windows `Instant`'s epoch is system boot: on a host up for less
+    /// than `WEB_RUN_SESSION_TTL` the back-dated instant does not exist, and
+    /// the test is ignored there — counted, where a bare `return` used to
+    /// report an unasserted run as a pass. Known limitation: running the
+    /// expiry on such a host needs a test seam on the TTL.
+    #[cfg_attr(
+        windows,
+        ignore = "Instant cannot go back past boot on Windows: the back-dated session does not exist"
+    )]
     #[test]
     fn stale_session_pages_are_evicted() {
         let _lock = lock_web_run_tests();
@@ -1643,11 +1652,9 @@ mod tests {
         let ref_id = format!("{}turn0search1", scoped_ref_prefix(namespace));
         store_page(namespace, &ref_id, sample_page("https://example.com/alpha"));
 
-        // On Windows, Instant's epoch is system boot.  If the CI runner has
-        // been up for less than WEB_RUN_SESSION_TTL the subtraction would
-        // underflow, so we skip the test in that case.
+        // Back-date the session past the TTL.
         let stale = WEB_RUN_SESSION_TTL + Duration::from_secs(1);
-        let can_test = with_state(|state| {
+        let back_dated = with_state(|state| {
             let session = state
                 .sessions
                 .get_mut(namespace)
@@ -1660,10 +1667,10 @@ mod tests {
                 None => false,
             }
         });
-        if !can_test {
-            // System uptime shorter than session TTL; can't test eviction.
-            return;
-        }
+        assert!(
+            back_dated,
+            "a session just past the TTL must be representable on this host"
+        );
 
         let _ = next_turn_for_namespace("session-beta");
 
