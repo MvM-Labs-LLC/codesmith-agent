@@ -4252,12 +4252,16 @@ mod tests {
         Ok(())
     }
 
+    /// A mock turn writes the thread's journal, and the thread's SSE endpoint
+    /// replays it. `/v1/stream` itself has no success-path test: its handler
+    /// creates the thread and starts the turn in one request, so no mock
+    /// engine can be installed first and a real one would need a provider.
     #[tokio::test]
-    async fn stream_endpoint_remains_backward_compatible() -> Result<()> {
+    async fn thread_events_endpoint_answers_sse_after_a_mock_turn() -> Result<()> {
         let (addr, runtime_threads, handle) = spawn_test_server().await?;
         let client = loopback_client();
 
-        // Create a thread and install a mock engine so /v1/stream doesn't call the real API.
+        // Create a thread and install a mock engine so the turn doesn't call the real API.
         let created: serde_json::Value = client
             .post(format!("http://{addr}/v1/threads"))
             .json(&json!({}))
@@ -4319,7 +4323,7 @@ mod tests {
                 .await;
         });
 
-        // Start the turn and consume events via the SSE endpoint.
+        // Start the turn and wait for it to settle.
         let turn_start: serde_json::Value = client
             .post(format!("http://{addr}/v1/threads/{thread_id}/turns"))
             .json(&json!({ "prompt": "compatibility stream" }))
