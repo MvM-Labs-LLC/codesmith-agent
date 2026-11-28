@@ -3247,6 +3247,40 @@ mod manager_tests {
         assert!(err.to_string().contains("not found"), "{err:#}");
     }
 
+    /// `list_jobs` is the host UI's poll, and where a completed job older
+    /// than an hour is evicted. Only here can that age be set: the shell's
+    /// finish time is back-dated directly.
+    #[cfg(unix)] // spawns /bin/echo; `settle` is unix-only
+    #[test]
+    fn list_jobs_evicts_a_completed_job_older_than_an_hour() {
+        let (_tmp, mut manager) = temp_manager();
+
+        let started = manager
+            .execute("/bin/echo finished-long-ago", None, 10_000, true)
+            .expect("spawn background");
+        let task_id = started.task_id.expect("background run has an id");
+        settle(&mut manager, &task_id, 10_000);
+
+        // Just finished: still listed.
+        assert!(
+            manager.list_jobs().iter().any(|job| job.id == task_id),
+            "a job that has just finished is still listed"
+        );
+        let finished = manager
+            .processes
+            .get_mut(&task_id)
+            .expect("the finished job is tracked until it ages out");
+        finished.finished_at = Some(
+            Instant::now()
+                .checked_sub(Duration::from_secs(3601))
+                .expect("the host has been up for more than the hour this test back-dates"),
+        );
+        assert!(
+            manager.list_jobs().is_empty(),
+            "a completed job older than an hour is evicted by list_jobs"
+        );
+    }
+
     #[cfg(unix)] // spawns cat
     #[test]
     fn write_stdin_streams_into_a_running_job_and_kill_stops_it() {

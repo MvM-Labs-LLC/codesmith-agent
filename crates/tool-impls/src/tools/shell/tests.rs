@@ -1479,8 +1479,11 @@ fn test_orphaned_subprocess_does_not_block_collect_output() {
     assert_eq!(done.status, ShellStatus::Completed);
 }
 
+/// `cleanup(Duration::ZERO)` evicts a completed job at once. The eviction
+/// `list_jobs` does on hour-old jobs is covered where that age can be set:
+/// `shell_manager`'s `list_jobs_evicts_a_completed_job_older_than_an_hour`.
 #[test]
-fn test_list_jobs_cleans_up_completed_old_processes() {
+fn cleanup_with_zero_max_age_evicts_completed_processes() {
     let tmp = tempdir().expect("tempdir");
     let mut manager = ShellManager::new(tmp.path().to_path_buf());
 
