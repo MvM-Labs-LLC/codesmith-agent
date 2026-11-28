@@ -5651,14 +5651,29 @@ mod tests {
         );
     }
 
+    /// `None` is a legitimate answer (no default route, no socket
+    /// permission); an answer must be an address a client can be sent to.
     #[test]
-    fn detect_lan_ip_returns_without_sending_traffic() {
+    fn detect_lan_ip_never_answers_the_wildcard_address() {
         // UDP connect only selects the outbound interface; no packet leaves.
-        let _ = detect_lan_ip();
+        if let Some(ip) = detect_lan_ip() {
+            let ip: std::net::Ipv4Addr = ip
+                .parse()
+                .unwrap_or_else(|_| panic!("detect_lan_ip answered {ip:?}, not an IPv4 address"));
+            assert_ne!(
+                ip,
+                std::net::Ipv4Addr::UNSPECIFIED,
+                "the LAN URL would print 0.0.0.0"
+            );
+        }
     }
 
+    /// Smoke only. The function prints, and a test cannot read `println!`
+    /// output back without a production-side extraction, so the rendered
+    /// lines are NOT asserted: this shows the loopback, token and QR paths
+    /// return, no more.
     #[test]
-    fn print_mobile_urls_renders_loopback_and_qr_branches() {
+    fn print_mobile_urls_smoke_tests_loopback_token_and_qr_branches() {
         let addr: SocketAddr = "127.0.0.1:8787".parse().unwrap();
         print_mobile_urls(addr, Some("tok en+"), true, false);
         print_mobile_urls(addr, Some("tok"), true, true);
