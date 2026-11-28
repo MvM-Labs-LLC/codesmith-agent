@@ -599,11 +599,13 @@ pub fn should_emit_verification_nudge(manager: &TaskV2Manager) -> Option<u32> {
 mod tests {
     use super::*;
 
-    fn temp_manager() -> TaskV2Manager {
-        let dir = tempfile::tempdir().expect("tempdir").keep();
-        let task_dir = dir.join("tasks").join("test_session");
+    /// The manager and its tempdir guard: dropped together, so the directory
+    /// goes away with the test instead of piling up in the OS temp dir.
+    fn temp_manager() -> (tempfile::TempDir, TaskV2Manager) {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let task_dir = dir.path().join("tasks").join("test_session");
         fs::create_dir_all(&task_dir).expect("create task dir");
-        TaskV2Manager { task_dir }
+        (dir, TaskV2Manager { task_dir })
     }
 
     /// The three status writers keep the timestamps `update_task` would:
@@ -611,7 +613,7 @@ mod tests {
     /// by either release path does not keep a stale `started_at`.
     #[test]
     fn create_and_release_stamp_timestamps_like_update_task() {
-        let mut mgr = temp_manager();
+        let (_tmp, mut mgr) = temp_manager();
         let born_done = mgr
             .create_task(
                 "done at birth".into(),
@@ -677,7 +679,7 @@ mod tests {
 
     #[test]
     fn create_task_returns_incrementing_ids() {
-        let mut mgr = temp_manager();
+        let (_tmp, mut mgr) = temp_manager();
         let id1 = mgr
             .create_task(
                 "Task A".into(),
@@ -709,7 +711,7 @@ mod tests {
 
     #[test]
     fn create_task_with_blocked_by_updates_blocks() {
-        let mut mgr = temp_manager();
+        let (_tmp, mut mgr) = temp_manager();
         let id1 = mgr
             .create_task(
                 "Blocker".into(),
@@ -741,7 +743,7 @@ mod tests {
 
     #[test]
     fn create_task_with_blocks_updates_blocked_by() {
-        let mut mgr = temp_manager();
+        let (_tmp, mut mgr) = temp_manager();
         let id1 = mgr
             .create_task(
                 "First".into(),
@@ -773,7 +775,7 @@ mod tests {
 
     #[test]
     fn update_task_add_blocks_bidirectional() {
-        let mut mgr = temp_manager();
+        let (_tmp, mut mgr) = temp_manager();
         let id1 = mgr
             .create_task(
                 "A".into(),
@@ -820,7 +822,7 @@ mod tests {
 
     #[test]
     fn update_task_add_blocked_by_bidirectional() {
-        let mut mgr = temp_manager();
+        let (_tmp, mut mgr) = temp_manager();
         let id1 = mgr
             .create_task(
                 "A".into(),
@@ -867,7 +869,7 @@ mod tests {
 
     #[test]
     fn soft_delete_cleans_up_references() {
-        let mut mgr = temp_manager();
+        let (_tmp, mut mgr) = temp_manager();
         let id1 = mgr
             .create_task(
                 "Blocker".into(),
@@ -909,7 +911,7 @@ mod tests {
 
     #[test]
     fn claim_task_fails_when_agent_busy() {
-        let mut mgr = temp_manager();
+        let (_tmp, mut mgr) = temp_manager();
         let _id1 = mgr
             .create_task(
                 "Busy task".into(),
@@ -941,7 +943,7 @@ mod tests {
 
     #[test]
     fn claim_task_succeeds_when_agent_free() {
-        let mut mgr = temp_manager();
+        let (_tmp, mut mgr) = temp_manager();
         let id1 = mgr
             .create_task(
                 "Free task".into(),
@@ -963,7 +965,7 @@ mod tests {
 
     #[test]
     fn unassign_teammate_tasks_clears_owner() {
-        let mut mgr = temp_manager();
+        let (_tmp, mut mgr) = temp_manager();
         mgr.create_task(
             "Task 1".into(),
             "desc".into(),
@@ -1002,7 +1004,7 @@ mod tests {
     /// `claim_task` and used to be stranded forever.
     #[test]
     fn unassign_returns_in_progress_work_to_pending() {
-        let mut mgr = temp_manager();
+        let (_tmp, mut mgr) = temp_manager();
         let id = mgr
             .create_task(
                 "Owned".into(),
@@ -1041,7 +1043,7 @@ mod tests {
     /// task the same agent still owns.
     #[test]
     fn release_task_targets_one_task() {
-        let mut mgr = temp_manager();
+        let (_tmp, mut mgr) = temp_manager();
         let a = mgr
             .create_task(
                 "A".into(),
@@ -1107,7 +1109,7 @@ mod tests {
 
     #[test]
     fn list_tasks_excludes_deleted() {
-        let mut mgr = temp_manager();
+        let (_tmp, mut mgr) = temp_manager();
         mgr.create_task(
             "Visible".into(),
             "desc".into(),
@@ -1160,7 +1162,7 @@ mod tests {
 
     #[test]
     fn update_task_metadata_merge_seeds_null_metadata() {
-        let mut mgr = temp_manager();
+        let (_tmp, mut mgr) = temp_manager();
         let id = mgr
             .create_task(
                 "A".into(),
@@ -1198,7 +1200,7 @@ mod tests {
 
     #[test]
     fn update_task_rejects_non_object_metadata_merge() {
-        let mut mgr = temp_manager();
+        let (_tmp, mut mgr) = temp_manager();
         let id = mgr
             .create_task(
                 "A".into(),
@@ -1233,7 +1235,7 @@ mod tests {
 
     #[test]
     fn update_task_reverse_transition_clears_stale_timestamps() {
-        let mut mgr = temp_manager();
+        let (_tmp, mut mgr) = temp_manager();
         let id = mgr
             .create_task(
                 "A".into(),
@@ -1296,7 +1298,7 @@ mod tests {
         // `Deleted` through update_task would hide the task from listing
         // and claiming while leaving dangling blocks/blocked_by links on
         // other tasks; deletion must route through soft_delete_task.
-        let mut mgr = temp_manager();
+        let (_tmp, mut mgr) = temp_manager();
         let id = mgr
             .create_task(
                 "A".into(),
@@ -1327,7 +1329,7 @@ mod tests {
 
     #[test]
     fn update_task_rejects_self_reference() {
-        let mut mgr = temp_manager();
+        let (_tmp, mut mgr) = temp_manager();
         let id = mgr
             .create_task(
                 "A".into(),
@@ -1376,7 +1378,7 @@ mod tests {
     fn task_file_rejects_traversal_ids() {
         // Model-supplied ids reach `Path::join` — traversal, separators, and
         // dot tricks must be rejected before any file is touched.
-        let mgr = temp_manager();
+        let (_tmp, mgr) = temp_manager();
         for bad_id in ["../../foo", "../x", "a/b", "", ".", "..", ".hidden"] {
             assert!(
                 mgr.task_file(bad_id).is_err(),
@@ -1393,7 +1395,7 @@ mod tests {
 
     #[test]
     fn task_file_accepts_safe_ids() {
-        let mgr = temp_manager();
+        let (_tmp, mgr) = temp_manager();
         let path = mgr.task_file("valid-id-123").unwrap();
         assert!(path.starts_with(&mgr.task_dir));
         assert!(path.ends_with("valid-id-123.json"));
