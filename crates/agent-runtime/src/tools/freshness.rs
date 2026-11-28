@@ -575,6 +575,15 @@ mod tests {
 
         let tracker = FileFreshnessTracker::new();
         tracker.record_read(&path);
+        // The write changes the file after the read: until it is recorded the
+        // stored fingerprint is stale and the next edit is refused. With
+        // `record_write` a no-op it would stay refused — the forced re-read
+        // this test says chained edits do not need.
+        std::fs::write(&path, "edited by the write\n").expect("the write changes the file");
+        assert!(
+            tracker.validate(&path).is_err(),
+            "stale until the write is recorded"
+        );
         tracker.record_write(&path);
         assert!(tracker.validate(&path).is_ok());
     }
