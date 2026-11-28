@@ -5477,7 +5477,7 @@ fn goal_seed_from_items(items: &[TurnItemRecord]) -> Option<(String, Option<u32>
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::config::DEFAULT_TEXT_MODEL;
     use crate::core::engine::{MockApprovalEvent, mock_engine_handle};
@@ -6541,22 +6541,23 @@ mod tests {
     }
 
     /// Test-only CODESMITH_HOME scoping: the attachment intake stores into
-    /// the home it names, so the attachment tests below run against a
-    /// scratch home instead of the user's. One global lock — env mutation is
-    /// process-wide; the same idiom config's tests use. The process-wide
+    /// the home it names, so the attachment tests here and in `runtime_api`
+    /// run against a scratch home instead of the user's. One global lock —
+    /// env mutation is process-wide; the same idiom config's tests use. The process-wide
     /// env mutex is held too: these tests await while mounted, and without
     /// it a concurrently-running team/mailbox test (which holds that mutex
     /// across its own awaits) could observe this home swap mid-flight.
-    struct ScratchHome {
+    pub(crate) struct ScratchHome {
         _env_lock: std::sync::MutexGuard<'static, ()>,
         _lock: std::sync::MutexGuard<'static, ()>,
         previous: Option<std::ffi::OsString>,
+        dir: PathBuf,
     }
 
     static HOME_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
     impl ScratchHome {
-        fn mount() -> Self {
+        pub(crate) fn mount() -> Self {
             let lock = HOME_LOCK
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
@@ -6570,7 +6571,13 @@ mod tests {
                 _env_lock: env_lock,
                 _lock: lock,
                 previous,
+                dir,
             }
+        }
+
+        /// The scratch home itself: `~/.codesmith` for as long as mounted.
+        pub(crate) fn path(&self) -> &std::path::Path {
+            &self.dir
         }
     }
 

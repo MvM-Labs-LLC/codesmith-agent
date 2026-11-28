@@ -2769,6 +2769,7 @@ mod tests {
     use crate::core::events::{Event as EngineEvent, TurnOutcomeStatus};
     use crate::models::Usage;
     use crate::runtime_threads::RuntimeEventRecord;
+    use crate::runtime_threads::tests::ScratchHome;
     use anyhow::{Context, bail};
     use codesmith_agent_runtime::ops::Op;
     use futures_util::StreamExt;
@@ -4005,6 +4006,9 @@ mod tests {
 
     #[tokio::test]
     async fn steer_and_interrupt_endpoints_work_on_active_turn() -> Result<()> {
+        // The attachment intake stores under the home it names: a scratch
+        // home keeps the test image out of the user's `~/.codesmith`.
+        let home = ScratchHome::mount();
         let (addr, runtime_threads, handle) = spawn_test_server().await?;
         let client = loopback_client();
 
@@ -4114,6 +4118,15 @@ mod tests {
             .unwrap();
         assert_eq!(steer_resp["id"], turn_id);
         assert_eq!(steer_resp["steer_count"], 1);
+        // ...and it was stored — once — under the scratch home.
+        let stored: Vec<_> = fs::read_dir(home.path().join("attachments"))?
+            .map(|entry| entry.unwrap().file_name())
+            .collect();
+        assert_eq!(
+            stored.len(),
+            1,
+            "the steer's image in the scratch home: {stored:?}"
+        );
 
         let interrupt_resp: serde_json::Value = client
             .post(format!(
