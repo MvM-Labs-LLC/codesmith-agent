@@ -8824,27 +8824,97 @@ mod setup_helper_tests {
             );
         }
 
-        let sources = [
-            include_str!("config.rs"),
-            include_str!("logging.rs"),
-            include_str!("../../config/src/lib.rs"),
-            include_str!("../../cli/src/main.rs"),
-        ]
-        .join("\n");
+        // Every `.rs` under `crates/`, read here: the web-search keys are
+        // read in `crates/tool-impls`, which the old four-file search never
+        // opened.
+        let mut sources = String::new();
+        collect_rust_sources_without_comments(&root.join("crates"), &mut sources);
+        let reads = string_literal_arguments(&sources);
 
         for key in keys {
-            // Keys are wired either as a literal read or — for the
-            // `CODESMITH_*` tier — through the suffix-based alias helpers
-            // (`app_env("X")` / `codesmith_env("X")` resolve `CODESMITH_X`).
-            let suffix = key.strip_prefix("CODESMITH_").unwrap_or(&key);
-            let wired = sources.contains(&key)
-                || sources.contains(&format!("app_env(\"{suffix}\")"))
-                || sources.contains(&format!("codesmith_env(\"{suffix}\")"));
+            // Wired means read somewhere, not mentioned: a doc comment naming
+            // the key satisfied the old substring search.
+            let by_convention = WIRED_BY_CONVENTION.contains(&key.as_str());
             assert!(
-                wired,
-                ".env.example documents {key}, but no source file references it"
+                by_convention || reads_env_key(&reads, &key),
+                ".env.example documents {key}, but no source under crates/ reads it"
             );
         }
+    }
+
+    /// Keys `.env.example` documents that no crate reads — wired by
+    /// convention, so they are listed by name rather than matched.
+    const WIRED_BY_CONVENTION: &[&str] = &[
+        // The CLI has no `tracing` subscriber; `RUST_LOG` is documented as
+        // passing through to child processes (`logging.rs`).
+        "RUST_LOG",
+    ];
+
+    /// Append every `.rs` under `dir` to `out`, line by line, without the
+    /// `//` comment lines. `target` and `node_modules` are not descended
+    /// into. An unreadable entry is skipped: a key whose only read sat there
+    /// then fails the check above rather than passing unheard.
+    fn collect_rust_sources_without_comments(dir: &Path, out: &mut String) {
+        let Ok(entries) = std::fs::read_dir(dir) else {
+            return;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let Ok(kind) = entry.file_type() else {
+                continue;
+            };
+            if kind.is_dir() {
+                let name = entry.file_name();
+                if name != "target" && name != "node_modules" {
+                    collect_rust_sources_without_comments(&path, out);
+                }
+            } else if path.extension().is_some_and(|ext| ext == "rs") {
+                let text = std::fs::read_to_string(path).expect("a .rs file is UTF-8");
+                for line in text
+                    .lines()
+                    .filter(|line| !line.trim_start().starts_with("//"))
+                {
+                    out.push_str(line);
+                    out.push('\n');
+                }
+            }
+        }
+    }
+
+    /// Every string literal that opens a call in `code`, with the call's
+    /// name: `(name, literal)` for each `name("literal"`. One pass over the
+    /// sources, so each key is a lookup afterwards. Known limitation: a call
+    /// whose first argument is not a literal, or that rustfmt splits between
+    /// the parenthesis and the literal, does not count.
+    fn string_literal_arguments(code: &str) -> Vec<(&str, &str)> {
+        let mut arguments = Vec::new();
+        for (at, _) in code.match_indices("(\"") {
+            let Some(close) = code[at + 2..].find('"') else {
+                continue;
+            };
+            let name = code[..at]
+                .rsplit(|ch: char| !ch.is_alphanumeric() && ch != '_')
+                .next()
+                .unwrap_or("");
+            arguments.push((name, &code[at + 2..at + 2 + close]));
+        }
+        arguments
+    }
+
+    /// Whether the sources read `key`: a call that names it. `var("KEY")`
+    /// with the whole call name — `set_var` / `remove_var` are writes — or
+    /// one of the alias helpers, which take the key without its
+    /// `CODESMITH_` prefix (`app_env`, `codesmith_env`,
+    /// `parsed_codesmith_env`) or whole (`codesmith_env_var`). Not
+    /// `var_os("KEY")`: every `var_os` of a documented key in the tree is a
+    /// test guard saving the previous value.
+    fn reads_env_key(reads: &[(&str, &str)], key: &str) -> bool {
+        let suffix = key.strip_prefix("CODESMITH_").unwrap_or(key);
+        reads.iter().any(|&(call, argument)| {
+            (argument == key && matches!(call, "var" | "codesmith_env_var"))
+                || (argument == suffix
+                    && matches!(call, "app_env" | "codesmith_env" | "parsed_codesmith_env"))
+        })
     }
 
     fn documented_env_keys(content: &str) -> BTreeSet<String> {
