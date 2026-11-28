@@ -130,6 +130,28 @@ mod tests {
         assert_eq!(registry.ids(), vec!["stub".to_string()]);
         assert!(registry.resolve("stub").is_some());
         assert!(registry.resolve("missing").is_none());
+
+        // The same id again: still one entry, and the later factory is the
+        // one resolved — a host that clones `default_registry()` and
+        // overrides a built-in id relies on it.
+        let replacement: Arc<dyn IndexBackendFactory> = Arc::new(StubFactory {
+            id: "stub",
+            caps: &[],
+        });
+        registry.register(Arc::clone(&replacement));
+        assert_eq!(
+            registry.ids(),
+            vec!["stub".to_string()],
+            "an upsert keeps one entry"
+        );
+        assert!(
+            Arc::ptr_eq(&registry.resolve("stub").unwrap(), &replacement),
+            "the last factory registered wins"
+        );
+        assert!(
+            !registry.has_capability("stub", IndexCapability::Symbols),
+            "the replacement's declaration is the one that applies"
+        );
     }
 
     #[test]
