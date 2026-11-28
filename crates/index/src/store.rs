@@ -1015,7 +1015,32 @@ mod tests {
             store.backend_id().expect("backend id").as_deref(),
             Some("tree-sitter")
         );
+        // The purge empties the index: the inventory rows, and the symbols
+        // and occurrences that cascade from them.
+        store
+            .replace_file(&file_entry("src/registry.rs"), &extraction_fixture())
+            .expect("insert");
+        assert_eq!(store.counts().expect("counts"), (1, 3));
+        assert_eq!(
+            store
+                .find_occurrences("toolregistry")
+                .expect("occurrences")
+                .len(),
+            2
+        );
         store.clear_symbols().expect("clear");
+        assert_eq!(
+            store.counts().expect("counts"),
+            (0, 0),
+            "the purge empties the index"
+        );
+        assert!(
+            store
+                .find_occurrences("toolregistry")
+                .expect("occurrences")
+                .is_empty()
+        );
+        assert!(store.symbol_names().expect("symbol names").is_empty());
         // clear_symbols is a symbol purge, not a meta purge:
         assert_eq!(
             store.backend_id().expect("backend id").as_deref(),
