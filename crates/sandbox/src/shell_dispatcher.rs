@@ -432,9 +432,13 @@ mod tests {
     }
 
     #[test]
-    fn detect_returns_some_shell() {
-        let dispatcher = global_dispatcher();
-        let _kind = dispatcher.kind();
+    fn detected_kind_has_a_binary_and_a_command_flag() {
+        // The detected kind must be able to spawn: a non-empty program and
+        // a non-empty command flag. The variant follows $SHELL, so it is
+        // not pinned — the old test discarded the kind it asked for.
+        let kind = global_dispatcher().kind();
+        assert!(!kind.binary().is_empty(), "detected {kind:?}");
+        assert!(!kind.command_flag().is_empty(), "detected {kind:?}");
     }
 
     #[test]
