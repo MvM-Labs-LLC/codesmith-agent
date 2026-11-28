@@ -788,6 +788,15 @@ mod tests {
         let tmp = tempfile::tempdir().expect("tempdir");
         std::fs::write(tmp.path().join("AGENTS.md"), "guidance").expect("write");
         let folded = directory_folds_case(tmp.path()).expect("the probe runs");
+        // The probe is the refusal's input AND this test's expectation, so
+        // pin it against the filesystem first: a probe that under-reports
+        // (says "case-sensitive" on a folding volume) would otherwise flip
+        // the expectation to "not refused" and pass on the fail-open side.
+        assert_eq!(
+            folded,
+            tmp.path().join("agents.md").exists(),
+            "the probe agrees with the filesystem about case folding"
+        );
 
         assert!(refuse_case_variant_escape(&SandboxPolicy::ReadOnly, tmp.path()).is_ok());
         assert_eq!(
