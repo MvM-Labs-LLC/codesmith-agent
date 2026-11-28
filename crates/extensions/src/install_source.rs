@@ -1235,10 +1235,12 @@ mod placer_tests {
 
     /// A reinstall must not rewrite the installed file in place: the
     /// backing file of a loaded dylib would change under the process mapping
-    /// it. The old file is unlinked and the copy lands on a new inode.
+    /// it. The old file is unlinked and the copy lands on a new inode, while
+    /// the running session's open handle keeps reading the old bytes.
     #[cfg(unix)]
     #[test]
     fn placer_reinstall_lands_on_a_new_inode() {
+        use std::io::Read;
         use std::os::unix::fs::MetadataExt;
 
         let root = tempfile::tempdir().unwrap();
@@ -1246,6 +1248,11 @@ mod placer_tests {
         let first_src = tempfile::tempdir().unwrap();
         std::fs::write(first_src.path().join("a.bin"), b"version one").unwrap();
         let first = placer.place(&first_src.path().join("a.bin")).unwrap();
+        // The session that loaded the old file holds it open across the
+        // reinstall — the scenario the unlink exists for. Without the handle
+        // the old inode is freed, and a filesystem that hands freed inode
+        // numbers straight back can give the new file the same one.
+        let mut live = std::fs::File::open(&first).unwrap();
         let first_inode = std::fs::metadata(&first).unwrap().ino();
 
         let second_src = tempfile::tempdir().unwrap();
@@ -1259,6 +1266,10 @@ mod placer_tests {
             "rewritten in place"
         );
         assert_eq!(std::fs::read(&second).unwrap(), b"version two");
+        // The open handle still reads the unlinked original.
+        let mut old_bytes = Vec::new();
+        live.read_to_end(&mut old_bytes).unwrap();
+        assert_eq!(old_bytes, b"version one", "the old mapping keeps its bytes");
     }
 
     #[test]
