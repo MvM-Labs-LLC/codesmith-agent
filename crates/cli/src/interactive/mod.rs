@@ -1948,7 +1948,12 @@ mod coverage_tests {
         let mut state = test_repl_state();
         theme_command(&mut state, "", false); // list
         theme_command(&mut state, "list", false);
+        state.settings.theme = "terminal".to_string();
         theme_command(&mut state, "bubblegum", false); // unknown
+        assert_eq!(
+            state.settings.theme, "terminal",
+            "an unknown theme is rejected"
+        );
         theme_command(&mut state, " dark ", false); // known
         assert_eq!(state.settings.theme, "dark");
     }
