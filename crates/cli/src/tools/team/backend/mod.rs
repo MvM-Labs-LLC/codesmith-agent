@@ -664,15 +664,25 @@ mod tests {
         }
 
         // Existence is checked too: a missing binary or cwd used to report
-        // spawn success with a pane that died at exec.
-        spec.cwd = PathBuf::from("/repo");
+        // spawn success with a pane that died at exec. Both guards say
+        // "does not exist", so each is read back in its own wording — and
+        // both name a path inside a fresh tempdir, which exists on no host.
+        let scratch = tempfile::tempdir().expect("tempdir");
+        spec.codesmith_bin = scratch.path().join("no-such-binary");
+        spec.cwd = scratch.path().join("no-such-cwd");
         let err = spec
             .validate()
             .expect_err("missing binary must be rejected");
-        assert!(err.to_string().contains("does not exist"), "got: {err}");
+        assert!(
+            err.to_string().contains("codesmith binary does not exist"),
+            "got: {err}"
+        );
         spec.codesmith_bin = std::env::current_exe().expect("test binary path");
         let err = spec.validate().expect_err("missing cwd must be rejected");
-        assert!(err.to_string().contains("does not exist"), "got: {err}");
+        assert!(
+            err.to_string().contains("teammate cwd does not exist"),
+            "got: {err}"
+        );
 
         let dir = tempfile::tempdir().expect("tempdir");
         spec.cwd = dir.path().to_path_buf();
