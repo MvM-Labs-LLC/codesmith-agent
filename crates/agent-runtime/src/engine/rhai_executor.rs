@@ -2186,15 +2186,22 @@ mod tests {
                 let rb = eval_child(b, 60000);
                 // Best-first pick: the higher embedded score wins the round.
                 let pick = if text_of(rb.final_text) >= text_of(ra.final_text) { "beta" } else { "alpha" };
-                llm_request(#{prompt: "final answer for " + pick});
+                // Both child texts ride the final prompt: the pick only
+                // means something once each child's text reached the script.
+                let both = "[" + text_of(ra.final_text) + "|" + text_of(rb.final_text) + "]";
+                llm_request(#{prompt: "final answer for " + pick + " " + both});
             }
         "#;
         let runner = runner_with(source).await;
         let executor = scripted_executor(
             source,
+            // The higher score sits on alpha — the branch the tie-break
+            // (`>=`) does NOT default to: children that end without a text
+            // tie (`"" >= ""`) and pick beta, so a silent child failure
+            // fails this test instead of passing it.
             vec![
-                ("BRANCH alpha", "score 40"),
-                ("BRANCH beta", "score 90"),
+                ("BRANCH alpha", "score 90"),
+                ("BRANCH beta", "score 40"),
                 ("final answer", "chosen"),
             ],
             Some(runner),
@@ -2220,8 +2227,8 @@ mod tests {
             })
             .expect("a final round prompt");
         assert_eq!(
-            final_prompt, "final answer for beta",
-            "the higher-scoring child wins the final round"
+            final_prompt, "final answer for alpha [score 90|score 40]",
+            "both children's texts reach the script; the higher-scoring child wins the final round"
         );
         let last_text = messages
             .iter()
