@@ -5237,6 +5237,10 @@ mod tests {
     struct ReadFileSpec {
         content: String,
         success: bool,
+        /// An input field whose value is appended to the content
+        /// (`"{content} {field}={value}"`), so two calls in one round return
+        /// distinguishable output. `None` ⇒ the fixed `content`.
+        stamp_field: Option<&'static str>,
     }
 
     impl ReadFileSpec {
@@ -5244,12 +5248,22 @@ mod tests {
             Self {
                 content: content.to_string(),
                 success: true,
+                stamp_field: None,
             }
         }
         fn failing(content: &str) -> Self {
             Self {
                 content: content.to_string(),
                 success: false,
+                stamp_field: None,
+            }
+        }
+        /// A successful read whose content is stamped with the call's `field`.
+        fn stamping(field: &'static str) -> Self {
+            Self {
+                content: "read".to_string(),
+                success: true,
+                stamp_field: Some(field),
             }
         }
     }
@@ -5273,12 +5287,20 @@ mod tests {
         }
         async fn execute(
             &self,
-            _input: serde_json::Value,
+            input: serde_json::Value,
             _context: &ToolContext,
         ) -> Result<ToolResult, ToolError> {
+            let mut content = self.content.clone();
+            if let Some(field) = self.stamp_field {
+                let value = input
+                    .get(field)
+                    .map(|v| v.to_string())
+                    .unwrap_or_else(|| "?".to_string());
+                content.push_str(&format!(" {field}={value}"));
+            }
             Ok(ToolResult {
                 canonical: None,
-                content: self.content.clone(),
+                content,
                 success: self.success,
                 metadata: None,
             })
@@ -12145,16 +12167,23 @@ mod tests {
         let probe = read_file_reinject_probe(&sess, ApiProvider::Deepseek);
         let mut history = SessionChatHistory::new(&mut sess);
         let callback: Arc<dyn Callback> = Arc::new(codesmith_agent::callback::NoopCallback);
-        // Two read_file calls to the same path; the second content wins.
+        // Two read_file calls to the same path in one round, each stamped with
+        // its own `n`; results are recorded in call order, so the second
+        // content is the latest.
         let mock = Arc::new(MockLlm::new(vec![
             {
-                let mut c = read_file_call("src/lib.rs");
-                // second tool_use in the same round
+                let mut c = text_block(0, "reading the file twice");
+                c.extend(tool_use_block(
+                    1,
+                    "call_1",
+                    "read_file",
+                    r#"{"path":"src/lib.rs","n":1}"#,
+                ));
                 c.extend(tool_use_block(
                     2,
                     "call_2",
                     "read_file",
-                    r#"{"path":"src/lib.rs"}"#,
+                    r#"{"path":"src/lib.rs","n":2}"#,
                 ));
                 c.extend(finish("tool_use"));
                 c
@@ -12163,7 +12192,7 @@ mod tests {
         ]));
         let executor = HostAgentExecutor::new(
             mock.clone(),
-            read_file_tools(ReadFileSpec::new("fn second_read() {}")),
+            read_file_tools(ReadFileSpec::stamping("n")),
             callback,
             AgentExecutorConfig::default(),
             None,
@@ -12184,7 +12213,8 @@ mod tests {
         let entries = recent_read_files_snapshot(&sess);
         assert_eq!(entries.len(), 1, "dedup by path keeps one entry");
         assert!(
-            entries[0].output_preview.contains("fn second_read()"),
+            entries[0].output_preview.contains("read n=2")
+                && !entries[0].output_preview.contains("read n=1"),
             "latest content retained: {:?}",
             entries[0].output_preview
         );
