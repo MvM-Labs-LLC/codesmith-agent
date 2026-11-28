@@ -3158,6 +3158,12 @@ mod manager_tests {
             started.elapsed() < Duration::from_secs(20),
             "the timeout must not wait for the child"
         );
+        // The other side of the clamp: the kill never comes before the
+        // clamped deadline, and sleeping only ever over-waits.
+        assert!(
+            started.elapsed() >= Duration::from_millis(1000),
+            "a 1 ms request is clamped up to the 1 s floor"
+        );
     }
 
     #[cfg(unix)] // unix command string
