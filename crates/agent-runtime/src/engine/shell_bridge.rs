@@ -203,11 +203,35 @@ mod tests {
 
     #[test]
     fn baseline_terminal_jobs_are_history_not_news() {
-        // Baseline poll (empty known): a job already terminal never bridges,
-        // even on later polls.
-        let (_, known) = diff_poll(None, &[job("old", ShellStatus::Completed, Some(0))]);
-        let (done, _) = diff_poll(Some(&known), &[job("old", ShellStatus::Completed, Some(0))]);
-        assert!(done.is_empty());
+        // Baseline poll (no known map): one job already terminal, one still
+        // running. A job already terminal there is pre-existing history —
+        // the baseline itself bridges nothing for it.
+        let (done, known) = diff_poll(
+            None,
+            &[
+                job("old", ShellStatus::Completed, Some(0)),
+                job("live", ShellStatus::Running, None),
+            ],
+        );
+        assert!(
+            done.is_empty(),
+            "a job already terminal at the baseline is history, not news"
+        );
+        // Next poll `live` has finished, and only `live` bridges: `old` is
+        // the same terminal job it was at the baseline.
+        let (done, _) = diff_poll(
+            Some(&known),
+            &[
+                job("old", ShellStatus::Completed, Some(0)),
+                job("live", ShellStatus::Completed, Some(0)),
+            ],
+        );
+        assert_eq!(
+            done.len(),
+            1,
+            "only a job that finished after the baseline bridges"
+        );
+        assert_eq!(done[0].agent_id, "live");
     }
 
     #[test]
