@@ -36,6 +36,7 @@ use crate::automation_manager::{
     CreateAutomationRequest, SharedAutomationManager, UpdateAutomationRequest, spawn_scheduler,
 };
 use crate::config::Config;
+use crate::media::base64_len;
 use crate::runtime_threads::{
     CompactThreadRequest, CreateThreadRequest, EditQueuedRequest, EnqueueRequest, EnqueueResponse,
     ExternalApprovalDecision, GoalAction, QueuedItemRecord, RuntimeThreadManager,
@@ -548,6 +549,19 @@ fn parse_bind_addr(host: &str, port: u16) -> Option<SocketAddr> {
     format!("{host}:{port}").parse().ok()
 }
 
+const MIB: usize = 1024 * 1024;
+
+/// Request-body ceiling for one turn request: the per-message attachment
+/// budget ([`crate::media::MAX_MESSAGE_ATTACHMENT_BYTES`]) as canonical
+/// base64, rounded up to whole MiB, plus 2 MiB for the JSON envelope and
+/// the prompt text — 24 MiB for a 16 MiB budget. The budget is the number
+/// to raise; this follows. The desktop bridge cannot import this crate and
+/// mirrors the budget (`MAX_MESSAGE_ATTACHMENT_BYTES` in
+/// `desktop/src-tauri/src/host/uploads.rs`), so a message it lets through
+/// stays under this ceiling.
+const MAX_REQUEST_BODY_BYTES: usize =
+    base64_len(crate::media::MAX_MESSAGE_ATTACHMENT_BYTES).div_ceil(MIB) * MIB + 2 * MIB;
+
 pub fn build_router(state: RuntimeApiState) -> Router {
     let api_routes = Router::new()
         .route("/v1/sessions", get(list_sessions))
@@ -637,10 +651,10 @@ pub fn build_router(state: RuntimeApiState) -> Router {
         .route("/mobile/", get(mobile_page))
         .merge(api_routes)
         .layer(cors_layer(&state.cors_origins))
-        // Turn attachments ride the request body as canonical base64: a
-        // 10MB file (the store's per-file cap) is ~13.7MB of JSON, far
-        // past axum's 2MB default.
-        .layer(DefaultBodyLimit::max(16 * 1024 * 1024))
+        // Turn attachments ride the request body as canonical base64, so
+        // the body has to fit a full attachment budget — far past axum's
+        // 2MB default.
+        .layer(DefaultBodyLimit::max(MAX_REQUEST_BODY_BYTES))
         .with_state(state)
 }
 
@@ -4414,6 +4428,61 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(resp.status(), StatusCode::NOT_FOUND);
+
+        handle.abort();
+        Ok(())
+    }
+
+    /// The body ceiling follows the attachment budget, and a full-budget
+    /// message has to pass it: 16 MiB of files ride as 22,369,624 base64
+    /// characters, which the fixed 16 MiB ceiling answered with a bare 413.
+    /// One byte past the budget is the intake's refusal, naming it; one byte
+    /// past the ceiling is the router's 413.
+    #[tokio::test]
+    async fn a_full_attachment_budget_passes_the_request_body_ceiling() -> Result<()> {
+        use base64::Engine as _;
+
+        // The intake stores what it admits: a scoped home, never the real one.
+        let _env = codesmith_agent_runtime::test_support::HermeticEnv::new();
+        assert_eq!(MAX_REQUEST_BODY_BYTES, 24 * MIB);
+        let (addr, _runtime_threads, handle) = spawn_test_server().await?;
+        let client = loopback_client();
+        let turns = format!("http://{addr}/v1/threads/{}/turns", Uuid::new_v4());
+
+        // Two files, each under the store's per-file cap.
+        let (big, rest) = (10 * MIB, crate::media::MAX_MESSAGE_ATTACHMENT_BYTES - 10 * MIB);
+        let encode = |len: usize| base64::engine::general_purpose::STANDARD.encode(vec![0u8; len]);
+        let message = |second: usize| {
+            json!({"prompt": "see attached", "attachments": [
+                {"data": encode(big), "name": "a.bin"},
+                {"data": encode(second), "name": "b.bin"},
+            ]})
+        };
+
+        let full = client.post(&turns).json(&message(rest)).send().await?;
+        assert_ne!(
+            full.status(),
+            StatusCode::PAYLOAD_TOO_LARGE,
+            "a message at the budget must pass the body ceiling"
+        );
+
+        let over_budget = client
+            .post(&turns)
+            .json(&message(rest + 1))
+            .send()
+            .await?;
+        let status = over_budget.status();
+        let text = over_budget.text().await?;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{text}");
+        assert!(text.contains("16 MiB"), "the refusal names the budget: {text}");
+
+        let over_ceiling = client
+            .post(&turns)
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(vec![b'x'; MAX_REQUEST_BODY_BYTES + 1])
+            .send()
+            .await?;
+        assert_eq!(over_ceiling.status(), StatusCode::PAYLOAD_TOO_LARGE);
 
         handle.abort();
         Ok(())

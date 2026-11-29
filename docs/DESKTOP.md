@@ -782,8 +782,10 @@ Known limitations of the current implementation:
   answering — non-image files and directories become `@path` reference
   chips, and an in-cap image (magic-sniffed png/jpeg/gif/webp) fetches its
   one-shot staged bytes (`api/host/dropBytes`) into the ordinary upload
-  pipeline. Limits and gaps: 10MB per file, 8 per message, audio/video
-  refused (at attach time, with a business error); receipts are in-memory —
+  pipeline. Limits and gaps: 10MB per file, 8 per message, 16 MiB of files
+  per message in total (an over-budget message is refused at send time with
+  a business error naming the budget), audio/video refused (at attach time,
+  with a business error); receipts are in-memory —
   a desktop restart drops staged-not-yet-sent uploads, which must be
   attached again; no upload progress
   bar; no EXIF orientation or image normalization (bytes travel untouched);

@@ -260,11 +260,14 @@ accept an empty string to clear a previously-set value:
   client rendering), inline text types are folded into the message text, and
   every other binary appends a durable path + size + media-type reference
   line the model can read with `read_file` on demand. Limits: 10MB per
-  file, 8 attachments per message, audio/video refused — one refused
-  attachment fails the whole request (nothing is half-sent). A prompt may be
-  empty when attachments are present (an image-only turn keeps a
-  `[image]` placeholder text). The request body limit is 16MB (base64
-  overhead over the 10MB file cap).
+  file, 8 attachments per message, 16 MiB of attachments per message in
+  total (so no single file reaches the per-message budget), audio/video
+  refused — one refused attachment fails the whole request (nothing is
+  half-sent). A prompt may be empty when attachments are present (an
+  image-only turn keeps a `[image]` placeholder text). The request body
+  limit is 24 MiB — the 16 MiB budget as base64 plus room for the JSON and
+  the prompt; a body past it gets a bare 413, so a caller checks the budget
+  first.
 - `POST /v1/threads/{id}/turns/{turn_id}/steer` — body
   `{ "prompt": "…", "attachments": [...], "rpc_id": "…" }` (`attachments` as
   on `/turns`, admitted through the same intake — images ride the steer as

@@ -43,9 +43,11 @@
 //!   drafts that drop receipts — a receipt the page never cites is not
 //!   released, only evicted once it is among a session's oldest;
 //! - attachments ride the turn request as base64: a message whose files total
-//!   past the runtime's body budget (about 12 MB raw) is refused at send time
-//!   with a business error naming the budget. Raising that budget is the
-//!   runtime's decision; the bridge does not assume a larger one.
+//!   past the runtime's per-message attachment budget (16 MiB raw) is
+//!   refused at send time with a business error naming the budget. The
+//!   runtime refuses the same message and sizes its request-body ceiling
+//!   from the same number; raising the budget is the runtime's decision, and
+//!   this mirror follows it.
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -67,9 +69,14 @@ pub const MAX_UPLOAD_BYTES: usize = 10 * 1024 * 1024;
 /// resolves.
 pub const MAX_ATTACHMENTS_PER_MESSAGE: usize = 8;
 
-/// The runtime's HTTP body limit for one turn request (`runtime_api.rs`'s
-/// `DefaultBodyLimit`); attachments ride the body as canonical base64.
-const MAX_MESSAGE_BODY_BYTES: usize = 16 * 1024 * 1024;
+/// The runtime's per-message attachment budget (`MAX_MESSAGE_ATTACHMENT_BYTES`,
+/// crates/cli/src/media.rs): raw bytes, all attachments of one message
+/// together. Mirrored so an over-budget message fails at send time with a
+/// business error naming the budget — the runtime's intake refuses it too,
+/// and the request-body ceiling its router enforces is derived from this
+/// same number. This crate cannot import the runtime's, so the two are kept
+/// equal by hand.
+const MAX_MESSAGE_ATTACHMENT_BYTES: usize = 16 * 1024 * 1024;
 
 /// Staged receipts kept per session: a bound on the bridge's memory. The
 /// newest stay and the oldest are evicted; refusing the upload instead (the
@@ -305,20 +312,32 @@ pub async fn resolve_prompt_attachments(
 /// Refuse a message that cannot travel as one turn request: more
 /// attachments than the runtime store admits for one message (found in the
 /// desktop: that cap was counted over the session's whole life at attach
-/// time instead), or base64 past the runtime's body limit — about 12 MB of
-/// files, which staged fine and then failed at send with a bare 413.
+/// time instead), or more bytes than the runtime's per-message attachment
+/// budget — found in the desktop as files that staged fine and then failed
+/// at send with the runtime's bare 413.
 pub fn check_message_attachments(attachments: &[Value]) -> Result<(), OpError> {
-    let body: usize = attachments
+    let bytes: usize = attachments
         .iter()
-        .map(|attachment| attachment["data"].as_str().map_or(0, str::len))
+        .map(|attachment| attachment["data"].as_str().map_or(0, decoded_len))
         .sum();
-    check_message_budget(attachments.len(), body)
+    check_message_budget(attachments.len(), bytes)
+}
+
+/// The byte count behind one canonical base64 string (4 characters per 3
+/// bytes, `=` padding). The members are this bridge's own encoding of the
+/// staged bytes, so the count is exact.
+fn decoded_len(canonical_base64: &str) -> usize {
+    let padding = canonical_base64
+        .bytes()
+        .rev()
+        .take_while(|byte| *byte == b'=')
+        .count();
+    canonical_base64.len() / 4 * 3 - padding
 }
 
 /// The per-message limits on what one turn request carries: the count the
-/// store admits, and the body the runtime's router accepts (each member
-/// carries a little JSON around its base64).
-fn check_message_budget(count: usize, body_bytes: usize) -> Result<(), OpError> {
+/// runtime store admits, and the raw bytes its attachment budget admits.
+fn check_message_budget(count: usize, raw_bytes: usize) -> Result<(), OpError> {
     if count > MAX_ATTACHMENTS_PER_MESSAGE {
         return Err(op_error(
             "fileUploads/too-many-attachments",
@@ -327,13 +346,13 @@ fn check_message_budget(count: usize, body_bytes: usize) -> Result<(), OpError> 
             ),
         ));
     }
-    // 4 base64 characters per 3 bytes: 16 MiB of body is about 12 MB of files.
-    if body_bytes + 100 * count >= MAX_MESSAGE_BODY_BYTES {
+    if raw_bytes > MAX_MESSAGE_ATTACHMENT_BYTES {
         return Err(op_error(
             "fileUploads/message-too-large",
             format!(
-                "these attachments total {} MB as base64; one message carries at most about 12 MB of files — send fewer or smaller ones",
-                body_bytes / 1_000_000
+                "these attachments total {} MB; one message carries at most {} MiB of files — send fewer or smaller ones",
+                raw_bytes / 1_000_000,
+                MAX_MESSAGE_ATTACHMENT_BYTES / (1024 * 1024)
             ),
         ));
     }
@@ -823,22 +842,48 @@ mod tests {
 
     /// Found in the desktop: attachments each under the per-file cap passed
     /// staging and then failed at send with the runtime's bare 413 — four
-    /// 4 MB photos, or any ~12 MB of files in one message.
+    /// 4 MB photos, or any ~12 MB of files in one message. The budget is the
+    /// runtime's own; the runtime's request-body ceiling follows it.
     #[test]
-    fn a_message_past_the_runtime_body_budget_is_refused_before_it_is_sent() {
+    fn a_message_past_the_attachment_budget_is_refused_before_it_is_sent() {
         assert!(check_message_budget(0, 0).is_ok());
-        // One file at the per-file cap: 10 MiB is 13,981,016 base64 characters.
-        assert!(check_message_budget(1, 13_981_016).is_ok());
-        // Four 3.5 MB files: 18.7 MB of base64 for 14 MB of files.
-        let Err(err) = check_message_budget(4, 18_666_652) else {
-            panic!("a message the runtime's router would reject must be refused here");
+        // One file at the per-file cap.
+        assert!(check_message_budget(1, MAX_UPLOAD_BYTES).is_ok());
+        // Two files under the per-file cap, 16 MiB together: at the budget.
+        assert!(check_message_budget(2, MAX_MESSAGE_ATTACHMENT_BYTES).is_ok());
+        let Err(err) = check_message_budget(2, MAX_MESSAGE_ATTACHMENT_BYTES + 1) else {
+            panic!("one byte past the budget must be refused before the runtime is asked");
         };
         assert_eq!(err.code, "fileUploads/message-too-large");
-        assert!(err.message.contains("12 MB"), "{}", err.message);
+        assert!(err.message.contains("16 MiB"), "{}", err.message);
         let Err(err) = check_message_budget(9, 0) else {
             panic!("nine attachments are refused whatever their size");
         };
         assert_eq!(err.code, "fileUploads/too-many-attachments");
+    }
+
+    /// The check reads the resolved members, whose `data` is this bridge's
+    /// own canonical base64: the budget bounds the bytes behind it, not the
+    /// base64 length.
+    #[test]
+    fn the_attachment_budget_counts_decoded_bytes() {
+        let mib = 1024 * 1024;
+        let encode = |len: usize| base64::engine::general_purpose::STANDARD.encode(vec![0u8; len]);
+        // Neither length is a multiple of 3: both members carry padding.
+        let at_budget = [
+            json!({"data": encode(10 * mib + 1)}),
+            json!({"data": encode(6 * mib - 1)}),
+        ];
+        assert!(check_message_attachments(&at_budget).is_ok());
+        let over_budget = [
+            json!({"data": encode(10 * mib + 1)}),
+            json!({"data": encode(6 * mib)}),
+        ];
+        let Err(err) = check_message_attachments(&over_budget) else {
+            panic!("one byte past the budget must be refused");
+        };
+        assert_eq!(err.code, "fileUploads/message-too-large");
+        assert!(err.message.contains("16 MiB"), "{}", err.message);
     }
 
     #[tokio::test]
