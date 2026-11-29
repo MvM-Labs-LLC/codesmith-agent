@@ -41,15 +41,14 @@ Expected behavior:
 - Queue state persists to `~/.codesmith/sessions/checkpoints/offline_queue.json`
 
 Checks:
-1. Run `/queue` in the REPL — the offline queue is a composer-era feature with
-   no line-mode equivalent yet; the command reports that messages sent during
-   a turn steer/cancel via `Ctrl+C`
+1. Run `/queue` in the REPL — it lists the messages a finished turn left waiting at the
+   prompt; press `Up` on an empty prompt to take the newest back into the composer
 2. Confirm persisted queue file exists and updates timestamp
 
 Actions:
 1. Restore connectivity
-2. Re-send queued entries through the normal input flow (`/queue edit <n>` was
-   a composer command with no line-mode equivalent)
+2. Re-send waiting entries through the normal input flow — the next submission sends
+   them first (`/queue edit <n>` was a composer command with no line-mode equivalent)
 3. Ensure queue file clears when queue is empty
 
 ## Incident: Crash Recovery Needed

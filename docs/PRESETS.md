@@ -237,8 +237,9 @@ You can override approval behavior at runtime:
 
 The REPL status line is one fixed line — running state, preset tier,
 context-window occupancy, mode, sub-agent count, model, reasoning-effort tier
-(`reasoning_effort`), and version — so it does not adapt to terminal height. `/queue` prints a notice that the offline
-queue is a composer feature with no line-mode equivalent yet.
+(`reasoning_effort`), and version — so it does not adapt to terminal height. `/queue` lists the
+messages a finished turn left waiting at the prompt: press `Up` on an empty prompt to take the
+newest back into the composer, and the next submission sends the rest first.
 
 ## Workspace Boundary and Trust Mode
 
