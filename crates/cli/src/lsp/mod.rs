@@ -11,8 +11,8 @@
 //! crashed server, or a timeout all degrade to "no diagnostics this turn"
 //! rather than stalling the agent. A server that cannot be spawned
 //! (binary missing, wrong command, dead on arrival) is reported once per
-//! language on the CLI's verbose channel (`--verbose` /
-//! `CODESMITH_LOG_LEVEL`).
+//! language as a `tracing::warn!` event, which the binary's file log
+//! records (`logging::file_log`).
 //!
 //! # Wiring
 //!
@@ -316,17 +316,9 @@ impl LspManager {
             tracing::warn!(
                 language = %lang.as_key(),
                 command = %cmd,
-                error = %err,
-                "lsp: server unavailable; diagnostics disabled for this language"
+                error = ?err,
+                "lsp: server unavailable; diagnostics and navigation disabled for this language"
             );
-            // The CLI installs no `tracing` subscriber, so the `tracing`
-            // event alone reaches nobody: the warning is for the user, so it
-            // also goes through the verbose channel.
-            crate::logging::warn(format!(
-                "lsp: server unavailable for `{}` (`{cmd}`); diagnostics and navigation are off \
-                 for this language: {err:#}",
-                lang.as_key()
-            ));
         }
     }
 

@@ -11,8 +11,8 @@
 //!   misconfiguration and fails loud: the error reaches the user instead of
 //!   a session whose tools answer "disabled via [index] config";
 //! - a service that fails to build (the store cannot be opened) degrades to
-//!   `None` with a line on the verbose log: the index is an accelerator,
-//!   not a dependency.
+//!   `None` with a line on the file log (`logging::file_log`): the index is
+//!   an accelerator, not a dependency.
 
 use std::path::Path;
 use std::sync::Arc;
@@ -51,12 +51,6 @@ pub fn build_index_service(
                 workspace = %workspace.display(),
                 "code index unavailable; symbol_search/find_references fail closed this session"
             );
-            // The binary installs no `tracing` subscriber; the verbose log
-            // is the channel a user can actually read.
-            crate::logging::warn(format!(
-                "code index unavailable for {}: {err} — symbol_search/find_references fail closed this session",
-                workspace.display()
-            ));
             Ok(None)
         }
     }
