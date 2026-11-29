@@ -172,6 +172,7 @@ fn starts_with_ci(path: &str, partial: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::os::unix::fs::PermissionsExt;
 
     #[test]
     fn prefix_match_is_case_insensitive() {
@@ -193,14 +194,28 @@ mod tests {
     fn fixture() -> tempfile::TempDir {
         let dir = tempfile::tempdir().expect("temp workspace");
         let root = dir.path();
-        std::fs::create_dir_all(root.join("src/nested")).unwrap();
-        std::fs::create_dir_all(root.join("target/debug")).unwrap();
+        std::fs::set_permissions(root, std::fs::Permissions::from_mode(0o700)).unwrap();
+        mkdir(&root.join("src"));
+        mkdir(&root.join("src/nested"));
+        mkdir(&root.join("target"));
+        mkdir(&root.join("target/debug"));
         std::fs::write(root.join("src/main.rs"), "fn main() {}").unwrap();
         std::fs::write(root.join("src/nested/deep.rs"), "").unwrap();
         std::fs::write(root.join("target/debug/artifact"), "").unwrap();
         std::fs::write(root.join("README.md"), "").unwrap();
         std::fs::write(root.join(".gitignore"), "target/\n").unwrap();
         dir
+    }
+
+    /// `mkdir` takes the process umask at creation, and rustyline's history
+    /// save narrows it to 0o177 process-wide for an instant (the neighbouring
+    /// `coverage_tests::history_*` tests): a directory created in that window
+    /// is 0o600 — no `x`, unenterable — and the next step fails with EACCES.
+    /// A chmod is the one step umask cannot narrow, so every level is
+    /// chmod'ed right after it is created.
+    fn mkdir(path: &Path) {
+        std::fs::create_dir(path).unwrap();
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
     }
 
     #[test]
