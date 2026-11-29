@@ -74,6 +74,9 @@ API 密钥。显式的进程级 `--api-key` 在该次启动中仍然优先；除
 - `CODESMITH_BASE_URL` / `CODESMITH_MODEL`，作用于当前活跃提供商。
 - 下文列出的提供商特定 base URL/模型环境变量。
 
+提供商特定的 `*_BASE_URL` 排在 config.toml 里保存的 `base_url` 之后；
+`CODESMITH_BASE_URL` 仍优先于它（它转发顶层 `--base-url`）。
+
 环回和非本地的 `http://` base URL 均被接受（自托管与局域网运行时）；
 普通 HTTP 没有额外的开关门槛。对可从互联网访问的端点，请使用 `https://`。
 

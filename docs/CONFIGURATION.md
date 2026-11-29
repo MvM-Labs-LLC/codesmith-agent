@@ -66,6 +66,14 @@ Consolidated resolution order (highest first):
    `/etc/codesmith/requirements.toml`), which can reject the final result
    at startup
 
+The base URL follows the same file-first order as the API key: CLI flag →
+config file → `<PROVIDER>_BASE_URL` → built-in default. A stale
+`<PROVIDER>_BASE_URL` left in the environment no longer overrides an address
+written in config.toml. `CODESMITH_BASE_URL` is the exception: it still comes
+before the config file, because it is the channel a launcher uses to forward
+the top-level `--base-url`. A DeepSeek user who exported it in a shell keeps
+having the config file's `base_url` overridden by it.
+
 `codesmith config dump` prints the result of this whole fold for the
 current workspace, secrets redacted.
 
@@ -525,16 +533,19 @@ If a profile is selected but missing, codesmith exits with an error listing avai
 ## Environment Variables
 
 Most runtime environment variables override config values. API-key variables are
-fallbacks after saved config values, and runtime client construction consults
-them before the credential store (`config -> env -> store`); `auth status` and
-the library resolver probe the store before the environment.
+fallbacks after saved config values — and so is a provider's `<PROVIDER>_BASE_URL`,
+with `CODESMITH_BASE_URL` as the exception (see the resolution order above).
+Runtime client construction consults the API-key variables before the credential
+store (`config -> env -> store`); `auth status` and the library resolver probe the
+store before the environment.
 
 App-level variables all use the `CODESMITH_*` prefix:
 
 - `CODESMITH_PROVIDER` —
   `deepseek|nvidia-nim|openai|atlascloud|wanjie-ark|volcengine|openrouter|xiaomi-mimo|novita|fireworks|siliconflow|moonshot|sglang|vllm|ollama|anthropic`
 - `CODESMITH_MODEL` — default model for the active provider
-- `CODESMITH_BASE_URL` — base URL for the active provider
+- `CODESMITH_BASE_URL` — base URL for the active provider; read before
+  config.toml (it forwards the top-level `--base-url`)
 
 Remaining app-level variables:
 

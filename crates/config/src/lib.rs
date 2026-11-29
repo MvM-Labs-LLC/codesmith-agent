@@ -1844,10 +1844,12 @@ impl ConfigToml {
 
     /// Resolve runtime options without touching platform credential stores.
     ///
-    /// This method keeps library callers prompt-free. Precedence for every
-    /// value but the API key is CLI flag → environment → config file →
-    /// built-in default; the API key is the exception (CLI → config file →
-    /// secret store → environment, see below). Call
+    /// This method keeps library callers prompt-free. Precedence for most
+    /// values is CLI flag → environment → config file → built-in default.
+    /// Two values are file-first instead: the API key (CLI → config file →
+    /// secret store → environment, see below) and the base URL (CLI flag →
+    /// config file → `<PROVIDER>_BASE_URL` → default; `CODESMITH_BASE_URL`,
+    /// the launcher's `--base-url` handoff, counts as the CLI flag). Call
     /// `resolve_runtime_options_with_secrets` when a user-facing dispatcher
     /// should recover credentials from the configured secret store. An
     /// unreadable environment override is an error.
@@ -1898,12 +1900,22 @@ impl ConfigToml {
             .or_else(|| env.auth_mode.clone())
             .or_else(|| provider_cfg.auth_mode.clone())
             .or_else(|| self.auth_mode.clone());
+        // A provider's `*_BASE_URL` is a fallback after the config file, like
+        // the API key: both are read from the file, so a stale exported
+        // address cannot receive a key that was corrected there.
+        // `CODESMITH_BASE_URL` stays ahead of the file — it is the launcher's
+        // `--base-url` handoff, i.e. CLI level.
         let base_url = cli
             .base_url
             .clone()
-            .or_else(|| env.base_url_for(provider))
+            .or_else(|| {
+                (provider == ProviderKind::Deepseek)
+                    .then(|| env.deepseek_base_url.clone())
+                    .flatten()
+            })
             .or_else(|| provider_cfg.base_url.clone())
             .or(root_deepseek_base_url)
+            .or_else(|| env.base_url_for(provider))
             .unwrap_or_else(|| match provider {
                 ProviderKind::Deepseek => DEFAULT_DEEPSEEK_BASE_URL.to_string(),
                 ProviderKind::NvidiaNim => DEFAULT_NVIDIA_NIM_BASE_URL.to_string(),
@@ -5178,7 +5190,7 @@ unix_socket_path = "/tmp/cw-hooks.sock"
     }
 
     #[test]
-    fn openrouter_config_api_key_beats_env_but_env_base_url_beats_config() {
+    fn openrouter_config_beats_env_for_api_key_and_base_url() {
         let _lock = env_lock();
         let _env = EnvGuard::without_runtime_overrides();
         // Safety: test-only environment mutation guarded by a module mutex.
@@ -5197,11 +5209,39 @@ unix_socket_path = "/tmp/cw-hooks.sock"
             .resolve_runtime_options(&CliRuntimeOverrides::default())
             .expect("runtime options");
 
-        // The file's key wins: an `auth set` outranks a stale shell key.
+        // The file wins for both: an `auth set` outranks a stale shell key,
+        // and the address that key is sent to is read from the same file.
         assert_eq!(resolved.api_key.as_deref(), Some("file-key"));
-        // The endpoint does not: it is env-first, so a file `base_url`
-        // applies only while the shell exports no `OPENROUTER_BASE_URL`.
+        assert_eq!(resolved.base_url, "https://or-mirror.example/v1");
+
+        // With no address in the file, the exported one applies.
+        config.providers.openrouter.base_url = None;
+        let resolved = config
+            .resolve_runtime_options(&CliRuntimeOverrides::default())
+            .expect("runtime options");
         assert_eq!(resolved.base_url, "https://env.example/v1");
+    }
+
+    #[test]
+    fn codesmith_base_url_handoff_stays_ahead_of_the_config_file() {
+        let _lock = env_lock();
+        let _env = EnvGuard::without_runtime_overrides();
+        // Safety: test-only environment mutation guarded by a module mutex.
+        unsafe {
+            env::set_var("CODESMITH_BASE_URL", "https://handoff.example/beta");
+        }
+        let config = ConfigToml {
+            base_url: Some("https://file.example/beta".to_string()),
+            ..ConfigToml::default()
+        };
+
+        let resolved = config
+            .resolve_runtime_options(&CliRuntimeOverrides::default())
+            .expect("runtime options");
+
+        // `CODESMITH_BASE_URL` is the launcher's `--base-url` handoff: CLI
+        // level, ahead of the file.
+        assert_eq!(resolved.base_url, "https://handoff.example/beta");
     }
 
     #[test]

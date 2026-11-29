@@ -62,6 +62,12 @@ preset = "experiment"  # 全部开启，含预览特性与侵入式机制
 5. requirements 校验（`requirements_path`，默认
    `/etc/codesmith/requirements.toml`），可在启动时拒绝最终结果
 
+base URL 与 API 密钥一样以配置文件优先：CLI 参数 → 配置文件 →
+`<PROVIDER>_BASE_URL` → 内置默认值。环境里残留的旧 `<PROVIDER>_BASE_URL`
+不再覆盖配置文件里写明的地址。`CODESMITH_BASE_URL` 是例外：它仍优先于配置
+文件，因为它是启动器转发顶层 `--base-url` 的通道。在 shell 里 export 了它的
+DeepSeek 用户，配置文件里的 `base_url` 仍会被它覆盖。
+
 `codesmith config dump` 打印当前工作区下整套叠加后的结果，密钥已脱敏。
 
 `docs/schemas/config.schema.json` 是 CLI 从 `config.toml` 读取的键（含档案）
@@ -483,8 +489,9 @@ default_text_model = "codesmith-coder:1.3b"
 
 ## 环境变量
 
-大多数运行时环境变量会覆盖配置值。API 密钥变量排在已保存配置之后：
-运行时客户端构造先于凭据存储查询它们（`config -> env -> store`），而
+大多数运行时环境变量会覆盖配置值。API 密钥变量排在已保存配置之后，provider 的
+`<PROVIDER>_BASE_URL` 也是如此，`CODESMITH_BASE_URL` 是例外（见上文解析顺序）。
+运行时客户端构造先于凭据存储查询 API 密钥变量（`config -> env -> store`），而
 `auth status` 与库级解析器先探测存储、再探测环境变量。
 
 应用级变量统一使用 `CODESMITH_*` 前缀：
@@ -492,7 +499,8 @@ default_text_model = "codesmith-coder:1.3b"
 - `CODESMITH_PROVIDER` —
   `deepseek|nvidia-nim|openai|atlascloud|wanjie-ark|volcengine|openrouter|xiaomi-mimo|novita|fireworks|siliconflow|moonshot|sglang|vllm|ollama|anthropic`
 - `CODESMITH_MODEL` — 当前活跃 provider 的默认模型
-- `CODESMITH_BASE_URL` — 当前活跃 provider 的 base URL
+- `CODESMITH_BASE_URL` — 当前活跃 provider 的 base URL；先于 config.toml
+  读取（它转发顶层 `--base-url`）
 
 其余应用级变量：
 

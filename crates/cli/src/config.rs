@@ -3861,6 +3861,29 @@ fn parse_env_list(value: &str) -> Vec<String> {
         .collect()
 }
 
+/// `true` when the config file names no `base_url` for `provider`, so its
+/// `<PROVIDER>_BASE_URL` may fill the slot. The variable is a fallback after
+/// the file, like the API key: both are read from the same place, so a stale
+/// exported address cannot receive a key that was corrected in config.toml.
+/// `CODESMITH_BASE_URL` does not go through here — it is the launcher's
+/// `--base-url` handoff, i.e. CLI level.
+fn provider_base_url_is_unset(config: &Config, provider: ApiProvider) -> bool {
+    let in_table = config
+        .provider_config_for(provider)
+        .and_then(|entry| entry.base_url.as_deref());
+    // `provider_base_url` reads one more file value for NIM: the legacy root
+    // `base_url` when it names the NVIDIA host.
+    let legacy_root = config
+        .base_url
+        .as_deref()
+        .filter(|_| provider == ApiProvider::NvidiaNim)
+        .filter(|base| base.contains("integrate.api.nvidia.com"));
+    in_table
+        .into_iter()
+        .chain(legacy_root)
+        .all(|value| value.trim().is_empty())
+}
+
 fn apply_env_overrides(config: &mut Config) -> Result<()> {
     if let Ok(value) = codesmith_env_var("CODESMITH_PROVIDER") {
         config.provider = Some(value);
@@ -3989,6 +4012,7 @@ fn apply_env_overrides(config: &mut Config) -> Result<()> {
         }
     }
     if matches!(config.api_provider(), ApiProvider::NvidiaNim)
+        && provider_base_url_is_unset(config, ApiProvider::NvidiaNim)
         && let Ok(value) = std::env::var("NVIDIA_NIM_BASE_URL")
             .or_else(|_| std::env::var("NIM_BASE_URL"))
             .or_else(|_| std::env::var("NVIDIA_BASE_URL"))
@@ -4003,6 +4027,7 @@ fn apply_env_overrides(config: &mut Config) -> Result<()> {
     // their own provider entry — the legacy root `base_url` keeps DeepSeek-only
     // semantics.
     if matches!(config.api_provider(), ApiProvider::Openai)
+        && provider_base_url_is_unset(config, ApiProvider::Openai)
         && let Ok(value) = std::env::var("OPENAI_BASE_URL")
         && !value.trim().is_empty()
     {
@@ -4013,6 +4038,7 @@ fn apply_env_overrides(config: &mut Config) -> Result<()> {
             .base_url = Some(value);
     }
     if matches!(config.api_provider(), ApiProvider::Atlascloud)
+        && provider_base_url_is_unset(config, ApiProvider::Atlascloud)
         && let Ok(value) = std::env::var("ATLASCLOUD_BASE_URL")
         && !value.trim().is_empty()
     {
@@ -4023,6 +4049,7 @@ fn apply_env_overrides(config: &mut Config) -> Result<()> {
             .base_url = Some(value);
     }
     if matches!(config.api_provider(), ApiProvider::Openrouter)
+        && provider_base_url_is_unset(config, ApiProvider::Openrouter)
         && let Ok(value) = std::env::var("OPENROUTER_BASE_URL")
         && !value.trim().is_empty()
     {
@@ -4033,6 +4060,7 @@ fn apply_env_overrides(config: &mut Config) -> Result<()> {
             .base_url = Some(value);
     }
     if matches!(config.api_provider(), ApiProvider::XiaomiMimo)
+        && provider_base_url_is_unset(config, ApiProvider::XiaomiMimo)
         && let Ok(value) =
             std::env::var("XIAOMI_MIMO_BASE_URL").or_else(|_| std::env::var("MIMO_BASE_URL"))
         && !value.trim().is_empty()
@@ -4044,6 +4072,7 @@ fn apply_env_overrides(config: &mut Config) -> Result<()> {
             .base_url = Some(value);
     }
     if matches!(config.api_provider(), ApiProvider::WanjieArk)
+        && provider_base_url_is_unset(config, ApiProvider::WanjieArk)
         && let Ok(value) = std::env::var("WANJIE_ARK_BASE_URL")
             .or_else(|_| std::env::var("WANJIE_BASE_URL"))
             .or_else(|_| std::env::var("WANJIE_MAAS_BASE_URL"))
@@ -4056,6 +4085,7 @@ fn apply_env_overrides(config: &mut Config) -> Result<()> {
             .base_url = Some(value);
     }
     if matches!(config.api_provider(), ApiProvider::Novita)
+        && provider_base_url_is_unset(config, ApiProvider::Novita)
         && let Ok(value) = std::env::var("NOVITA_BASE_URL")
         && !value.trim().is_empty()
     {
@@ -4066,6 +4096,7 @@ fn apply_env_overrides(config: &mut Config) -> Result<()> {
             .base_url = Some(value);
     }
     if matches!(config.api_provider(), ApiProvider::Fireworks)
+        && provider_base_url_is_unset(config, ApiProvider::Fireworks)
         && let Ok(value) = std::env::var("FIREWORKS_BASE_URL")
         && !value.trim().is_empty()
     {
@@ -4076,6 +4107,7 @@ fn apply_env_overrides(config: &mut Config) -> Result<()> {
             .base_url = Some(value);
     }
     if matches!(config.api_provider(), ApiProvider::Siliconflow)
+        && provider_base_url_is_unset(config, ApiProvider::Siliconflow)
         && let Ok(value) = std::env::var("SILICONFLOW_BASE_URL")
         && !value.trim().is_empty()
     {
@@ -4086,6 +4118,7 @@ fn apply_env_overrides(config: &mut Config) -> Result<()> {
             .base_url = Some(value);
     }
     if matches!(config.api_provider(), ApiProvider::Moonshot)
+        && provider_base_url_is_unset(config, ApiProvider::Moonshot)
         && let Ok(value) =
             std::env::var("MOONSHOT_BASE_URL").or_else(|_| std::env::var("KIMI_BASE_URL"))
         && !value.trim().is_empty()
@@ -4097,6 +4130,7 @@ fn apply_env_overrides(config: &mut Config) -> Result<()> {
             .base_url = Some(value);
     }
     if matches!(config.api_provider(), ApiProvider::Sglang)
+        && provider_base_url_is_unset(config, ApiProvider::Sglang)
         && let Ok(value) = std::env::var("SGLANG_BASE_URL")
         && !value.trim().is_empty()
     {
@@ -4107,6 +4141,7 @@ fn apply_env_overrides(config: &mut Config) -> Result<()> {
             .base_url = Some(value);
     }
     if matches!(config.api_provider(), ApiProvider::Vllm)
+        && provider_base_url_is_unset(config, ApiProvider::Vllm)
         && let Ok(value) = std::env::var("VLLM_BASE_URL")
         && !value.trim().is_empty()
     {
@@ -4160,6 +4195,7 @@ fn apply_env_overrides(config: &mut Config) -> Result<()> {
         entry.http_headers = Some(provider_headers);
     }
     if matches!(config.api_provider(), ApiProvider::Anthropic)
+        && provider_base_url_is_unset(config, ApiProvider::Anthropic)
         && let Ok(value) = std::env::var("ANTHROPIC_BASE_URL")
         && !value.trim().is_empty()
     {
@@ -4170,6 +4206,7 @@ fn apply_env_overrides(config: &mut Config) -> Result<()> {
             .base_url = Some(value);
     }
     if matches!(config.api_provider(), ApiProvider::Ollama)
+        && provider_base_url_is_unset(config, ApiProvider::Ollama)
         && let Ok(value) = std::env::var("OLLAMA_BASE_URL")
         && !value.trim().is_empty()
     {
@@ -9519,6 +9556,70 @@ base_url = "https://or-table.example/v1"
         assert_eq!(config.api_provider(), ApiProvider::Openrouter);
         assert_eq!(config.provider_api_key()?, "or-table-key");
         assert_eq!(config.provider_base_url(), "https://or-table.example/v1");
+        Ok(())
+    }
+
+    /// A `<PROVIDER>_BASE_URL` left in the shell is a fallback after the
+    /// config file, like the API key.
+    #[test]
+    fn provider_base_url_env_falls_back_after_the_config_file() -> Result<()> {
+        let _lock = lock_test_env();
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let temp_root = env::temp_dir().join(format!(
+            "codesmith-cli-env-after-file-{}-{}",
+            std::process::id(),
+            nanos
+        ));
+        fs::create_dir_all(&temp_root)?;
+        let _guard = EnvGuard::new(&temp_root);
+        let config_path = temp_root.join(".codesmith").join("config.toml");
+        ensure_parent_dir(&config_path)?;
+        let load = |file: &str| -> Result<String> {
+            fs::write(&config_path, file)?;
+            Ok(Config::load(None, None)?.provider_base_url())
+        };
+
+        // Safety: test-only environment mutation guarded by a global mutex.
+        unsafe {
+            env::set_var("CODESMITH_PROVIDER", "openrouter");
+            env::set_var("OPENROUTER_BASE_URL", "https://stale.example/v1");
+        }
+
+        // The file names an address: the exported one does not replace it.
+        assert_eq!(
+            load("[providers.openrouter]\nbase_url = \"https://or-file.example/v1\"\n")?,
+            "https://or-file.example/v1"
+        );
+        // The file names none: the exported one fills the slot.
+        assert_eq!(
+            load("[providers.openrouter]\n")?,
+            "https://stale.example/v1"
+        );
+
+        // The legacy root `base_url` counts as the file's address for NIM.
+        // Safety: test-only environment mutation guarded by a global mutex.
+        unsafe {
+            env::set_var("CODESMITH_PROVIDER", "nvidia-nim");
+            env::set_var("NVIDIA_NIM_BASE_URL", "https://stale-nim.example/v1");
+        }
+        assert_eq!(
+            load("base_url = \"https://integrate.api.nvidia.com/v1\"\n")?,
+            "https://integrate.api.nvidia.com/v1"
+        );
+
+        // `CODESMITH_BASE_URL` is the launcher's `--base-url` handoff: CLI
+        // level, still ahead of the file.
+        // Safety: test-only environment mutation guarded by a global mutex.
+        unsafe {
+            env::set_var("CODESMITH_BASE_URL", "https://handoff.example/v1");
+        }
+        assert_eq!(
+            load("[providers.nvidia_nim]\nbase_url = \"https://nim-file.example/v1\"\n")?,
+            "https://handoff.example/v1"
+        );
         Ok(())
     }
 
