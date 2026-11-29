@@ -361,9 +361,8 @@ base_url = "https://api.xiaomimimo.com/v1"
 让主模型的预算花在实际对话上：
 
 - Workshop 大输出综合：超过 `large_output_threshold_tokens`
-  阈值的工具结果由该模型压缩；只有综合结果进入父上下文，原始文本
-  保留在 workshop 变量 `last_tool_result` 中（工具调用上设置
-  `raw = true` 可绕过路由）
+  阈值的工具结果由该模型压缩；只有综合结果进入父上下文——原始文本不再
+  保留，需要原文的调用方以 `raw = true` 重跑该调用（可绕过路由）
 - 自动路由分类（`/model auto` 和子代理路由）
 - Flash seam 默认值（`[context] seam_model`，当该键未设置时）
 
@@ -1238,9 +1237,10 @@ DeepSeek V4 前缀缓存使得 token 标签很重要。这些数量是分开维�
     或运行中的记录永不删除，每个自动化各享一份完整上限。`0` 表示保留
     全部记录。
 - `workshop.*`（可选）：大工具输出路由。超过阈值的工具
-  结果由 `[utility_model]` 模型压缩；只有综合结果进入父上下文，
-  原文保留在 workshop 变量 `last_tool_result` 中（工具调用上设置
-  `raw = true` 可绕过路由）：
+  结果由 `[utility_model]` 模型压缩；只有综合结果进入父上下文，原文不再
+  保留在任何地方——需要全文时以 `raw = true` 重跑该调用（`raw = true`
+  可绕过路由）。未经路由、对转写来说过大的输出则由引擎溢写到磁盘，
+  用 `retrieve_tool_result` 读回：
   - `[workshop].large_output_threshold_tokens`（整数，默认 `4096`）
   - `[workshop].per_tool_thresholds`——工具名 → 阈值的映射，为该
     工具覆盖全局值。此处显式取值位于可脚本化的 `large-output-route`

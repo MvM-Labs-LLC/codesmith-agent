@@ -401,8 +401,8 @@ assists so the main model's budget is spent on the actual conversation:
 
 - Workshop large-output synthesis: tool results above the
   `large_output_threshold_tokens` threshold are condensed by this model;
-  only the synthesis enters the parent context, the raw text is kept in
-  the workshop variable `last_tool_result` (`raw = true` on a tool call
+  only the synthesis enters the parent context — the raw text is not kept,
+  so a caller that needs it re-runs the call with `raw = true` (which
   bypasses routing)
 - Auto-route classification (`/model auto` and sub-agent routing)
 - Flash seam default (`[context] seam_model`, when that key is unset)
@@ -1403,9 +1403,11 @@ and the capacity controller remains disabled unless configured.
     every record.
 - `workshop.*` (optional): large-tool-output routing. Tool results
   above the threshold are condensed by the `[utility_model]` model; only
-  the synthesis enters the parent context while the raw text is kept in
-  the workshop variable `last_tool_result` (`raw = true` on a tool call
-  bypasses routing):
+  the synthesis enters the parent context and the raw text is not kept
+  anywhere — re-run the call with `raw = true` for the full text (`raw =
+  true` bypasses routing). Output that is not routed and too large for the
+  transcript is spilled to disk instead and read back with
+  `retrieve_tool_result`:
   - `[workshop].large_output_threshold_tokens` (int, default `4096`)
   - `[workshop].per_tool_thresholds` — map of tool name → threshold
     overriding the global value for that tool. Explicit values here sit
