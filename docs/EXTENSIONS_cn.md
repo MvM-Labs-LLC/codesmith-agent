@@ -450,6 +450,12 @@ UI 决策通道；不存在 `ask()` 控制值，脚本永远产生不了 `Ask` �
 即否决。通用 Agent 的 `tools/execute` 中间件与此接缝同词汇；上面的
 `Waterfall` 折叠保持折叠。
 
+这条链只在执行时被咨询。只读调用可能已经在 `ContentBlockStop` 处投机起跑
+（`engine/turn/stream.rs` 的 `early_start_safe`），早于任何 handler 看到
+它——因此链要否决、或 `ToolCall` handler 要 `Block` / `Ask` 的调用，已经
+真的跑过一次；回传给模型的是否决结果。创始人决定接受这一点；已知缺口
+说明见 `stream.rs` 模块文档。
+
 | 变体 | Emit 位置 | 遵守的结果 | 效果 |
 |---|---|---|---|
 | `SessionStart { reason }` | `engine/mod.rs` op-loop 之前 | emit | — |

@@ -91,6 +91,18 @@
 //!   does not carry. A speculatively-started call whose per-input *validation*
 //!   rejects the args remains wasted work, not a correctness bug: the rejected
 //!   result is discarded at execute time.
+//! - **the extension chain is not consulted at spawn time** — the gate above
+//!   (static capabilities plus the dispatcher's per-input approval and
+//!   interactive answers) is everything that runs before the `tokio::spawn`.
+//!   The around-tool chain and the `ToolCall` hook first see the call in the
+//!   batch loop, at execute time, so a read-only call an extension would veto,
+//!   `Ask` about, or `Block` has already run once for real. When the outcome
+//!   is a denial, the tool loop discards that speculative result and feeds
+//!   back the denial instead — the model never sees the output, but the call
+//!   itself happened. Accepted as-is by founder decision: the alternative,
+//!   spawning only after the chain answers, is an extra round trip on every
+//!   read-only call. The dispatch-side tests carry the same note
+//!   (`around_veto_denies_without_execution` in `host_executor.rs`).
 //! - **cancel-token short-circuit** — by design (N/A): production's
 //!   `early_tool_start_safe` doesn't check cancel at spawn time either; a
 //!   cancelled turn still spawns speculative tasks for tool blocks that close
