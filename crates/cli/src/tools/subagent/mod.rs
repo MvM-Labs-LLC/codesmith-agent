@@ -550,21 +550,6 @@ pub struct SubAgentForkContext {
     pub system: Option<SystemPrompt>,
     pub messages: Vec<Message>,
     pub structured_state_block: Option<String>,
-    /// Read by nothing. The forked-messages builder that consumed these two
-    /// was deleted (it was never reached: both constructors leave them
-    /// `None`). They remain only because the engine host's constructor
-    /// (`core::engine::runtime_traits.rs`) names them; remove all three
-    /// together.
-    pub current_assistant_text: Option<String>,
-    pub current_turn_tool_calls: Option<Vec<ForkedToolCall>>,
-}
-
-/// Payload of [`SubAgentForkContext::current_turn_tool_calls`] — unread,
-/// see there.
-#[derive(Clone, Debug, Serialize, Deserialize)]
-pub struct ForkedToolCall {
-    pub id: String,
-    pub name: String,
 }
 
 /// Runtime configuration for spawning sub-agents.
@@ -5911,8 +5896,6 @@ async fn run_subagent(
         system: Some(request_system.clone()),
         messages: messages.clone(),
         structured_state_block: None,
-        current_assistant_text: None,
-        current_turn_tool_calls: None,
     });
     // This child's own spawn tools make its children: their turns name it
     // as their parent. The opened journal rides the same runtime so a
