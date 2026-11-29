@@ -113,7 +113,8 @@ pub(crate) fn format_todo_reinject_summary(snapshot: &TodoListSnapshot) -> Optio
 }
 
 /// Map live-running sub-agent snapshots into re-injectable [`AgentSummary`]s
-/// (name / "running" status / id+role+objective+model+steps description).
+/// (name / "running" status / id+role+objective+model+steps description; an
+/// unknown model reads `unknown`, like an unspecified role).
 /// Extracted from `Engine::compaction_subagent_summaries` (slice 25b §E) so
 /// the framework-core executor (which holds a `SubAgentApi`, not the full
 /// `HostServices`) can summarize sub-agents identically.
@@ -132,7 +133,7 @@ pub(crate) fn summarize_subagents(snapshots: &[SubAgentResult]) -> Vec<AgentSumm
                 snapshot.agent_id,
                 role,
                 snapshot.assignment.objective,
-                snapshot.model,
+                snapshot.model.as_deref().unwrap_or("unknown"),
                 snapshot.steps_taken
             );
             AgentSummary {
@@ -486,26 +487,53 @@ mod tests {
         assert!(reinject_skill_attachments(&[]).is_none());
     }
 
-    #[test]
-    fn summarize_subagents_maps_the_real_status() {
-        let snapshot = SubAgentResult {
+    /// A running child's snapshot; `model` is what the snapshot knows.
+    fn running_snapshot(model: Option<&str>) -> SubAgentResult {
+        SubAgentResult {
             name: "researcher".to_string(),
             agent_id: "a1".to_string(),
             context_mode: "isolated".to_string(),
             fork_context: false,
             agent_type: crate::subagent::SubAgentType::General,
             assignment: crate::subagent::SubAgentAssignment::new("objective".to_string(), None),
-            model: "m".to_string(),
+            model: model.map(str::to_string),
             nickname: None,
-            status: SubAgentStatus::Failed("boom".to_string()),
+            status: SubAgentStatus::Running,
             agent_memory: None,
             result: None,
             steps_taken: 2,
             duration_ms: 10,
             from_prior_session: false,
-        };
+        }
+    }
+
+    #[test]
+    fn summarize_subagents_maps_the_real_status() {
+        let mut snapshot = running_snapshot(Some("m"));
+        snapshot.status = SubAgentStatus::Failed("boom".to_string());
         let summaries = summarize_subagents(&[snapshot]);
         assert_eq!(summaries[0].status, "failed");
+    }
+
+    /// A snapshot that does not know its model (an external child whose
+    /// provider reported none) reads `unknown` in the summary — the field
+    /// is never filled from a model the snapshot does not name.
+    #[test]
+    fn summarize_subagents_names_an_unknown_model_as_unknown() {
+        let summaries = summarize_subagents(&[
+            running_snapshot(None),
+            running_snapshot(Some("child-model")),
+        ]);
+        assert!(
+            summaries[0].description.contains("model=unknown,"),
+            "{}",
+            summaries[0].description
+        );
+        assert!(
+            summaries[1].description.contains("model=child-model,"),
+            "{}",
+            summaries[1].description
+        );
     }
 
     #[test]

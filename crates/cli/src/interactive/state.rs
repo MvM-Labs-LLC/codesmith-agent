@@ -1544,7 +1544,7 @@ mod agent_count_tests {
                 "prompt".to_string(),
                 Some("worker".to_string()),
             ),
-            model: "test-model".to_string(),
+            model: Some("test-model".to_string()),
             nickname: None,
             status,
             agent_memory: None,

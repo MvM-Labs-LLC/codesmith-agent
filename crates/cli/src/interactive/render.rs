@@ -3746,7 +3746,7 @@ mod tests {
                 "probe the tree".to_string(),
                 Some("explorer".to_string()),
             ),
-            model: "test-model".to_string(),
+            model: Some("test-model".to_string()),
             nickname: None,
             status: crate::tools::subagent::SubAgentStatus::Running,
             agent_memory: None,

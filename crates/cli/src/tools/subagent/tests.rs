@@ -13,7 +13,7 @@ fn make_snapshot(status: SubAgentStatus) -> SubAgentResult {
         fork_context: false,
         agent_type: SubAgentType::General,
         assignment: make_assignment(),
-        model: "deepseek-v4-flash".to_string(),
+        model: Some("deepseek-v4-flash".to_string()),
         nickname: None,
         status,
         agent_memory: None,
@@ -1474,7 +1474,7 @@ async fn test_wait_for_result_reports_timeout_when_still_running() {
         SubAgentType::Explore,
         "prompt".to_string(),
         make_assignment(),
-        "deepseek-v4-flash".to_string(),
+        Some("deepseek-v4-flash".to_string()),
         Some("Blue".to_string()),
         Some(vec!["read_file".to_string()]),
         input_tx,
@@ -1506,7 +1506,7 @@ async fn agent_eval_on_completed_session_returns_full_projection_not_running_err
         SubAgentType::Explore,
         "analyze 14 issues".to_string(),
         make_assignment(),
-        "deepseek-v4-flash".to_string(),
+        Some("deepseek-v4-flash".to_string()),
         Some("Blue".to_string()),
         Some(vec!["read_file".to_string()]),
         input_tx,
@@ -1560,7 +1560,7 @@ async fn test_running_count_counts_only_agents_with_live_task_handles() {
         SubAgentType::Explore,
         "prompt".to_string(),
         make_assignment(),
-        "deepseek-v4-flash".to_string(),
+        Some("deepseek-v4-flash".to_string()),
         Some("Blue".to_string()),
         Some(vec!["read_file".to_string()]),
         input_tx,
@@ -1592,7 +1592,7 @@ async fn test_live_running_snapshots_return_only_agents_with_live_task_handles()
         SubAgentType::Explore,
         "prompt".to_string(),
         make_assignment(),
-        "deepseek-v4-flash".to_string(),
+        Some("deepseek-v4-flash".to_string()),
         Some("Blue".to_string()),
         Some(vec!["read_file".to_string()]),
         input_tx,
@@ -1612,7 +1612,7 @@ async fn test_live_running_snapshots_return_only_agents_with_live_task_handles()
         SubAgentType::Explore,
         "prompt".to_string(),
         make_assignment(),
-        "deepseek-v4-flash".to_string(),
+        Some("deepseek-v4-flash".to_string()),
         Some("Green".to_string()),
         Some(vec!["read_file".to_string()]),
         input_tx,
@@ -1642,7 +1642,7 @@ fn test_running_count_ignores_running_status_without_task_handle() {
         SubAgentType::Explore,
         "prompt".to_string(),
         make_assignment(),
-        "deepseek-v4-flash".to_string(),
+        Some("deepseek-v4-flash".to_string()),
         Some("Blue".to_string()),
         Some(vec!["read_file".to_string()]),
         input_tx,
@@ -1663,7 +1663,7 @@ async fn test_running_count_ignores_finished_task_handles() {
         SubAgentType::Explore,
         "prompt".to_string(),
         make_assignment(),
-        "deepseek-v4-flash".to_string(),
+        Some("deepseek-v4-flash".to_string()),
         Some("Blue".to_string()),
         Some(vec!["read_file".to_string()]),
         input_tx,
@@ -1692,7 +1692,7 @@ fn test_assign_updates_running_agent_and_sends_message() {
         SubAgentType::General,
         "work".to_string(),
         make_assignment(),
-        "deepseek-v4-flash".to_string(),
+        Some("deepseek-v4-flash".to_string()),
         Some("Blue".to_string()),
         Some(vec!["read_file".to_string()]),
         input_tx,
@@ -1728,7 +1728,7 @@ fn test_assign_rejects_message_for_non_running_agent() {
         SubAgentType::Explore,
         "prompt".to_string(),
         make_assignment(),
-        "deepseek-v4-flash".to_string(),
+        Some("deepseek-v4-flash".to_string()),
         Some("Blue".to_string()),
         Some(vec!["read_file".to_string()]),
         input_tx,
@@ -1753,7 +1753,7 @@ fn test_assign_updates_non_running_metadata_without_message() {
         SubAgentType::Plan,
         "prompt".to_string(),
         make_assignment(),
-        "deepseek-v4-flash".to_string(),
+        Some("deepseek-v4-flash".to_string()),
         Some("Blue".to_string()),
         Some(vec!["read_file".to_string()]),
         input_tx,
@@ -1788,7 +1788,7 @@ fn test_persist_and_reload_marks_running_agent_as_interrupted() {
         SubAgentType::General,
         "work".to_string(),
         make_assignment(),
-        "deepseek-v4-flash".to_string(),
+        Some("deepseek-v4-flash".to_string()),
         Some("Blue".to_string()),
         Some(vec!["read_file".to_string()]),
         input_tx,
@@ -3149,7 +3149,7 @@ fn insert_prior_session_agent(
         SubAgentType::General,
         "old prompt".to_string(),
         make_assignment(),
-        "deepseek-v4-flash".to_string(),
+        Some("deepseek-v4-flash".to_string()),
         None,
         None,
         input_tx,
@@ -3318,6 +3318,94 @@ fn persist_round_trip_preserves_session_boot_id() {
     assert!(fetched.from_prior_session);
 }
 
+/// `model` stays a string in the state file: an unknown one is written
+/// empty (not `null` — an older build still reads the file) and reads back
+/// unknown, the `"unknown"` placeholder an earlier build wrote for it reads
+/// back unknown too, and a known one survives the round trip.
+#[test]
+fn persisted_model_reads_back_as_known_or_unknown() {
+    let dir = tempdir().expect("tempdir");
+    let state_path = dir.path().join(SUBAGENT_STATE_FILE);
+    {
+        let mut writer =
+            SubAgentManager::new(dir.path().to_path_buf(), 2).with_state_path(state_path.clone());
+        let boot = writer.session_boot_id().to_string();
+        insert_prior_session_agent(&mut writer, "agent_known", SubAgentStatus::Completed, &boot);
+        let (input_tx, _input_rx) = mpsc::channel(CHILD_INPUT_CAPACITY);
+        writer.agents.insert(
+            "agent_unknown".to_string(),
+            SubAgent::new(
+                "agent_unknown".to_string(),
+                SubAgentType::General,
+                "old prompt".to_string(),
+                make_assignment(),
+                None,
+                None,
+                None,
+                input_tx,
+                boot,
+            ),
+        );
+        writer
+            .persist_state()
+            .expect("persist round-trip should write");
+    }
+    let on_disk: Value =
+        serde_json::from_str(&std::fs::read_to_string(&state_path).expect("state file"))
+            .expect("state json");
+    let model_of = |id: &str| {
+        on_disk["agents"]
+            .as_array()
+            .expect("agents array")
+            .iter()
+            .find(|agent| agent["id"] == id)
+            .expect("agent on disk")["model"]
+            .clone()
+    };
+    assert_eq!(model_of("agent_known"), json!("deepseek-v4-flash"));
+    assert_eq!(
+        model_of("agent_unknown"),
+        json!(""),
+        "unknown is written as an empty string, not null"
+    );
+
+    let mut reader =
+        SubAgentManager::new(dir.path().to_path_buf(), 2).with_state_path(state_path.clone());
+    reader.load_state().expect("reload should succeed");
+    assert_eq!(
+        reader.agents["agent_known"].model.as_deref(),
+        Some("deepseek-v4-flash")
+    );
+    assert_eq!(reader.agents["agent_unknown"].model, None);
+
+    // The placeholder an earlier build wrote back out after reading an
+    // empty model is unknown as well, not a model named "unknown".
+    std::fs::write(
+        &state_path,
+        json!({
+            "schema_version": SUBAGENT_STATE_SCHEMA_VERSION,
+            "agents": [{
+                "id": "agent_legacy",
+                "agent_type": "general",
+                "prompt": "p",
+                "assignment": { "objective": "p" },
+                "model": "unknown",
+                "status": "Completed",
+                "result": null,
+                "steps_taken": 0,
+                "duration_ms": 0,
+                "allowed_tools": [],
+                "updated_at_ms": 0
+            }]
+        })
+        .to_string(),
+    )
+    .expect("rewrite state file");
+    reader.load_state().expect("reload should succeed");
+    assert_eq!(reader.agents["agent_legacy"].model, None);
+    assert_eq!(reader.list()[0].model, None);
+}
+
 // === Issue #756: parent-completion wakeup ===
 //
 // When a direct child of the engine finishes, `run_subagent_task` emits
@@ -3431,7 +3519,7 @@ async fn run_subagent_task_emits_parent_completion_before_terminal_update() {
         SubAgentType::General,
         "noop".to_string(),
         make_assignment(),
-        "deepseek-v4-flash".to_string(),
+        Some("deepseek-v4-flash".to_string()),
         None,
         None,
         task_input_tx,
@@ -4493,6 +4581,13 @@ impl MockExternalProvider {
         self.gate = Some(gate);
         self
     }
+
+    /// The same run, with the provider reporting `model` for the child
+    /// (`None`: it reports nothing).
+    fn reporting_model(mut self, model: Option<&str>) -> Self {
+        self.outcome.as_mut().expect("a completed provider").model = model.map(str::to_string);
+        self
+    }
 }
 
 #[async_trait]
@@ -4583,6 +4678,86 @@ async fn external_provider_result_lands_in_manager() {
     assert!(request.prompt.contains("map the repo"));
     assert_eq!(request.workspace, runtime.context.workspace);
     assert!(!request.auto_approve, "stub context is not auto-approved");
+}
+
+/// The provider is the only source of an external child's model. One that
+/// reports none leaves the record not knowing it — at spawn and after the
+/// run — where the parent runtime's model used to stand in.
+#[tokio::test]
+async fn external_child_without_a_reported_model_stays_unknown() {
+    let provider =
+        Arc::new(MockExternalProvider::completed("external says hi", 1).reporting_model(None));
+    let runtime = runtime_with_external_provider(provider);
+    assert_eq!(
+        runtime.model, "deepseek-v4-flash",
+        "the parent runtime's model — the one that must not stand in"
+    );
+    let manager_handle = runtime.manager.clone();
+
+    let spawned = {
+        let mut manager = manager_handle.write().await;
+        manager
+            .spawn_background_with_assignment(
+                manager_handle.clone(),
+                runtime,
+                SubAgentType::Explore,
+                "map the repo".to_string(),
+                SubAgentAssignment::new("map the repo".to_string(), Some("scout".to_string())),
+                None,
+            )
+            .expect("spawn should be accepted")
+    };
+    assert_eq!(
+        spawned.model, None,
+        "the spawn snapshot does not know an external child's model"
+    );
+
+    let settled = wait_until_terminal(&manager_handle, &spawned.agent_id).await;
+    assert_eq!(settled.status, SubAgentStatus::Completed);
+    assert_eq!(
+        settled.model, None,
+        "no report, no model — not the parent's: {settled:?}"
+    );
+    let listed = serde_json::to_value(&settled).expect("the snapshot serializes");
+    assert_eq!(listed["model"], Value::Null, "{listed}");
+}
+
+/// What the provider announces is what the record ends on: `vendor/default`
+/// is neither the parent runtime's model nor an answer the request carried,
+/// so the record can only have it from the run's report.
+#[tokio::test]
+async fn external_child_ends_on_the_model_its_provider_announces() {
+    let provider = Arc::new(
+        MockExternalProvider::completed("external says hi", 1)
+            .reporting_model(Some("vendor/default")),
+    );
+    let runtime = runtime_with_external_provider(provider);
+    let manager_handle = runtime.manager.clone();
+
+    let spawned = {
+        let mut manager = manager_handle.write().await;
+        manager
+            .spawn_background_with_assignment(
+                manager_handle.clone(),
+                runtime,
+                SubAgentType::Explore,
+                "map the repo".to_string(),
+                SubAgentAssignment::new("map the repo".to_string(), Some("scout".to_string())),
+                None,
+            )
+            .expect("spawn should be accepted")
+    };
+    assert_eq!(spawned.model, None, "not known until the run reports it");
+
+    let settled = wait_until_terminal(&manager_handle, &spawned.agent_id).await;
+    assert_eq!(settled.status, SubAgentStatus::Completed);
+    assert_eq!(settled.model.as_deref(), Some("vendor/default"));
+    let listed = manager_handle.read().await.list();
+    assert_eq!(
+        listed[0].model.as_deref(),
+        Some("vendor/default"),
+        "{listed:?}"
+    );
 }
 
 #[tokio::test]
@@ -4882,6 +5057,11 @@ async fn child_run_streams_on_the_shared_loop() {
     assert_eq!(result.status, SubAgentStatus::Completed, "{result:?}");
     assert_eq!(result.result.as_deref(), Some("child final answer"));
     assert_eq!(result.steps_taken, 1);
+    assert_eq!(
+        result.model.as_deref(),
+        Some("child-routed-model"),
+        "the result names the model the request rode on"
+    );
     let requests = mock.captured_requests();
     assert_eq!(requests.len(), 1, "one model request");
     assert_eq!(
@@ -5081,6 +5261,12 @@ async fn background_child_keeps_the_completion_contract() {
     }
     .expect("spawn in-process child");
 
+    assert_eq!(
+        spawned.model.as_deref(),
+        Some("deepseek-v4-flash"),
+        "an in-process child is known to run on its runtime's model"
+    );
+
     let completion = tokio::time::timeout(Duration::from_secs(20), completion_rx.recv())
         .await
         .expect("the completion arrives")
@@ -5102,6 +5288,10 @@ async fn background_child_keeps_the_completion_contract() {
     assert_eq!(settled.status, SubAgentStatus::Completed);
     assert_eq!(settled.result.as_deref(), Some("notes say contract"));
     assert_eq!(settled.steps_taken, 2);
+    assert_eq!(
+        settled.model, spawned.model,
+        "the record keeps the model it was spawned with"
+    );
     let requests = mock.captured_requests();
     assert_eq!(requests.len(), 2);
     let fed_back = serde_json::to_string(&requests[1].messages).unwrap();
@@ -5461,7 +5651,7 @@ fn live_agent_with_channel(
         SubAgentType::General,
         "objective".to_string(),
         make_assignment(),
-        "deepseek-v4-flash".to_string(),
+        Some("deepseek-v4-flash".to_string()),
         Some("Blue".to_string()),
         Some(vec!["read_file".to_string()]),
         input_tx,
@@ -6542,7 +6732,7 @@ async fn resume_errors_refuses_under_capacity_and_restarts_to_completion() {
         SubAgentType::General,
         "original objective".to_string(),
         make_assignment(),
-        "deepseek-v4-flash".to_string(),
+        Some("deepseek-v4-flash".to_string()),
         None,
         Some(vec!["read_file".to_string()]),
         input_tx,

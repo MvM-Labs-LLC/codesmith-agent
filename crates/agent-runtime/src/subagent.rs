@@ -433,8 +433,12 @@ pub struct SubAgentResult {
     pub fork_context: bool,
     pub agent_type: SubAgentType,
     pub assignment: SubAgentAssignment,
+    /// Model the child ran with, when known: an in-process child's request
+    /// model, an external child's as its provider reports it. `None` is
+    /// "unknown" — a provider that reports nothing leaves it there, and the
+    /// parent's model never stands in for it (that would misattribute usage).
     #[serde(default)]
-    pub model: String,
+    pub model: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub nickname: Option<String>,
     pub status: SubAgentStatus,
