@@ -377,7 +377,19 @@ async fn close_github_thread(
     target: GithubCloseTarget,
 ) -> Result<ToolResult, ToolError> {
     validate_evidence(&input, true)?;
-    if !optional_bool(&input, "allow_dirty", false)? {
+    let number = required_u64(&input, "number")?;
+    let allow_dirty = optional_bool(&input, "allow_dirty", false)?;
+    // A dry run changes nothing, so it owes no clean worktree: the probe —
+    // and its failure outside a git repository — is the real close's
+    // precondition. Every field is still validated above; what the preview
+    // does not promise is that the real close will pass that probe.
+    if optional_bool(&input, "dry_run", false)? {
+        return Ok(ToolResult::success(format!(
+            "Dry run: would close {} #{number}.",
+            target.display()
+        )));
+    }
+    if !allow_dirty {
         let status = git_status_porcelain(context).await?;
         if !status.trim().is_empty() {
             return Ok(ToolResult::error(format!(
@@ -386,13 +398,6 @@ async fn close_github_thread(
             ))
             .with_metadata(json!({ "dirty_status": status })));
         }
-    }
-    let number = required_u64(&input, "number")?;
-    if optional_bool(&input, "dry_run", false)? {
-        return Ok(ToolResult::success(format!(
-            "Dry run: would close {} #{number}.",
-            target.display()
-        )));
     }
     let subcmd = target.cli_subcommand();
     let number_s = number.to_string();
@@ -1028,6 +1033,24 @@ mod tests {
         ctx
     }
 
+    /// A test's git setup step: a failure names the command instead of
+    /// leaving the test to fail on the repository it never got.
+    async fn git(repo: &std::path::Path, args: &[&str]) {
+        let out = tokio::process::Command::new("git")
+            .arg("-C")
+            .arg(repo)
+            .args(args)
+            .output()
+            .await
+            .expect("git runs");
+        assert!(
+            out.status.success(),
+            "git {} failed: {}",
+            args.join(" "),
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
     #[test]
     fn gh_bin_honors_the_env_override() {
         let _guard = codesmith_agent_runtime::test_support::lock_test_env();
@@ -1280,6 +1303,9 @@ mod tests {
         }
     }
 
+    /// A valid closure call with `allow_dirty` at its default: a real close
+    /// then owes a clean worktree, so a test that needs the probe skipped
+    /// sets the override itself.
     fn closing_input(number: u64, dry_run: bool) -> serde_json::Value {
         json!({
             "number": number,
@@ -1289,7 +1315,6 @@ mod tests {
                 "tests_run": ["cargo test"],
                 "final_status": "green"
             },
-            "allow_dirty": true,
             "dry_run": dry_run,
         })
     }
@@ -1318,7 +1343,10 @@ mod tests {
             codesmith_agent_runtime::test_support::EnvVarGuard::set("CODESMITH_GH_BIN", &script);
         let ctx = gh_ctx(&workspace);
 
+        // Not a git repository: only `allow_dirty` gets a real close past
+        // the worktree probe.
         let mut input = closing_input(7, false);
+        input["allow_dirty"] = json!(true);
         input["comment"] = json!("done here");
         let result = GithubCloseIssueTool
             .execute(input, &ctx)
@@ -1331,14 +1359,13 @@ mod tests {
         assert_eq!(metadata["task_updates"]["github_event"]["action"], "close");
     }
 
-    /// A dry run never reaches `gh` — on any host: the binary is pointed
-    /// at nothing, so a call that reached it would fail "gh CLI not found".
-    /// The `git` half of the old name was carried by the fixture's
-    /// `allow_dirty: true`, not by `dry_run`: the worktree check runs
-    /// BEFORE the dry-run return, so with the default `allow_dirty` a dry
-    /// run in this non-git workspace is refused ("unverified worktree").
+    /// A dry run never reaches `gh` and never runs the git worktree probe —
+    /// on any host: `gh` is pointed at nothing and the workspace is not a
+    /// git repository, so reaching either would fail. `allow_dirty` keeps its
+    /// default: the probe is skipped by `dry_run` itself, not by the
+    /// override the fixture used to carry.
     #[tokio::test]
-    async fn close_tools_dry_run_skips_gh() {
+    async fn close_tools_dry_run_skips_gh_and_git_entirely() {
         let _guard = codesmith_agent_runtime::test_support::lock_test_env();
         let workspace = std::env::temp_dir().join(format!("gh-close-{}", Uuid::new_v4()));
         std::fs::create_dir_all(&workspace).expect("dirs");
@@ -1369,6 +1396,60 @@ mod tests {
         );
     }
 
+    /// A real close owes a clean worktree: it is refused on a dirty one, and
+    /// `allow_dirty` is what gets it past the probe. A dry run never runs the
+    /// probe, so the same dirty tree still gets its preview.
+    #[tokio::test]
+    async fn close_tool_refuses_a_dirty_worktree_but_a_dry_run_previews() {
+        let _guard = codesmith_agent_runtime::test_support::lock_test_env();
+        let repo = std::env::temp_dir().join(format!("gh-dirty-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&repo).expect("dirs");
+        git(&repo, &["init", "-q"]).await;
+        std::fs::write(repo.join("staged.txt"), "pending\n").expect("file");
+        // Staged rather than left untracked: `A  staged.txt` is reported
+        // whatever the host's `status.showUntrackedFiles` says.
+        git(&repo, &["add", "staged.txt"]).await;
+        // Reached only once the probe is passed — and nothing is there.
+        let _gh = codesmith_agent_runtime::test_support::EnvVarGuard::set(
+            "CODESMITH_GH_BIN",
+            repo.join("gh-not-on-this-path"),
+        );
+        let ctx = gh_ctx(&repo);
+
+        let result = GithubCloseIssueTool
+            .execute(closing_input(7, false), &ctx)
+            .await
+            .expect("a dirty worktree is refused, not closed");
+        assert!(!result.success, "{}", result.content);
+        assert!(
+            result
+                .content
+                .contains("worktree is dirty and allow_dirty was false."),
+            "{}",
+            result.content
+        );
+        let metadata = result.metadata.expect("the refusal reports the tree");
+        assert_eq!(metadata["dirty_status"], json!("A  staged.txt\n"));
+
+        let mut input = closing_input(7, false);
+        input["allow_dirty"] = json!(true);
+        let err = GithubCloseIssueTool
+            .execute(input, &ctx)
+            .await
+            .expect_err("the probe is skipped, so the missing gh is what fails");
+        assert!(err.to_string().contains("gh CLI not found"), "{err}");
+
+        let result = GithubCloseIssueTool
+            .execute(closing_input(7, true), &ctx)
+            .await
+            .expect("a dry run owes neither a clean worktree nor gh");
+        assert!(
+            result.content.contains("Dry run: would close issue #7."),
+            "{}",
+            result.content
+        );
+    }
+
     #[tokio::test]
     async fn close_tool_without_a_gh_binary_fails_loud_not_available() {
         let _guard = codesmith_agent_runtime::test_support::lock_test_env();
@@ -1379,8 +1460,12 @@ mod tests {
             codesmith_agent_runtime::test_support::EnvVarGuard::set("CODESMITH_GH_BIN", &missing);
         let ctx = gh_ctx(&workspace);
 
+        // Not a git repository: only `allow_dirty` gets a real close past
+        // the worktree probe to the missing binary.
+        let mut input = closing_input(7, false);
+        input["allow_dirty"] = json!(true);
         let err = GithubCloseIssueTool
-            .execute(closing_input(7, false), &ctx)
+            .execute(input, &ctx)
             .await
             .expect_err("spawn fails, nothing runs");
         assert!(
