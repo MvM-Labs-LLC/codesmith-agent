@@ -54,7 +54,7 @@ The rebindable actions and their defaults:
 | `app.retry` | `F5`, `Alt+R` | prompt | Retry the last request (same as `/retry`) |
 | `app.draft.stash` | `Ctrl+S` | prompt | Stash the draft; press again on an empty prompt to restore |
 | `app.prompt.newline` | `Ctrl+J`, `Alt+Enter` | prompt | Insert a newline (multiline prompt) |
-| `app.prompt.recall` | `Up` | prompt | Recall the cleared draft, then history |
+| `app.prompt.recall` | `Up` | prompt | Recall the cleared draft, then queued messages, then history |
 | `app.queue.sendNow` | `Ctrl+S`, `Ctrl+Enter`, `Ctrl+X Ctrl+S` | turn | Send what is queued to the running turn now |
 | `app.queue.background` | `Ctrl+B` | turn | Send the running shell to the background |
 
@@ -69,11 +69,11 @@ over the composer's own use of the same bytes, so binding an action to
 | Key | Effect |
 | :- | :- |
 | *any text* | Types into the composer; the row appears under the status line |
-| `Enter` | Queues the message — it is sent when the tool call it waited on finishes, or as the next turn if the turn ends first |
+| `Enter` | Queues the message — it is sent when the tool call it waited on finishes; if the turn ends first, it waits at the prompt (see History) |
 | `Ctrl+J` | Newline inside the composer (`Enter` queues, so this is how to write two lines) |
 | `Ctrl+X Ctrl+S` | Sends everything queued (and the composer) to the running turn right away |
 | `Ctrl+Enter` | The same *send now*, on terminals that report the modifier with Enter (kitty/CSI-u); `Ctrl+X Ctrl+S` works everywhere |
-| `Esc` | Backgrounds the running shell or sub-agent if there is one and sends what you queued; otherwise interrupts the turn, and the queue goes out next |
+| `Esc` | Backgrounds the running shell or sub-agent if there is one and sends what you queued; otherwise interrupts the turn, and the queue waits at the prompt |
 | `Ctrl+B` | Sends the running shell to the background |
 | `Ctrl+X Ctrl+K` | Stops all background work (press twice within 3 seconds) |
 | `Ctrl+O` | Toggles collapsed/expanded tool-call detail |
@@ -156,6 +156,13 @@ real terminal sends, so it never reaches a handler. `Ctrl+J` and a trailing
 | :- | :- |
 | `Up` / `Down`, `Ctrl+P` / `Ctrl+N` | Walk the history; `Up` on an empty prompt recalls a cleared draft first, then queued messages, then history |
 | `Ctrl+R` | Reverse search; `Enter` accepts and sends, `Tab`/`Esc` accept and keep editing, `Ctrl+C` cancels |
+
+Messages a turn never picked up stay queued at the prompt — the hint line
+shows how many — instead of going out on their own. `Up` on an empty prompt
+takes the newest back into the prompt for editing (press again for the next
+one); anything you submit sends the rest first, in the order typed, ahead of
+your new line; `/queue` lists them. Messages recovered from an inbox journal
+when the REPL starts are still sent before the first prompt.
 
 History is stored **per workspace** in `~/.codesmith/history/<key>` (one file
 per workspace path, under `$CODESMITH_HOME` when it is set), capped by the

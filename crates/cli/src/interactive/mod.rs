@@ -9,6 +9,12 @@
 //! goes non-canonical only for the key tap — see `keys.rs`). See `state.rs`
 //! for the known-limitations note.
 //!
+//! A message a turn never picked up does not go out on its own: it waits at
+//! the prompt, `Up` takes the newest back for editing, and the next
+//! submission sends the rest first (founder decision 2026-11-29, P28-7).
+//! The one exception is what an inbox journal restored at startup, which is
+//! sent before the first prompt as it always was.
+//!
 //! Prompt-time keys live in [`bindings`]. A key handler cannot print or
 //! reach `ReplState`, so it records what to do in a shared cell and the loop
 //! applies it when `readline` returns; the drafted line comes back as the
@@ -348,6 +354,10 @@ pub async fn run_repl(
     // The edit mode the prompt was built with, so a `/config editor_mode`
     // change can be applied by rebuilding it.
     let mut editor_mode = state.settings.composer_vim_mode.clone();
+    // What the queue holds right now was recovered from an inbox journal at
+    // startup — nothing else has run yet. It keeps its old delivery (the
+    // first block of the loop); see `head_is_recovered`.
+    let mut recovered = state.queued_messages.clone();
     loop {
         if let Some(text) = pending_submit.take() {
             idle_pump.hold().await;
@@ -409,12 +419,20 @@ pub async fn run_repl(
             }
         }
 
-        // A message queued mid-turn that the turn never picked up goes out
-        // now, in the order it was typed (the pump steers what it can into
-        // the running turn; these are the leftovers).
-        if !state.queued_messages.is_empty() {
+        // Messages recovered from an inbox journal at startup — a resumed
+        // session's undelivered queue, or orphans of a session that crashed
+        // before its first persist — still go out on their own, as they
+        // always have (the known boundary in `inbox_journal`). A message a
+        // turn of this process left behind does not: it waits at the prompt
+        // for the user (`Up` takes the newest back, the next submission
+        // sends the rest first — `send_leftovers_first`).
+        if head_is_recovered(&recovered, &state.queued_messages) {
             let text = state.queued_messages.remove(0);
-            println!("{}", "▶ sending the queued message".dimmed());
+            recovered.remove(0);
+            println!(
+                "{}",
+                "▶ sending a message recovered from the inbox journal".dimmed()
+            );
             idle_pump.hold().await;
             // A message a `message_submit` hook blocked starts no turn.
             let dispatched = match submit_with_images(&mut state, text, Vec::new()).await {
@@ -483,7 +501,11 @@ pub async fn run_repl(
             cell.padded_prompt_row()
         };
         // The hint reports these without holding `ReplState`.
-        Bindings::lock(&bindings).set_display(state.tool_detail, state.show_tasks);
+        Bindings::lock(&bindings).set_display(
+            state.tool_detail,
+            state.show_tasks,
+            state.queued_messages.len(),
+        );
         // Whatever was typed mid-turn comes back as this prompt's text.
         if let Some(draft) = state.turn_end_draft.take() {
             prefill = Some(draft);
@@ -513,6 +535,24 @@ pub async fn run_repl(
         let had_actions = !actions.is_empty();
         let mut next_prompt: Option<String> = None;
         for action in actions {
+            if action == Action::TakeBackQueue {
+                // The newest leftover, one per press. It leaves the queue
+                // only because it comes back as the prompt's text; the rest
+                // stay queued for the next press or the next submission.
+                match state.queued_messages.pop() {
+                    Some(text) => {
+                        let still_queued = state.queued_messages.len();
+                        let mut note = "↑ took back the newest queued message".to_string();
+                        if still_queued > 0 {
+                            note.push_str(&format!(" ({still_queued} still queued)"));
+                        }
+                        println!("{}", note.dimmed());
+                        next_prompt = Some(text);
+                    }
+                    None => println!("{}", "— nothing queued".dimmed()),
+                }
+                continue;
+            }
             if action == Action::EditInEditor {
                 let draft = Bindings::lock(&bindings).snapshot().to_string();
                 // A missing editor binary is a printed notice, not a lost
@@ -526,7 +566,14 @@ pub async fn run_repl(
                         draft
                     }
                 };
-                next_prompt = Some(edited);
+                // Compose, never overwrite: a TakeBackQueue earlier in this
+                // drained batch already moved a queued message into
+                // `next_prompt` — replacing it destroyed a message that was
+                // removed from the queue and never restored.
+                next_prompt = Some(match next_prompt {
+                    Some(queued) if !queued.is_empty() => format!("{queued}\n{edited}"),
+                    _ => edited,
+                });
                 continue;
             }
             // The copy pair needs the editor's mirrors, which `apply_action`
@@ -608,6 +655,13 @@ pub async fn run_repl(
         // a shell line never reaches the slash-command table.
         if let Some(command) = shell_mode::command_from_line(trimmed) {
             idle_pump.hold().await;
+            // The command's output joins the conversation as a message, so
+            // anything left over goes ahead of it, as for a typed line.
+            if state.settings.respond_to_shell_commands
+                && send_leftovers_first(&mut state, &idle_pump).await == LeftoverFlush::Ended
+            {
+                break;
+            }
             let dispatched = match run_shell_mode(&mut state, command).await {
                 Ok(dispatched) => dispatched,
                 Err(err) => {
@@ -653,6 +707,12 @@ pub async fn run_repl(
             }
         }));
         idle_pump.hold().await;
+        // Messages left over from the last turn go out ahead of this one, in
+        // the order they were typed — the auto-send the loop used to do at
+        // every turn end, deferred to the moment the user submits again.
+        if send_leftovers_first(&mut state, &idle_pump).await == LeftoverFlush::Ended {
+            break;
+        }
         let dispatched = match submit_with_images(&mut state, content, images).await {
             Ok(dispatched) => dispatched,
             Err(err) => {
@@ -736,6 +796,87 @@ async fn pump_to_idle(
             other => return Ok(other),
         }
     }
+}
+
+/// Whether the message at the head of the queue is one recovered from an
+/// inbox journal at startup. [`run_repl`] snapshots the queue before its
+/// loop and drops the head of the snapshot as each recovered message is
+/// sent, so the two heads agree exactly as long as a recovered message is
+/// next. Anything queued later sits behind them and never matches —
+/// including a leftover typed during a first turn that steered the
+/// recovered ones away, which a plain count would have sent in their place.
+fn head_is_recovered(recovered: &[String], queued: &[String]) -> bool {
+    recovered
+        .first()
+        .is_some_and(|head| queued.first() == Some(head))
+}
+
+/// How [`send_leftovers_first`] ended.
+#[derive(Debug, PartialEq, Eq)]
+enum LeftoverFlush {
+    /// Every leftover that was waiting went out (or was steered into an
+    /// earlier one's turn); the caller's own line may follow.
+    Done,
+    /// The session is over: the user quit during a leftover's turn, the
+    /// engine is gone, or a send failed.
+    Ended,
+}
+
+/// Send the messages left over from the last turn — the ones queued at the
+/// moment the user submits — ahead of the line being submitted, oldest
+/// first, each as a turn of its own. This is the auto-send the loop used to
+/// perform at every turn end, deferred to the next submission so the user
+/// can take a message back first (`Up` on an empty prompt).
+///
+/// Each turn is pumped to its end before the next message is submitted, the
+/// way the loop's own block does it: back-to-back ops leave a gap between
+/// two turns in which the engine reads as idle. A leftover that a previous
+/// leftover's turn already steered in is not sent twice, and whatever is
+/// typed while these turns run belongs after the line the user already
+/// wrote. Nothing is lost on the way out: a send that fails puts its message
+/// back on the queue, and the ones never reached were never taken off it.
+async fn send_leftovers_first(
+    state: &mut ReplState,
+    idle_pump: &unattended::IdlePump,
+) -> LeftoverFlush {
+    let leftovers = state.queued_messages.clone();
+    for text in leftovers {
+        let Some(index) = state
+            .queued_messages
+            .iter()
+            .position(|queued| *queued == text)
+        else {
+            continue;
+        };
+        state.queued_messages.remove(index);
+        idle_pump.hold().await;
+        println!(
+            "{}",
+            "▶ sending a message left over from the last turn".dimmed()
+        );
+        // A message a `message_submit` hook blocked starts no turn (the
+        // hook gate already said so).
+        match submit_with_images(state, text.clone(), Vec::new()).await {
+            Ok(true) => {}
+            Ok(false) => continue,
+            Err(err) => {
+                println!("{} {err}", "✗".red());
+                state.queued_messages.insert(index, text);
+                return LeftoverFlush::Ended;
+            }
+        }
+        match pump_to_idle(state, idle_pump).await {
+            Ok(render::PumpExit::TurnDone) => {}
+            Ok(render::PumpExit::UserQuit | render::PumpExit::EngineGone) => {
+                return LeftoverFlush::Ended;
+            }
+            Err(err) => {
+                println!("{} {err}", "✗".red());
+                return LeftoverFlush::Ended;
+            }
+        }
+    }
+    LeftoverFlush::Done
 }
 
 /// The prompt marker. The accent comes from the theme (and `/color`), so the
@@ -1140,7 +1281,7 @@ async fn apply_action(state: &mut ReplState, action: Action) -> Result<()> {
             println!("{}", bindings::help_panel().dimmed());
         }
         // Handled by the caller, which has the prompt to restore.
-        Action::EditInEditor => {}
+        Action::EditInEditor | Action::TakeBackQueue => {}
         // Handled by the caller, which owns the editor's mirrors.
         Action::CopyPrompt | Action::CopyLine => {}
     }
@@ -2140,6 +2281,135 @@ mod coverage_tests {
         let mut editor = ReplEditor::new().expect("editor");
         load_history_with_fallback(&mut editor, &current, &workspace);
         assert_eq!(history_lines(&editor), ["current prompt"]);
+    }
+
+    // === the queue at the prompt ==========================================
+
+    use codesmith_agent_runtime::events::{Event, TurnOutcomeStatus};
+
+    fn turn_complete() -> Event {
+        Event::TurnComplete {
+            usage: Default::default(),
+            status: TurnOutcomeStatus::Completed,
+            error: None,
+            tool_catalog: None,
+            base_url: None,
+            reported_model: None,
+            failed_attempts: Vec::new(),
+        }
+    }
+
+    /// The `SendMessage` contents the mock engine received, in order.
+    fn sent_messages(mock: &mut crate::core::engine::MockEngineHandle) -> Vec<String> {
+        let mut sent = Vec::new();
+        while let Ok(op) = mock.rx_op.try_recv() {
+            if let Op::SendMessage { content, .. } = op {
+                sent.push(content);
+            }
+        }
+        sent
+    }
+
+    /// A REPL state on a mock engine whose event channel already holds the
+    /// turns the test is going to pump.
+    async fn state_on_mock_engine(
+        events: Vec<Event>,
+    ) -> (
+        ReplState,
+        crate::core::engine::MockEngineHandle,
+        unattended::IdlePump,
+    ) {
+        let mock = crate::core::engine::mock_engine_handle();
+        let mut state = test_repl_state();
+        state.engine = Some(mock.handle.clone());
+        for event in events {
+            mock.tx_event.send(event).await.expect("event channel");
+        }
+        let idle_pump = unattended::IdlePump::start(&state);
+        (state, mock, idle_pump)
+    }
+
+    /// A turn's leftovers no longer go out on their own: only what an inbox
+    /// journal restored at startup does. The two are told apart by the
+    /// queue's head, so a leftover typed during a turn that steered the
+    /// recovered messages away is never sent in their place.
+    #[test]
+    fn leftovers_wait_at_the_prompt_unless_recovered_from_a_journal() {
+        let mut recovered = vec!["recovered one", "recovered two"]
+            .into_iter()
+            .map(str::to_string)
+            .collect::<Vec<_>>();
+        let mut queued = recovered.clone();
+        queued.push("typed during a turn".to_string());
+        // Startup: both recovered messages go out, one per pass of the loop.
+        for _ in 0..2 {
+            assert!(head_is_recovered(&recovered, &queued));
+            assert_eq!(queued.remove(0), recovered.remove(0));
+        }
+        // Back at the prompt, the leftover waits.
+        assert!(!head_is_recovered(&recovered, &queued));
+        assert_eq!(queued, ["typed during a turn"]);
+        // The recovered ones steered into a first turn: only that turn's own
+        // leftover is left, and the snapshot's head does not match it.
+        let recovered = vec!["recovered one".to_string()];
+        let leftover = ["typed during a turn"].map(str::to_string);
+        assert!(!head_is_recovered(&recovered, &leftover));
+    }
+
+    /// Submitting a new line sends the leftovers first, oldest first, each
+    /// as its own turn, and only then the new line.
+    #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
+    async fn leftovers_go_out_oldest_first_ahead_of_the_new_line() {
+        let _env = scratch_env();
+        let (mut state, mut mock, idle_pump) =
+            state_on_mock_engine(vec![turn_complete(), turn_complete(), turn_complete()]).await;
+        state.queued_messages = vec!["first".to_string(), "second".to_string()];
+
+        assert_eq!(
+            send_leftovers_first(&mut state, &idle_pump).await,
+            LeftoverFlush::Done
+        );
+        assert!(state.queued_messages.is_empty());
+        submit(&mut state, "new line".to_string())
+            .await
+            .expect("send");
+        assert_eq!(sent_messages(&mut mock), ["first", "second", "new line"]);
+    }
+
+    /// A leftover that an earlier leftover's turn already steered in is not
+    /// sent a second time: the first turn's tool call drains the queue into
+    /// it, exactly as it would mid-turn.
+    #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
+    async fn a_leftover_steered_into_an_earlier_turn_is_not_resent() {
+        let _env = scratch_env();
+        let (mut state, mut mock, idle_pump) = state_on_mock_engine(vec![
+            Event::ToolCallComplete {
+                id: "t1".to_string(),
+                name: "exec_shell".to_string(),
+                result: Ok(codesmith_agent::tools::ToolResult::success("ok")),
+            },
+            turn_complete(),
+            turn_complete(),
+        ])
+        .await;
+        state.queued_messages = vec!["first".to_string(), "second".to_string()];
+
+        assert_eq!(
+            send_leftovers_first(&mut state, &idle_pump).await,
+            LeftoverFlush::Done
+        );
+        assert!(state.queued_messages.is_empty());
+        submit(&mut state, "new line".to_string())
+            .await
+            .expect("send");
+        assert_eq!(sent_messages(&mut mock), ["first", "new line"]);
+        let mut steered = Vec::new();
+        while let Ok(steer) = mock.rx_steer.try_recv() {
+            steered.push(steer.text);
+        }
+        assert_eq!(steered, ["second"], "steered into the first turn");
     }
 
     #[test]

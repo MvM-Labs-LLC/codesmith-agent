@@ -110,6 +110,9 @@ pub enum Action {
     Retry,
     /// Print the shortcut panel (`?` on an empty line).
     Help,
+    /// `Up` on an empty prompt with messages left over from the last turn:
+    /// take the newest back into the prompt for editing.
+    TakeBackQueue,
 }
 
 /// The editing effect a key implies, named so the whole table is testable
@@ -247,6 +250,9 @@ pub struct Bindings {
     /// without the helper holding `ReplState`.
     pub tasks_shown: bool,
     pub tool_detail: bool,
+    /// How many messages are left over from the last turn (`Up` takes the
+    /// newest back), mirrored for the same reason.
+    pub queue_pending: usize,
     /// The status row rustyline is showing as the prompt's first row, the
     /// mode it was rendered for, whether `coordinator` is in the ring, and
     /// the mode glyph the row carries. `Shift+Tab` advances `prompt_mode`;
@@ -348,9 +354,10 @@ impl Bindings {
     }
 
     /// Sync the mirrors the hint reports.
-    pub fn set_display(&mut self, tool_detail: bool, tasks_shown: bool) {
+    pub fn set_display(&mut self, tool_detail: bool, tasks_shown: bool, queue_pending: usize) {
         self.tool_detail = tool_detail;
         self.tasks_shown = tasks_shown;
+        self.queue_pending = queue_pending;
     }
 
     /// Record the prompt's status row and the mode it was composed for. The
@@ -483,6 +490,13 @@ impl Bindings {
             if self.cleared_draft.is_some() {
                 parts.push(format!(
                     "{} recalls the cleared draft",
+                    keymap.first_label(super::keymap::ActionId::PromptRecall)
+                ));
+            }
+            if self.queue_pending > 0 {
+                parts.push(format!(
+                    "{} queued message(s) — {} takes the newest back",
+                    self.queue_pending,
                     keymap.first_label(super::keymap::ActionId::PromptRecall)
                 ));
             }
@@ -631,6 +645,13 @@ fn decide(bind: Bind, state: EditState<'_>, bindings: &mut Bindings, now: Instan
             }
             if let Some(draft) = bindings.recall_draft() {
                 return Edit::Insert(draft);
+            }
+            if bindings.queue_pending > 0 {
+                // Claude Code's take-back: a message the turn never picked up
+                // comes back into the prompt for editing instead of waiting
+                // to be sent. The loop pops the newest and re-prompts, so
+                // the next press takes the one before it.
+                return act(Action::TakeBackQueue, bindings);
             }
             Edit::FallThrough
         }
@@ -932,6 +953,45 @@ mod tests {
             decide(Bind::RecallDraft, state("typed"), &mut b, Instant::now()),
             Edit::FallThrough,
             "with text in the line Up moves the cursor, not the draft"
+        );
+    }
+
+    /// `Up` on an empty prompt takes a leftover queued message back before it
+    /// walks the history — and only there: with text in the line, or with
+    /// nothing queued, it is history navigation exactly as before. A cleared
+    /// draft still comes first.
+    #[test]
+    fn up_takes_back_the_newest_queued_message_before_history() {
+        let mut b = Bindings::default();
+        b.set_display(false, false, 2);
+        assert_eq!(
+            decide(Bind::RecallDraft, state(""), &mut b, Instant::now()),
+            Edit::LeaveReadline,
+            "a leftover queue turns Up into the take-back key"
+        );
+        assert_eq!(b.drain(), vec![Action::TakeBackQueue]);
+        assert_eq!(
+            decide(Bind::RecallDraft, state("typed"), &mut b, Instant::now()),
+            Edit::FallThrough,
+            "with text in the line Up is not the take-back key"
+        );
+        assert!(b.drain().is_empty());
+        b.keep_draft("recall me".to_string());
+        assert_eq!(
+            decide(Bind::RecallDraft, state(""), &mut b, Instant::now()),
+            Edit::Insert("recall me".to_string()),
+            "the cleared draft is recalled before the queue"
+        );
+        assert_eq!(
+            decide(Bind::RecallDraft, state(""), &mut b, Instant::now()),
+            Edit::LeaveReadline,
+            "then the queue"
+        );
+        b.set_display(false, false, 0);
+        assert_eq!(
+            decide(Bind::RecallDraft, state(""), &mut b, Instant::now()),
+            Edit::FallThrough,
+            "no queue: Up is history"
         );
     }
 
@@ -1277,6 +1337,23 @@ mod tests {
         assert_eq!(
             b.status_hint("", None).as_deref(),
             Some("  · Ctrl+S restores the stashed prompt · Up recalls the cleared draft")
+        );
+        b.set_display(false, false, 2);
+        assert_eq!(
+            b.status_hint("", None).as_deref(),
+            Some(
+                "  · Ctrl+S restores the stashed prompt · Up recalls the cleared draft · 2 queued message(s) — Up takes the newest back"
+            )
+        );
+        // Once the draft is recalled, the leftovers alone still say so.
+        assert_eq!(
+            decide(Bind::RecallDraft, state(""), &mut b, Instant::now()),
+            Edit::Insert("cleared".to_string())
+        );
+        b.stash = None;
+        assert_eq!(
+            b.status_hint("", None).as_deref(),
+            Some("  · 2 queued message(s) — Up takes the newest back")
         );
         assert!(
             b.status_hint("typing", None).is_none(),

@@ -1406,10 +1406,10 @@ pub async fn stop(state: &mut ReplState) {
     }
 }
 
-/// `/queue` — messages typed while a turn was running.
-///
-/// The queue is the mid-turn composer's: whatever the turn does not pick
-/// up is sent as the next turn when this one ends.
+/// `/queue` — messages typed while a turn was running that it never picked
+/// up. They wait at the prompt rather than going out on their own: `Up` on
+/// an empty prompt takes the newest back for editing, and the next
+/// submission sends the rest first, in the order typed.
 pub fn queue(state: &ReplState) {
     if state.queued_messages.is_empty() {
         println!(
@@ -1420,7 +1420,11 @@ pub fn queue(state: &ReplState) {
     }
     println!(
         "{}",
-        format!("{} queued message(s):", state.queued_messages.len()).bold()
+        format!(
+            "{} queued message(s) — Up takes the newest back, a new submission sends the rest first:",
+            state.queued_messages.len()
+        )
+        .bold()
     );
     for (index, text) in state.queued_messages.iter().enumerate() {
         let first = text.lines().next().unwrap_or(text);

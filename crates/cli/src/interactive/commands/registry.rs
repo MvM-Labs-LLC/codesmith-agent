@@ -1149,7 +1149,7 @@ impl Command {
             args: &[],
             aliases: &["queued"],
             group: Group::Context,
-            help: "messages queued while a turn was running",
+            help: "messages left over from the last turn (Up takes them back)",
         },
         CommandInfo {
             command: Command::Stash,

@@ -69,7 +69,8 @@ use codesmith_session::store::FileSessionStore;
 /// - While a turn is active the composer has no history (`Up`/`Down` reach
 ///   the queue, not past inputs) and no completion: Tab is `complete` only
 ///   at the prompt. A message typed mid-turn reaches the model when the tool
-///   call it waited on finishes, or as the next turn if the turn ends first.
+///   call it waited on finishes; if the turn ends first it waits at the
+///   prompt (`Up` takes it back, the next submission sends it first).
 /// - The mid-turn kill keys have no kill ring (no Ctrl+Y mid-turn).
 pub struct ReplState {
     pub mode: AppMode,
@@ -170,8 +171,10 @@ pub struct ReplState {
     pub show_tasks: bool,
     /// Messages typed while a turn was running and not yet delivered
     /// (Claude Code's queue). The pump steers them into the running turn as
-    /// tool calls finish; whatever is left when the turn ends is sent by the
-    /// REPL loop as the next turn, in the order typed.
+    /// tool calls finish; whatever is left when the turn ends waits here at
+    /// the prompt — `Up` takes the newest back, and the next submission
+    /// sends the rest first, in the order typed. Only messages recovered
+    /// from an inbox journal at startup are still sent on their own.
     pub queued_messages: Vec<String>,
     /// The most recent submitted turn's op, content cleared — the live
     /// session parameters (mode, model, approval posture) for injected
@@ -1207,6 +1210,25 @@ mod restore_tests {
             vec![
                 "still undelivered".to_string(),
                 "second in line".to_string()
+            ]
+        );
+        // The prompt may already be holding a leftover of the last turn when
+        // a session is resumed: the journal joins it, oldest first, instead
+        // of replacing it.
+        state.queued_messages = vec!["waiting at the prompt".to_string()];
+        let restored = crate::interactive::inbox_journal::adopt_for_resume(
+            &mut state,
+            tmp.path(),
+            "sess-inbox",
+        )
+        .await;
+        assert_eq!(restored, 2);
+        assert_eq!(
+            state.queued_messages,
+            [
+                "waiting at the prompt",
+                "still undelivered",
+                "second in line"
             ]
         );
     }

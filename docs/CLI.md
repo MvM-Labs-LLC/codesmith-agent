@@ -105,7 +105,10 @@ this fork's users asked for. The ones worth knowing:
 - **While a turn runs you can type.** `Enter` queues, `Ctrl+X Ctrl+S` sends
   now, `Esc` backgrounds running shell/sub-agent work or interrupts, `Ctrl+B`
   backgrounds a shell, `Ctrl+X Ctrl+K` stops all background work. A queued
-  message reaches the model when the tool call it waited on finishes.
+  message reaches the model when the tool call it waited on finishes; one the
+  turn never picked up waits at the prompt instead — `Up` on an empty prompt
+  takes the newest back for editing, the next submission sends the rest first,
+  and `/queue` lists them.
 - **`!command`** runs in your shell and lets the model answer from its output
   (`respond_to_shell_commands = false` records it without a turn).
 - **`/btw <question>`** answers from the session's own conversation, with no

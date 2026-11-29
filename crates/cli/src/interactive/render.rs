@@ -1455,7 +1455,7 @@ async fn handle_turn_key(
             // Claude Code's rule: work that can move to the background does,
             // and the model keeps reading; only otherwise does Escape
             // interrupt the turn. Anything already queued goes out either
-            // way (a steer when the turn lives on, the next turn when it
+            // way (a steer when the turn lives on, the prompt's queue when it
             // does not).
             let backgroundable = view
                 .current_tool
@@ -1471,7 +1471,10 @@ async fn handle_turn_key(
                 if queued > 0 {
                     println!(
                         "{}",
-                        format!("⎋ interrupted — {queued} queued message(s) go out next").yellow()
+                        format!(
+                            "⎋ interrupted — {queued} queued message(s) wait at the prompt (Up takes the newest back)"
+                        )
+                        .yellow()
                     );
                 } else {
                     println!("{}", "⎋ interrupted".yellow());
@@ -1541,8 +1544,9 @@ async fn flush_queue_into_turn(
                 "{}",
                 format!("✗ could not deliver a queued message: {err}").red()
             );
-            // Nothing is lost: the message goes back on the queue and the
-            // REPL sends it as the next turn.
+            // Nothing is lost: the message goes back on the queue and waits
+            // at the prompt — `Up` takes it back, the next submission sends
+            // it first.
             state.queued_messages.push(text.clone());
         }
     }

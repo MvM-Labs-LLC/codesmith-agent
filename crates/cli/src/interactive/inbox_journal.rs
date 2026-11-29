@@ -2,23 +2,25 @@
 //! queue (round-7 TODO-48).
 //!
 //! [`super::state::ReplState::queued_messages`] is in-memory only: text typed
-//! while a turn runs is steered into the turn as tool calls finish and the
-//! leftovers are sent as the next turn, but nothing about the queue survives
-//! a crash — the REPL's persistence points (turn-start checkpoint,
-//! turn-boundary autosave) both fire outside the window in which queued text
-//! exists. The journal is an append-only `<sessions>/<id>.inbox.jsonl`
-//! written the moment text is queued and rewritten to mirror the queue after
-//! every successful turn-boundary persist, so at every crash point it holds
-//! exactly what the queue held as of the last session persist — the same
-//! recovery contract as the transcript itself.
+//! while a turn runs is steered into the turn as tool calls finish, and what
+//! is left when the turn ends waits at the prompt (the user takes it back
+//! with `Up` or submits again, which sends it first) — but nothing about the
+//! queue survives a crash on its own: the REPL's persistence points
+//! (turn-start checkpoint, turn-boundary autosave) both fire outside the
+//! window in which queued text exists. The journal is an append-only
+//! `<sessions>/<id>.inbox.jsonl` written the moment text is queued and
+//! rewritten to mirror the queue after every successful turn-boundary
+//! persist, so at every crash point it holds exactly what the queue held as
+//! of the last session persist — the same recovery contract as the transcript
+//! itself.
 //!
 //! Delivery semantics: an entry survives until the turn that consumed it
-//! (steered mid-turn, or sent as the next turn's seed) is durably persisted.
-//! A crash mid-turn therefore resurrects the entry as the next turn's user
-//! message — a deliberate steer→next-turn downgrade, not a loss; the turn it
-//! was steered into is itself lost to the crash. Text taken back into the
-//! composer (Up on an empty prompt, the take-back key) and never resent is
-//! resurrected the same way, up to the last persist.
+//! (steered mid-turn, or sent ahead of a later submission) is durably
+//! persisted. A crash mid-turn therefore resurrects the entry as the next
+//! turn's user message — a deliberate steer→next-turn downgrade, not a loss;
+//! the turn it was steered into is itself lost to the crash. Text taken back
+//! into the composer (Up on an empty prompt, the take-back key) and never
+//! resent is resurrected the same way, up to the last persist.
 //!
 //! Known limitations: text only (the mid-turn composer attaches no images);
 //! corrupt lines are skipped with a loud count, never silently; a rewrite
@@ -27,6 +29,14 @@
 //! startup — entries from never-persisted sessions are offered into the
 //! fresh queue first (24h age gate, mirroring the crash-recovery
 //! checkpoint), older orphans are deleted.
+//!
+//! Known boundary: the prompt-time wait covers only messages a turn of this
+//! process left behind. What the queue holds when the REPL starts — a
+//! resumed session's undelivered entries ([`adopt_for_resume`]) and the
+//! orphans harvested below — is still sent before the first prompt, as it
+//! always was. `interactive::run_repl` owns that decision (its
+//! `head_is_recovered`); a later `/resume` restores its entries behind
+//! whatever is already waiting, and they wait like the rest.
 
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
@@ -308,7 +318,10 @@ pub(crate) async fn adopt_for_resume(
     }
     let count = contents.entries.len();
     if count > 0 {
-        state.queued_messages = contents.entries;
+        // Append, never replace: the prompt may already be holding a
+        // leftover of the last turn (it waits there now), and overwriting
+        // the queue dropped text the user typed and never saw answered.
+        state.queued_messages.extend(contents.entries);
     }
     count
 }
