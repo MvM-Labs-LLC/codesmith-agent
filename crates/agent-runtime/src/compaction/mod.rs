@@ -318,7 +318,10 @@ impl TokenUsageAnchor {
 /// when one is available: the anchor fixes the absolute level and only the
 /// messages appended since are estimated (same conservative factor and
 /// framing). Falls back to the pure estimate when no anchor exists or the
-/// history was rewritten past it (compaction / rewind shrank it).
+/// history was rewritten at or past the anchor (compaction / rewind shrank
+/// it, or its boundary message changed). At equal length the reading is the
+/// whole answer: the anchored request covered exactly these messages, so
+/// the incremental term is empty.
 #[must_use]
 pub fn estimate_input_tokens_anchored(
     messages: &[Message],
@@ -328,7 +331,7 @@ pub fn estimate_input_tokens_anchored(
     let Some(anchor) = anchor else {
         return estimate_input_tokens_conservative(messages, system);
     };
-    if anchor.messages_len >= messages.len() {
+    if anchor.messages_len > messages.len() {
         return estimate_input_tokens_conservative(messages, system);
     }
     // Rewrite guard: the length check above only sees shrinkage. Compare
@@ -336,6 +339,9 @@ pub fn estimate_input_tokens_anchored(
     // same index — a same-length-or-longer history whose boundary differs
     // was rewritten past the anchor (rewind-and-regrow, splice), and the
     // anchor's absolute level describes messages that no longer exist.
+    // Only the boundary message is hashed: a rewrite that leaves it
+    // byte-identical while changing an earlier message is not caught, here
+    // or in the longer-than-anchor case.
     if anchor.messages_len > 0
         && TokenUsageAnchor::digest_boundary(&messages[..anchor.messages_len])
             != anchor.boundary_digest

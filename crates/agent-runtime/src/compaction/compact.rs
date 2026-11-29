@@ -2179,7 +2179,11 @@ mod anchored_estimate_tests {
     }
 
     #[test]
-    fn anchor_at_history_end_falls_back_to_the_conservative_estimate() {
+    fn anchor_at_history_end_yields_the_reading_itself() {
+        // An anchor whose length equals the history's is the "anchor is the
+        // whole history" case: its request covered exactly these messages
+        // and the boundary digest matches, so the provider reading is the
+        // level — no incremental term, and not the character-count estimate.
         let messages: Vec<Message> = (0..4)
             .map(|i| text_message(&format!("message {i}")))
             .collect();
@@ -2188,18 +2192,38 @@ mod anchored_estimate_tests {
             input_tokens: 5_000,
             boundary_digest: TokenUsageAnchor::digest_boundary(&messages),
         };
-        // An anchor whose length equals the history's takes the
-        // conservative fallback (the `>=` in the length check): the exact
-        // provider reading is NOT used at the tail. Pinned as what the code
-        // does — whether the reading should be used here is an open product
-        // question; if it is answered yes, this assertion changes with it.
         let anchored = estimate_input_tokens_anchored(&messages, None, Some(&anchor));
         assert_eq!(
+            anchored, 5_000,
+            "an intact anchor at the history end is the reading itself"
+        );
+        assert_ne!(
             anchored,
             estimate_input_tokens_conservative(&messages, None),
-            "an anchor at the history end falls back to the conservative estimate"
+            "the reading replaces the conservative estimate, which differs here"
         );
-        assert_ne!(anchored, anchor.input_tokens as usize);
+    }
+
+    #[test]
+    fn anchor_at_history_end_with_a_rewritten_boundary_falls_back() {
+        // Rewind-and-regrow can bring the history back to the anchor's
+        // length with other content. Equal-length histories reach the
+        // rewrite guard now, so the digest must still refuse the reading.
+        let messages: Vec<Message> = (0..4)
+            .map(|i| text_message(&format!("message {i}")))
+            .collect();
+        let mut rewritten = messages.clone();
+        *rewritten.last_mut().expect("four messages") = text_message("regrown by a rewind");
+        let anchor = TokenUsageAnchor {
+            messages_len: messages.len(),
+            input_tokens: 5_000,
+            boundary_digest: TokenUsageAnchor::digest_boundary(&messages),
+        };
+        assert_eq!(
+            estimate_input_tokens_anchored(&rewritten, None, Some(&anchor)),
+            estimate_input_tokens_conservative(&rewritten, None),
+            "a rewritten boundary at the anchor's length must not trust the reading"
+        );
     }
 
     #[test]
