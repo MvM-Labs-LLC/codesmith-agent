@@ -580,7 +580,9 @@ default_text_model = "codesmith-coder:1.3b"
 - `CODESMITH_REQUIREMENTS_PATH`
 - `CODESMITH_MAX_SUBAGENTS`（钳制在 `1..=20`）
 - `CODESMITH_TASKS_DIR`（运行时任务队列/产物存储，默认为
-  `~/.codesmith/tasks`）
+  `~/.codesmith/tasks`；v0.10–v0.12 写在 `~/.codesmith/.codesmith/` 下的
+  snapshots/、tasks/、clipboard-images/ 会在下一次启动时上移到
+  `~/.codesmith/`——只到默认位置，不参考 `CODESMITH_TASKS_DIR`）
 - `CODESMITH_HOME`（覆盖基础数据目录；默认为 `~/.codesmith`）
 - `CODESMITH_RELEASE_BASE_URL`（发布资源镜像，供 `codesmith update` 使用）
 - `CODESMITH_AUTOMATIONS_DIR`（覆盖 automations 存储目录；默认使用

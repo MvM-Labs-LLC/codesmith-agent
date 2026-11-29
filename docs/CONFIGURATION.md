@@ -628,7 +628,10 @@ Remaining app-level variables:
 - `CODESMITH_REQUIREMENTS_PATH`
 - `CODESMITH_MAX_SUBAGENTS` (clamped to `1..=20`)
 - `CODESMITH_TASKS_DIR` (runtime task queue/artifact storage, default
-  `~/.codesmith/tasks`)
+  `~/.codesmith/tasks`; state written under `~/.codesmith/.codesmith/` by
+  v0.10–v0.12 (`snapshots/`, `tasks/`, `clipboard-images/`) moves up to
+  `~/.codesmith/` at the next start — to the default location;
+  `CODESMITH_TASKS_DIR` is not consulted)
 - `CODESMITH_HOME` (override the base data directory; defaults to `~/.codesmith`)
 - `CODESMITH_RELEASE_BASE_URL` (release asset mirror used by `codesmith update`)
 - `CODESMITH_AUTOMATIONS_DIR` (override the automations storage directory; uses
