@@ -407,9 +407,8 @@ pub(crate) struct TeamTeammateArgs {
     /// Working directory for the teammate run.
     #[arg(long, value_name = "DIR")]
     cwd: Option<PathBuf>,
-    /// Sub-agent type. The pane backends pass the lead's choice through;
-    /// only the default `team` is meaningful here — any other value draws a
-    /// warning, since this loop has no role prompt for it yet.
+    /// Sub-agent type (defaults to `team`). Any other type appends that
+    /// role's prompt to the teammate's base prompt.
     #[arg(long = "agent-type", default_value = "team")]
     agent_type: String,
     /// Permission mode: `auto` (auto-approve tools) or `ask`.
@@ -6146,6 +6145,41 @@ pub(crate) fn resolve_exec_append_system_prompts(
     Ok(sources)
 }
 
+/// The role prompt a pane-backed teammate (`run_team_teammate`) runs under,
+/// as the append sources of its engine. `team` is the default posture — the
+/// base prompt already is the teammate's, so nothing is appended. Any other
+/// type appends the role prompt the in-process and external-provider paths
+/// give a sub-agent of that type (`SubAgentType::system_prompt`) AFTER the
+/// base prompt. It is an append source, not the override: the override
+/// replaces the assembled base prompt wholesale, and a teammate still needs
+/// its team-tool instructions. An unknown type fails loud, as it does at the
+/// lead's spawn — the pane backends only ever put a canonical
+/// `SubAgentType::as_str` value on this command line, so an unknown one is a
+/// hand-typed invocation.
+///
+/// Known limitation: the role's prompt is applied, not its tool surface —
+/// the teammate keeps the headless tool set narrowed only by
+/// `--allowed-tools`.
+pub(crate) fn teammate_role_append(
+    agent_type: &str,
+) -> Result<Vec<crate::prompts::PromptAppendSource>> {
+    let agent_type = codesmith_agent_runtime::subagent::SubAgentType::from_str(agent_type)
+        .with_context(|| {
+            format!(
+                "unknown --agent-type '{agent_type}'; a pane-backed teammate runs as one of: team, \
+                 general, explore, plan, review, implementer, verifier, tool_agent, \
+                 coordinator_worker, custom"
+            )
+        })?;
+    if agent_type == codesmith_agent_runtime::subagent::SubAgentType::Team {
+        return Ok(Vec::new());
+    }
+    Ok(vec![crate::prompts::PromptAppendSource::inline(
+        format!("team-teammate-role:{}", agent_type.as_str()),
+        agent_type.system_prompt(),
+    )])
+}
+
 /// One-shot completion over an explicit message list, returning the text.
 ///
 /// The companion to [`run_one_shot`] for callers that already have the
@@ -6856,9 +6890,10 @@ fn exec_outcome(status: Option<&str>, error: Option<&str>) -> Result<()> {
 /// Invoked by the tmux / iTerm2 pane backends. Loads the teammate's
 /// registration from the on-disk team file, runs the assigned prompt
 /// through the headless agent engine with the team context attached (so
-/// team tools — `send_message`, task claiming — work), reports a
-/// completion summary to the lead's mailbox, and marks the member
-/// inactive.
+/// team tools — `send_message`, task claiming — work) and, for an
+/// `--agent-type` other than `team`, that role's prompt appended
+/// ([`teammate_role_append`]), reports a completion summary to the lead's
+/// mailbox, and marks the member inactive.
 ///
 /// This is a bounded single-turn run, not the long-polling mailbox loop
 /// (`run_teammate_loop`). Full swarm participation (idle notifications,
@@ -6968,16 +7003,7 @@ pub(crate) async fn run_team_teammate(config: &Config, args: TeamTeammateArgs) -
     runtime_services.team_sender = Some(args.name.clone());
     runtime_services.task_v2_manager = Some(task_v2_manager);
 
-    // The pane backends put the lead's chosen sub-agent type on this
-    // command line, but this loop builds no role prompt from it (the engine
-    // below runs the default prompt). Say so, instead of letting the flag's
-    // help promise a type that is never applied.
-    if args.agent_type != "team" {
-        eprintln!(
-            "warning: --agent-type '{}' is accepted but not applied — a pane-backed teammate runs the default prompt",
-            args.agent_type
-        );
-    }
+    let role_append = teammate_role_append(&args.agent_type)?;
 
     let trust_mode = args.trust_mode;
     let engine_config = headless_engine_config(
@@ -6990,7 +7016,7 @@ pub(crate) async fn run_team_teammate(config: &Config, args: TeamTeammateArgs) -
             trust_mode,
             max_subagents: config.max_subagents(),
             override_system_prompt: None,
-            append_system_prompts: vec![],
+            append_system_prompts: role_append,
             cache_breaker: None,
             allowed_tools: allowed_tools.clone(),
             team_context: Some(team_context),
@@ -7627,6 +7653,46 @@ mod terminal_mode_tests {
         assert_eq!(args.agent_type, "general");
         assert_eq!(args.permission_mode, "auto");
         assert_eq!(args.allowed_tools.as_deref(), Some("Read,Write"));
+    }
+
+    /// `team` is the pane teammate's default posture: the base prompt is
+    /// its prompt, with nothing appended.
+    #[test]
+    fn teammate_role_append_is_empty_for_the_default_team_type() {
+        let sources = teammate_role_append("team").expect("team resolves");
+        assert!(sources.is_empty());
+    }
+
+    /// A pane teammate of another type runs the role prompt the in-process
+    /// and external-provider paths give that type, appended after the base
+    /// prompt. It used to run the default prompt with no role at all.
+    #[test]
+    fn teammate_role_append_appends_the_role_prompt_for_a_typed_teammate() {
+        use crate::prompts::PromptAppendSource;
+        use codesmith_agent_runtime::subagent::SubAgentType;
+
+        let sources = teammate_role_append("reviewer").expect("reviewer resolves");
+        assert!(
+            matches!(
+                sources.as_slice(),
+                [PromptAppendSource::Inline { name, content }]
+                    if name == "team-teammate-role:review"
+                        && *content == SubAgentType::Review.system_prompt()
+            ),
+            "unexpected sources: {sources:?}"
+        );
+    }
+
+    /// Unknown types fail loud rather than falling back to `team`, as they
+    /// do at the lead's spawn.
+    #[test]
+    fn teammate_role_append_rejects_an_unknown_type() {
+        let err = teammate_role_append("auditor")
+            .expect_err("an unknown type must not fall back to team");
+        assert!(
+            err.to_string().contains("unknown --agent-type 'auditor'"),
+            "unexpected error: {err:#}"
+        );
     }
 
     #[test]

@@ -42,6 +42,11 @@
 `build_subagent_system_prompt` 构建）。提示词前缀在子代理启动时自动加载；父代理的
 任务分配提示词会成为第一轮的用户消息。
 
+lead 用 tmux / iTerm2 面板启动的队友以无头主代理身份运行
+（`codesmith team-teammate --agent-type <角色>`），因此它保留完整的基础提示词（含团队工具
+说明），角色提示词（`SubAgentType::system_prompt()`）追加在其后。默认的 `team` 不追加任何
+内容。跟随角色的只有提示词：工具面仍是无头工具集，仅受 `--allowed-tools` 收窄。
+
 ## 只读角色与 Plan 模式
 
 `explore` 是**强制**只读，而不只是提示词那样写：子代理的工具列表会与其自身注册表中
