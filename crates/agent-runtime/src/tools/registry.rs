@@ -722,6 +722,10 @@ impl ToolDispatcher for ToolRegistry {
         Some(spec.approval_requirement_for_input(input, self.context()))
     }
 
+    fn auto_approve(&self) -> bool {
+        self.context().auto_approve
+    }
+
     fn escaped_path_for(&self, name: &str, input: &Value) -> Option<PathBuf> {
         self.get(name)?
             .escaped_path_for_input(input, self.context())

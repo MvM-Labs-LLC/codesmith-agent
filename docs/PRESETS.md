@@ -224,6 +224,13 @@ You can override approval behavior at runtime:
 
 - `suggest` (default): uses the per-mode rules above.
 - `auto`: auto-approves all tools (similar to YOLO approval behavior, but without forcing YOLO mode).
+  It does not turn the sandbox off. A command the sandbox refuses comes back
+  for one decision: a catastrophic command (`rm -rf /`, a fork bomb, shell
+  `eval`, pipe-to-shell) is refused outright and never re-run, and any other
+  command is re-run with a wider sandbox only with the trust / YOLO opt-in —
+  otherwise the refusal stands and the model reads it. The check is reactive:
+  a dangerous command the sandbox does *not* refuse still runs unreviewed,
+  because under `auto` the shell tools skip their own dangerous-command block.
 - `never`: blocks any tool that isn't considered safe/read-only.
 
 ## Status Line Behavior

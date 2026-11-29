@@ -25,8 +25,28 @@
 //! approval path) and `run_inner` (the intent-summary lift before the content
 //! blocks are moved into `tool_uses`).
 //!
+//! The same channel answers one more question. A call that ran and came
+//! back sandbox-denied while the turn auto-approves is handed to the host by
+//! [`HostAgentExecutor::request_elevation`]: `Event::ElevationRequired` is
+//! emitted and the call parks until the host answers — a denial leaves it
+//! refused, `RetryWithPolicy` re-dispatches it through the same override
+//! wire-in. In any other posture a sandbox denial is simply the tool's
+//! result: the user approved the run, the sandbox refused part of it, the
+//! model reads the refusal.
+//!
 //! ## Known gaps in approval (by design)
 //!
+//! - **the elevation gate is serial-only and one-shot** — a denied member of
+//!   a concurrent batch keeps its own result (the re-dispatch needs a
+//!   sequential dispatch, the same limit an approved escalation has there),
+//!   and an elevated retry's result is final: it is not examined for a
+//!   second denial, so a host that keeps answering cannot loop the question.
+//!   Which calls reach the gate is the sandbox's decision: a catastrophic
+//!   command the sandbox does *not* refuse never gets there, so the hosts'
+//!   catastrophic-command strip only ever sees a command that already failed
+//!   under the sandbox. Network-policy refusals from `fetch_url` /
+//!   `web_run` do not reach it either — they carry no denial flag, and a
+//!   wider *sandbox* policy would not change the network decider's answer.
 //! - **path grants live for the process, not the session** — approving an
 //!   out-of-workspace path (`Event::PathAccessRequired`) calls
 //!   `ToolDispatcher::grant_external_path`, which appends to the shared live
@@ -206,6 +226,62 @@ pub(crate) fn approval_intent_summary(content: &[ContentBlock]) -> Option<String
         summary.push_str("...");
     }
     Some(summary)
+}
+
+/// A finished call the sandbox denied, read off the tool's own result.
+struct SandboxDenial {
+    /// The tool's denial line — the first paragraph of its output, where the
+    /// shell tools put the hint that names the remedy.
+    reason: String,
+    blocked_network: bool,
+    blocked_write: bool,
+}
+
+/// Cap on the denial line carried on the event, so a tool that prints its
+/// whole log ahead of any hint cannot flood the host's prompt.
+const DENIAL_REASON_MAX_CHARS: usize = 300;
+
+/// Whether `result` is a call the sandbox denied. The shell family flags that
+/// itself — `sandbox_denied` in the result metadata, set from the sandbox
+/// manager's or the backend's denial classification — and the claim verifier
+/// reads the same key. No other tool sets it.
+fn sandbox_denial(result: &codesmith_tools::ToolResult) -> Option<SandboxDenial> {
+    let metadata = result.metadata.as_ref()?;
+    if !metadata.get("sandbox_denied")?.as_bool()? {
+        return None;
+    }
+    let blocked_network = metadata
+        .get("sandbox_network_restricted")
+        .and_then(serde_json::Value::as_bool)
+        .unwrap_or(false);
+    let line = result
+        .content
+        .split("\n\n")
+        .next()
+        .unwrap_or_default()
+        .trim();
+    let reason = if line.is_empty() {
+        "the sandbox denied the operation".to_string()
+    } else {
+        line.chars().take(DENIAL_REASON_MAX_CHARS).collect()
+    };
+    Some(SandboxDenial {
+        reason,
+        blocked_network,
+        // The sandbox reports a denial as one kind; the only split the tools
+        // make is the network-restriction flag above, so everything else is
+        // reported as a blocked write — the write outside its writable roots
+        // that `ReadOnly` / `WorkspaceWrite` deny, which is what remains.
+        blocked_write: !blocked_network,
+    })
+}
+
+/// The model-facing refusal of a sandbox-denied call the host did not widen.
+fn elevation_refused(tool_name: &str, denial_reason: &str) -> codesmith_tools::ToolError {
+    codesmith_tools::ToolError::permission_denied(format!(
+        "Tool '{tool_name}' denied — the sandbox blocked the call and it was not retried \
+         with a wider sandbox. {denial_reason}"
+    ))
 }
 
 impl HostAgentExecutor {
@@ -434,6 +510,109 @@ impl HostAgentExecutor {
     fn grant_escaped_path(&self, escaped: Option<&PathBuf>) {
         if let (Some(dispatcher), Some(path)) = (self.tool_dispatcher.as_ref(), escaped) {
             dispatcher.grant_external_path(path.clone());
+        }
+    }
+
+    /// The post-run sandbox gate (seam 3, serial arm only). A call that came
+    /// back sandbox-denied while the turn auto-approves
+    /// ([`ToolDispatcher::auto_approve`]) is handed to the host:
+    /// [`Event::ElevationRequired`] is emitted and the call parks on the
+    /// approval channel until the host answers — `deny_tool_call` leaves it
+    /// refused with a `permission_denied` error, `retry_tool_with_policy`
+    /// re-dispatches it through the dispatcher's override wire-in with the
+    /// host's policy (the one place a wider policy can take effect).
+    ///
+    /// Every other result is returned unchanged: a call the sandbox did not
+    /// deny, or any posture but auto-approve, keeps the tool's own result —
+    /// the manual-approval path, where the user already approved the run and
+    /// the model reads the sandbox's refusal.
+    ///
+    /// Fail-closed on every edge: no approval channel attached (embeds,
+    /// tests) means nobody could answer, so the denial stands; a closed event
+    /// channel or a cancellation during the wait ends the call refused, never
+    /// run. An answer that names no wider policy (`Approved`) refuses the
+    /// call too — there is nothing to widen with.
+    pub(crate) async fn request_elevation(
+        &self,
+        tool_id: &str,
+        name: &str,
+        input: &serde_json::Value,
+        result: Result<codesmith_tools::ToolResult, codesmith_tools::ToolError>,
+    ) -> Result<codesmith_tools::ToolResult, codesmith_tools::ToolError> {
+        if !self
+            .tool_dispatcher
+            .as_ref()
+            .is_some_and(|dispatcher| dispatcher.auto_approve())
+        {
+            return result;
+        }
+        let denial = match &result {
+            Ok(denied) => sandbox_denial(denied),
+            Err(_) => None,
+        };
+        let Some(denial) = denial else {
+            return result;
+        };
+        let Some(router) = &self.approval else {
+            return result;
+        };
+        if let Some(tx) = &self.event_tx
+            && tx
+                .send(Event::ElevationRequired {
+                    tool_id: tool_id.to_string(),
+                    tool_name: name.to_string(),
+                    command: input
+                        .get("command")
+                        .and_then(serde_json::Value::as_str)
+                        .map(str::to_string),
+                    denial_reason: denial.reason.clone(),
+                    blocked_network: denial.blocked_network,
+                    blocked_write: denial.blocked_write,
+                })
+                .await
+                .is_err()
+        {
+            tracing::warn!(
+                target: "codesmith_agent_runtime::engine",
+                "sandbox denial of '{name}' could not be reported (UI event channel closed); \
+                 the call stays denied"
+            );
+            return Err(elevation_refused(name, &denial.reason));
+        }
+        // The same wait the approval gate runs: matched by wire tool id, so a
+        // decision addressed to another waiter is parked for it, and a
+        // cancelled turn breaks out instead of waiting forever.
+        let decision = router
+            .wait(tool_id, self.cancel_token.as_ref())
+            .await
+            .map_err(|err| match err {
+                ApprovalWaitError::Cancelled => {
+                    "Request cancelled while awaiting approval".to_string()
+                }
+                ApprovalWaitError::Closed => "Approval channel closed".to_string(),
+            })
+            .map_err(codesmith_tools::ToolError::permission_denied)?;
+        match decision {
+            ApprovalDecision::RetryWithPolicy { policy, .. } => {
+                let Some(dispatcher) = self.tool_dispatcher.as_ref() else {
+                    return Err(elevation_refused(name, &denial.reason));
+                };
+                // Final: the retried result is not examined again (see the
+                // module docs).
+                match serde_json::to_value(policy) {
+                    Ok(override_value) => {
+                        dispatcher
+                            .execute(name, input.clone(), Some(override_value))
+                            .await
+                    }
+                    Err(err) => Err(codesmith_tools::ToolError::execution_failed(format!(
+                        "sandbox override serialization failed: {err}"
+                    ))),
+                }
+            }
+            ApprovalDecision::Denied { .. } | ApprovalDecision::Approved { .. } => {
+                Err(elevation_refused(name, &denial.reason))
+            }
         }
     }
 }

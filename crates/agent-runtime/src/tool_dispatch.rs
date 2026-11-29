@@ -104,6 +104,17 @@ pub trait ToolDispatcher: Send + Sync {
     /// registered.
     fn approval_requirement_for(&self, name: &str, input: &Value) -> Option<ApprovalRequirement>;
 
+    /// Whether this turn auto-approves tool calls — the session's auto /
+    /// YOLO / coordinator posture, the same flag the shell tools read to
+    /// skip their safety block. The engine consults it for one decision
+    /// only: a call that came back sandbox-denied is handed to the host
+    /// (`Event::ElevationRequired`) under auto-approve and stays the tool's
+    /// own result in every other posture. The default is `false`, so a
+    /// dispatcher that does not say so never raises that question.
+    fn auto_approve(&self) -> bool {
+        false
+    }
+
     /// Out-of-workspace, untrusted path this input names — the subject of the
     /// path-access question the host may ask, and the path the engine grants
     /// once the user allows it. `None` when the tool targets no path or the

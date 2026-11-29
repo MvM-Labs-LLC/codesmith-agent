@@ -55,6 +55,16 @@ The prompt entry points are:
   turn. It is not one-shot; the session stays open for follow-ups.
 - `codesmith exec "<prompt>"` — the non-interactive one-shot form.
 
+`--auto` (and `approval_policy = "auto"`) auto-approves tool calls; it does
+not turn the sandbox off. A command the sandbox refuses comes back for one
+decision: a catastrophic command (`rm -rf /`, a fork bomb, shell `eval`,
+pipe-to-shell) is refused outright and never re-run, and any other command is
+re-run with a wider sandbox only with the trust / YOLO opt-in — otherwise the
+refusal stands and the model reads it. The check is reactive: a dangerous
+command the sandbox does *not* refuse still runs unreviewed, because under
+auto-approve the shell tools skip their own dangerous-command block. The
+approval modes are in [PRESETS.md](PRESETS.md#approval-mode).
+
 `codesmith config get|set|unset|list|path` read and edit the config file
 itself. `set` and `unset` take the keys `config list` names; a key with no
 handler is refused with a pointer to edit the file directly — it used to

@@ -52,6 +52,14 @@ prompt 的入口有两个：
   会话会保持打开以便继续对话。
 - `codesmith exec "<prompt>"` —— 非交互的一次性形式。
 
+`--auto`（以及 `approval_policy = "auto"`）自动批准工具调用，但不会关闭沙箱。
+被沙箱拒绝的命令会交回来做一次决定：灾难性命令（`rm -rf /`、fork bomb、
+shell `eval`、管道接 shell）直接拒绝、绝不重跑；其它命令只有在 trust / YOLO
+的显式选择下才会用更宽的沙箱重跑——否则拒绝维持原样，模型读到的就是这次拒绝。
+这道检查是被动的：沙箱**没有**拒绝的危险命令仍会不经审查地运行，因为自动批准下
+shell 工具会跳过自己的危险命令拦截。审批模式见
+[PRESETS.md](PRESETS.md#approval-mode)。
+
 `codesmith config get|set|unset|list|path` 读取和编辑配置文件本身。`set` / `unset`
 只接受 `config list` 列出的键；没有对应处理逻辑的键会被拒绝并提示直接编辑配置文件——
 此前会回答 `set <key>` 并存下一个谁也不读的值。

@@ -32,6 +32,11 @@
 //!   targets. A reader with no path information (`grep_files` over a tree) and
 //!   a writer never share a batch, so the guarantee holds by refusing to
 //!   guess rather than by resolving paths at dispatch time.
+//! - The **serial** arm ends in the post-run sandbox gate
+//!   (`request_elevation`): a plain run that came back sandbox-denied while
+//!   the turn auto-approves is handed to the host before its result is
+//!   recorded. **Known limitation**: a denied member of a `Parallel` batch
+//!   keeps its own result — the re-dispatch needs a sequential dispatch.
 
 use std::collections::HashMap;
 use std::future::Future;
@@ -961,7 +966,7 @@ impl HostAgentExecutor {
                                             .await
                                         }
                                     };
-                                    match approval {
+                                    let run = match approval {
                                         Ok(elevation) => {
                                             if let (Some(policy), Some(dispatcher)) =
                                                 (&elevation, self.tool_dispatcher.as_ref())
@@ -972,8 +977,10 @@ impl HostAgentExecutor {
                                                 // wire-in — the single path that
                                                 // can apply a wider policy (the
                                                 // registry rejects non-widening
-                                                // overrides there).
-                                                match serde_json::to_value(policy) {
+                                                // overrides there). Final: the
+                                                // escalated run is not asked
+                                                // about again below.
+                                                return match serde_json::to_value(policy) {
                                                     Ok(override_value) => {
                                                         dispatcher
                                                             .execute(
@@ -988,7 +995,7 @@ impl HostAgentExecutor {
                                                             "sandbox override serialization failed: {err}"
                                                         )))
                                                     }
-                                                }
+                                                };
                                             } else {
                                                 // Plain approval (or an elevation
                                                 // with no dispatcher attached —
@@ -1049,7 +1056,18 @@ impl HostAgentExecutor {
                                             // continues).
                                             Err(ToolError::permission_denied(denial))
                                         }
-                                    }
+                                    };
+                                    // A plain run the sandbox refused: under
+                                    // auto-approve the host decides whether the
+                                    // call is widened and re-run; anywhere else
+                                    // this returns the result unchanged.
+                                    self.request_elevation(
+                                        &plan.id,
+                                        &plan.name,
+                                        &run_input_terminal,
+                                        run,
+                                    )
+                                    .await
                                 }
                                 None => {
                                     // No tool registered — the owned

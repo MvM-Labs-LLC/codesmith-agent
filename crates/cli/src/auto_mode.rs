@@ -1,23 +1,38 @@
-//! Auto-mode permission strip/restore.
+//! Auto-mode decision for a tool call the sandbox already refused.
 //!
 //! Mirrors Claude Code's `stripDangerousPermissionsForAutoMode` /
 //! `restoreDangerousPermissions` (see
-//! `analysis/05-differentiators-and-comparison.md` §4). When the user
-//! enters auto-accept mode — or YOLO, which implies it — catastrophic
-//! commands are *stripped* from the auto-elevate set: they are denied even
-//! though approval is auto-skipped, so the model can never auto-run
-//! `rm -rf /`, fork bombs, shell `eval`, or pipe-remote-content-to-shell.
+//! `analysis/05-differentiators-and-comparison.md` §4).
 //!
-//! The non-dangerous remainder may elevate to the active mode's baseline
-//! sandbox policy, and only when the caller explicitly permits elevation
-//! (trust mode / YOLO opt-in). Without that opt-in, auto-approve handles
-//! *approval* but does not bypass the *sandbox* — the sandbox is a hard
-//! boundary that approval-bypass never silently removes.
+//! It runs at exactly one place. A call that came back sandbox-denied while
+//! the session auto-approves (auto-accept mode, or YOLO, which implies it) is
+//! handed by the engine to the host as `Event::ElevationRequired`, and every
+//! host loop that answers approvals — the exec loop, a headless teammate, the
+//! runtime API, the REPL's turn pump and its unattended pump — runs
+//! [`decide_auto_elevation`] on it:
+//!
+//! 1. A catastrophic command is *stripped* from the auto-elevate set: it is
+//!    denied even though approval is auto-skipped, and never re-run with a
+//!    wider sandbox.
+//! 2. The non-dangerous remainder may elevate to the caller's baseline
+//!    sandbox policy, and only when the caller explicitly permits elevation
+//!    (trust mode / YOLO opt-in). Without that opt-in, auto-approve handles
+//!    *approval* but does not bypass the *sandbox* — the sandbox is a hard
+//!    boundary that approval-bypass never silently removes.
 //!
 //! This closes the security hole where `ApprovalMode::Auto` /
 //! `--auto-approve` silently re-ran sandbox-denied tools with
 //! `DangerFullAccess` (no sandbox at all), conflating approval-bypass with
 //! sandbox-bypass.
+//!
+//! What this does **not** do: the strip is reactive. It only ever sees a
+//! command that already failed under the sandbox. Under auto-approve the
+//! shell tools skip their own `SafetyLevel::Dangerous` block
+//! (`ToolContext::auto_approve`), so a dangerous command the sandbox does not
+//! refuse — a fork bomb, a shell `eval`, a pipe-to-shell the sandbox's
+//! network rules let through — runs with no review at all. The sandbox, not
+//! this module, is what stops those; this module only decides what happens
+//! next once the sandbox has said no.
 
 use crate::sandbox::SandboxPolicy;
 use codesmith_agent_runtime::command_safety::{self, SafetyLevel};
@@ -62,7 +77,9 @@ pub fn dangerous_command_reason(command: &str) -> Option<String> {
 #[derive(Debug)]
 pub enum AutoElevationDecision {
     /// Strip: the command is catastrophic and must be denied even in auto
-    /// mode. Carries the reason so the model sees *why* it was blocked.
+    /// mode. Carries the reason for the host to print. It does not reach the
+    /// model: `deny_tool_call` carries no reason, so the model's result is
+    /// the engine's refusal, which keeps the tool's own denial line instead.
     Deny { reason: String },
     /// Elevate to the caller-supplied baseline sandbox policy. The caller
     /// chooses this target (the active mode's baseline) and only receives

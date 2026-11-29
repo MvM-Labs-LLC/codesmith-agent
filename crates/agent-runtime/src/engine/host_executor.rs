@@ -73,7 +73,10 @@
 //!    `Event::ApprovalRequired` and blocks on the decision channel (denied ⇒
 //!    `permission_denied` error, tool skipped). Full semantics and the
 //!    by-design gap inventory live in the `engine/turn/approval.rs` module
-//!    docs.
+//!    docs. The same channel carries the post-run sandbox gate
+//!    (`request_elevation`): a call that came back sandbox-denied while the
+//!    turn auto-approves is handed to the host as `Event::ElevationRequired`
+//!    and either re-run with the host's policy or left refused.
 //! 6. **compaction** (`run_compaction`) —
 //!    keeps the transcript within the model's context window. At the top of
 //!    each step (after steer drain, before the LSP flush), the executor runs a
@@ -474,10 +477,12 @@
 //!   no-op), so the cap is a safety net the preflight path is more likely to
 //!   reach than this reactive path.
 //! - **opt-in `CapacityController` (Gate A) absorbed** ✅ — the off-by-default
-//!   soft controller (`run_capacity_pre_request_checkpoint` /
-//!   `run_capacity_post_tool_checkpoint` / `run_capacity_error_escalation_checkpoint`)
-//!   is absorbed: slice 33 §E added the probe + observe + decide + signal at
-//!   seam-1 (pre-request) / seam-4 (post-tool) / error-escalation, with the host
+//!   soft controller is absorbed through the executor's `capacity_gate`
+//!   probe: slice 33 §E wired its observe + decide + signal at seam-1
+//!   (pre-request, `observe_pre_turn`) / seam-4 (post-tool,
+//!   `observe_post_tool`) / error-escalation (`decide_error_escalation`) —
+//!   the retired engine's three `run_capacity_*_checkpoint` entry points are
+//!   gone — with the host
 //!   applying the intervention cascade post-`run` (where `&mut self.session` is
 //!   back in host hands); slices 3a/3b/3c §E moved each action's transcript
 //!   portion mid-loop — `VerifyAndReplan` (seam-4 reset to
@@ -9280,6 +9285,380 @@ mod tests {
             } => {
                 assert_eq!(content, "dispatched-via-wire-in");
                 assert_eq!(*is_error, Some(false));
+            }
+            other => panic!("expected ToolResult, got {other:?}"),
+        }
+    }
+
+    // === post-run sandbox gate (auto-approve) ==============================
+
+    /// A `ToolSpec` standing in for a shell tool whose run the sandbox
+    /// refused: the result shape `exec_shell` returns for a denied command —
+    /// `sandbox_denied` in the metadata, the hint as the first paragraph, the
+    /// raw failure after it.
+    struct SandboxDeniedSpec;
+
+    #[async_trait::async_trait]
+    impl ToolSpec for SandboxDeniedSpec {
+        fn name(&self) -> &str {
+            "exec_shell"
+        }
+        fn description(&self) -> &str {
+            "Runs a command the sandbox denies."
+        }
+        fn input_schema(&self) -> serde_json::Value {
+            serde_json::json!({
+                "type": "object",
+                "properties": { "command": { "type": "string" } }
+            })
+        }
+        fn capabilities(&self) -> Vec<ToolCapability> {
+            vec![ToolCapability::ExecutesCode]
+        }
+        async fn execute(
+            &self,
+            _input: serde_json::Value,
+            _context: &ToolContext,
+        ) -> Result<ToolResult, ToolError> {
+            Ok(ToolResult {
+                canonical: None,
+                content: "[sandbox: the code sandbox denied this operation — the block is \
+                          sandbox policy, not file permissions.]\n\nCommand failed (exit \
+                          code: Some(1))\n\nSTDERR:\nOperation not permitted"
+                    .to_string(),
+                success: false,
+                metadata: Some(serde_json::json!({ "sandbox_denied": true, "exit_code": 1 })),
+            })
+        }
+    }
+
+    fn sandbox_denied_tools() -> Arc<ToolSet> {
+        let mut registry = ToolRegistry::new(ToolContext::new(PathBuf::from("/tmp/ws")));
+        registry.register(Arc::new(SandboxDeniedSpec));
+        Arc::new(registry.to_framework_tool_set())
+    }
+
+    /// Dispatcher double for a turn's approval posture. `auto_approve` is what
+    /// [`ToolDispatcher::auto_approve`] answers, and the per-input approval
+    /// answer follows it the way the production registry's does: `Auto` under
+    /// auto-approve (the pre-run gate is skipped), `Required` otherwise (the
+    /// user approves the run first). `execute` records the `sandbox_override`
+    /// it was called with, so a test can prove whether an elevated re-run
+    /// happened and with which policy.
+    struct PostureDispatcher {
+        auto_approve: bool,
+        overrides: Arc<std::sync::Mutex<Vec<Option<serde_json::Value>>>>,
+    }
+
+    #[async_trait::async_trait]
+    impl ToolDispatcher for PostureDispatcher {
+        fn has_tool(&self, _name: &str) -> bool {
+            true
+        }
+        fn resolve(&self, requested: &str) -> Option<String> {
+            Some(requested.to_string())
+        }
+        fn metadata(&self, _name: &str) -> Option<crate::tool_dispatch::ToolMetadata> {
+            None
+        }
+        fn is_destructive(&self, _name: &str, _input: &serde_json::Value) -> bool {
+            false
+        }
+        fn is_interactive(&self, _name: &str, _input: &serde_json::Value) -> bool {
+            false
+        }
+        fn approval_requirement_for(
+            &self,
+            _name: &str,
+            _input: &serde_json::Value,
+        ) -> Option<ApprovalRequirement> {
+            Some(if self.auto_approve {
+                ApprovalRequirement::Auto
+            } else {
+                ApprovalRequirement::Required
+            })
+        }
+        fn escaped_path_for(
+            &self,
+            _name: &str,
+            _input: &serde_json::Value,
+        ) -> Option<std::path::PathBuf> {
+            None
+        }
+        fn grant_external_path(&self, _path: std::path::PathBuf) {}
+        fn validate_input(&self, _name: &str, _input: &serde_json::Value) -> Result<(), ToolError> {
+            Ok(())
+        }
+        fn to_api_tools(&self) -> Vec<crate::models::Tool> {
+            Vec::new()
+        }
+        fn to_api_tools_with_cache(&self, _enable_cache: bool) -> Vec<crate::models::Tool> {
+            Vec::new()
+        }
+        fn auto_approve(&self) -> bool {
+            self.auto_approve
+        }
+        async fn execute(
+            &self,
+            _name: &str,
+            _input: serde_json::Value,
+            sandbox_override: Option<serde_json::Value>,
+        ) -> Result<ToolResult, ToolError> {
+            self.overrides
+                .lock()
+                .expect("posture overrides poisoned")
+                .push(sandbox_override);
+            Ok(ToolResult::success("dispatched-via-wire-in"))
+        }
+        fn hook_host(&self) -> Option<Arc<dyn HookHost>> {
+            None
+        }
+    }
+
+    /// An executor over the sandbox-denied `exec_shell` double, with an event
+    /// channel, an approval channel and a dispatcher reporting `auto_approve`.
+    fn sandbox_denial_executor(
+        auto_approve: bool,
+        tx_event: mpsc::Sender<Event>,
+        rx_approval: Arc<crate::engine::approval::ApprovalRouter>,
+        overrides: &Arc<std::sync::Mutex<Vec<Option<serde_json::Value>>>>,
+    ) -> HostAgentExecutor {
+        let callback: Arc<dyn Callback> = Arc::new(codesmith_agent::callback::NoopCallback);
+        HostAgentExecutor::new(
+            Arc::new(MockLlm::new(vec![exec_call(), end_call()])),
+            sandbox_denied_tools(),
+            callback,
+            AgentExecutorConfig::default(),
+            Some(tx_event),
+            None,
+            None,
+            Some(rx_approval),
+            None,
+            None,
+            None,
+            None,
+            None,
+        )
+        .with_tool_dispatcher(Some(Arc::new(PostureDispatcher {
+            auto_approve,
+            overrides: Arc::clone(overrides),
+        })))
+    }
+
+    /// Whether an `ElevationRequired` is waiting on `rx_event`.
+    fn elevation_asked(rx_event: &mut mpsc::Receiver<Event>) -> bool {
+        let mut asked = false;
+        while let Ok(ev) = rx_event.try_recv() {
+            if matches!(ev, Event::ElevationRequired { .. }) {
+                asked = true;
+            }
+        }
+        asked
+    }
+
+    /// A call that came back sandbox-denied while the turn auto-approves is
+    /// handed to the host: `ElevationRequired` names the call and carries the
+    /// tool's own denial line, and the call parks until the host answers. A
+    /// `deny_tool_call` leaves it refused — an error result that keeps the
+    /// denial line for the model — and the turn goes on.
+    #[tokio::test]
+    async fn elevation_gate_under_auto_approve_asks_the_host_and_parks_on_a_denial() {
+        let mut sess = fresh_session();
+        let mut history = SessionChatHistory::new(&mut sess);
+        let (tx_event, mut rx_event) = mpsc::channel(256);
+        let (tx_approval, rx_approval) = approval_channel(); // nothing pushed yet
+        let overrides = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let executor = sandbox_denial_executor(true, tx_event, rx_approval, &overrides);
+
+        let mut run = Box::pin(executor.run(&mut history, "run ls".to_string()));
+        let ask = tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            loop {
+                tokio::select! {
+                    event = rx_event.recv() => {
+                        if let Some(Event::ElevationRequired {
+                            tool_id,
+                            tool_name,
+                            command,
+                            denial_reason,
+                            blocked_network,
+                            blocked_write,
+                        }) = event
+                        {
+                            break (
+                                tool_id,
+                                tool_name,
+                                command,
+                                denial_reason,
+                                blocked_network,
+                                blocked_write,
+                            );
+                        }
+                    }
+                    _ = &mut run => {
+                        panic!("the turn ended without asking the host about the sandbox denial")
+                    }
+                }
+            }
+        })
+        .await
+        .expect("ElevationRequired must be emitted");
+        assert_eq!(ask.0, "call_1", "the ask names the call it is about");
+        assert_eq!(ask.1, "exec_shell");
+        assert_eq!(
+            ask.2.as_deref(),
+            Some("ls"),
+            "the command is the call's own input"
+        );
+        assert!(
+            ask.3.starts_with("[sandbox: the code sandbox denied"),
+            "the tool's denial line rides along: {}",
+            ask.3
+        );
+        assert!(
+            !ask.3.contains("Command failed"),
+            "only the first paragraph: {}",
+            ask.3
+        );
+        assert!(!ask.4, "not flagged as a network restriction");
+        assert!(ask.5);
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(50), run.as_mut())
+                .await
+                .is_err(),
+            "the call waits for the host's decision"
+        );
+
+        tx_approval
+            .send(ApprovalDecision::Denied {
+                id: "call_1".to_string(),
+            })
+            .await
+            .unwrap();
+        let reason = run.await.expect("run");
+        assert_eq!(reason, StopReason::NoToolCalls, "the turn continues");
+        assert!(
+            overrides.lock().expect("overrides poisoned").is_empty(),
+            "a denial re-runs nothing"
+        );
+        match &sess.messages[2].content[0] {
+            ContentBlock::ToolResult {
+                content, is_error, ..
+            } => {
+                assert_eq!(*is_error, Some(true));
+                assert!(content.contains("denied"), "a refusal: {content}");
+                assert!(
+                    content.contains("the code sandbox denied this operation"),
+                    "the tool's own denial line is kept for the model: {content}"
+                );
+                assert!(
+                    !content.contains("Operation not permitted"),
+                    "the refused run's raw output is not the result: {content}"
+                );
+            }
+            other => panic!("expected ToolResult, got {other:?}"),
+        }
+    }
+
+    /// A host that answers `retry_tool_with_policy` gets the call re-run
+    /// through the dispatcher's override wire-in, carrying exactly that
+    /// policy — the only path a wider sandbox can take effect.
+    #[tokio::test]
+    async fn elevation_gate_under_auto_approve_re_runs_through_the_override_wire_in() {
+        let mut sess = fresh_session();
+        let mut history = SessionChatHistory::new(&mut sess);
+        let (tx_event, mut rx_event) = mpsc::channel(256);
+        let (tx_approval, rx_approval) = approval_channel();
+        tx_approval
+            .send(ApprovalDecision::RetryWithPolicy {
+                id: "call_1".to_string(),
+                policy: codesmith_sandbox::runtime::SandboxPolicy::DangerFullAccess,
+            })
+            .await
+            .unwrap();
+        let overrides = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let executor = sandbox_denial_executor(true, tx_event, rx_approval, &overrides);
+
+        let reason = tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            executor.run(&mut history, "run ls".to_string()),
+        )
+        .await
+        .expect("an answered ask must not park the turn (no hang)")
+        .expect("run");
+        assert_eq!(reason, StopReason::NoToolCalls);
+        assert!(
+            elevation_asked(&mut rx_event),
+            "the re-run follows the host's answer to the ask"
+        );
+        let recorded = overrides.lock().expect("overrides poisoned").clone();
+        assert_eq!(
+            recorded.len(),
+            1,
+            "the elevated retry goes through the override wire-in exactly once"
+        );
+        let expected =
+            serde_json::to_value(codesmith_sandbox::runtime::SandboxPolicy::DangerFullAccess)
+                .expect("serialize the host's policy");
+        assert_eq!(recorded[0], Some(expected));
+        match &sess.messages[2].content[0] {
+            ContentBlock::ToolResult {
+                content, is_error, ..
+            } => {
+                assert_eq!(
+                    content, "dispatched-via-wire-in",
+                    "the re-run is the result"
+                );
+                assert_eq!(*is_error, Some(false));
+            }
+            other => panic!("expected ToolResult, got {other:?}"),
+        }
+    }
+
+    /// Outside auto-approve the gate never opens: the user approved the run,
+    /// the sandbox refused part of it, and the model reads the tool's own
+    /// result — no event, no wait, nothing re-run. A 2 s timeout guards the
+    /// wait: the only decision on the channel is the run's approval.
+    #[tokio::test]
+    async fn elevation_gate_outside_auto_approve_is_just_the_tool_result() {
+        let mut sess = fresh_session();
+        let mut history = SessionChatHistory::new(&mut sess);
+        let (tx_event, mut rx_event) = mpsc::channel(256);
+        let (tx_approval, rx_approval) = approval_channel();
+        tx_approval
+            .send(ApprovalDecision::Approved {
+                id: "call_1".to_string(),
+            })
+            .await
+            .unwrap();
+        let overrides = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let executor = sandbox_denial_executor(false, tx_event, rx_approval, &overrides);
+
+        let reason = tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            executor.run(&mut history, "run ls".to_string()),
+        )
+        .await
+        .expect("a turn that does not auto-approve must not park on the host (no hang)")
+        .expect("run");
+        assert_eq!(reason, StopReason::NoToolCalls);
+        assert!(
+            !elevation_asked(&mut rx_event),
+            "no ElevationRequired outside auto-approve"
+        );
+        assert!(overrides.lock().expect("overrides poisoned").is_empty());
+        match &sess.messages[2].content[0] {
+            ContentBlock::ToolResult {
+                content, is_error, ..
+            } => {
+                assert!(
+                    content.starts_with("[sandbox: the code sandbox denied"),
+                    "the tool's own result is the result: {content}"
+                );
+                assert!(
+                    content.contains("Operation not permitted"),
+                    "nothing is replaced or reworded: {content}"
+                );
+                assert_eq!(*is_error, Some(true));
             }
             other => panic!("expected ToolResult, got {other:?}"),
         }
