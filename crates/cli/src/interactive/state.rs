@@ -603,6 +603,29 @@ impl ReplState {
                 context,
             );
         }
+        // Last, so the op states the finished switch. The engine learns a
+        // posture from an `Op::SendMessage` or from this statement, and the
+        // switches that are not slash commands all land here: a `Shift+Tab`
+        // at the prompt (applied when `readline` returns, which an empty
+        // line, a Ctrl+C or an action key does without sending a message),
+        // the mid-turn ring, the model-driven plan follow and the approval
+        // gate's `[o]`. A turn the engine synthesized while idle used to run
+        // under the mode before the switch. No-op without an engine.
+        crate::interactive::commands::sync_engine_posture(self);
+    }
+
+    /// Set the approval posture outside a mode switch. The approval gate's
+    /// `[o]` answer needs it inside a session that already is Yolo, where
+    /// [`Self::set_mode`] no-ops and `/config approval_mode suggest` had
+    /// re-armed the gate: the posture moved, so the engine is told the way a
+    /// mode switch tells it. The posture that is already current sends
+    /// nothing.
+    pub fn set_approval_mode(&mut self, mode: ApprovalMode) {
+        if self.approval_mode == mode {
+            return;
+        }
+        self.approval_mode = mode;
+        crate::interactive::commands::sync_engine_posture(self);
     }
 
     /// Base [`HookContext`] for REPL-emitted hook events — the mirror of the
@@ -769,14 +792,11 @@ impl ReplState {
             return; // unknown selections already warned in apply_config_preset
         };
         let definition = &loaded.definition;
-        if let Some(app_mode) = &definition.app_mode {
-            self.set_mode(AppMode::from_setting(app_mode).unwrap_or_else(|| {
-                crate::logging::warn(format!(
-                    "preset {name:?} has unknown app_mode {app_mode:?}; staying on agent"
-                ));
-                AppMode::Agent
-            }));
-        }
+        // The tool lists first and the mode last: `set_mode` states the
+        // posture to the engine as it switches, and `/preset` states it again
+        // once the command returns. The two are separate queued tasks, so the
+        // engine adopts whichever lands last — they have to agree, which
+        // needs the lists in place before the mode moves.
         match &definition.tools {
             Some(tools) => {
                 if let Some(include) = &tools.include
@@ -799,6 +819,14 @@ impl ReplState {
                 self.active_allowed_tools = None;
                 self.active_blocked_tools = None;
             }
+        }
+        if let Some(app_mode) = &definition.app_mode {
+            self.set_mode(AppMode::from_setting(app_mode).unwrap_or_else(|| {
+                crate::logging::warn(format!(
+                    "preset {name:?} has unknown app_mode {app_mode:?}; staying on agent"
+                ));
+                AppMode::Agent
+            }));
         }
         self.active_preset = Some(loaded.name.clone());
     }
@@ -1512,7 +1540,7 @@ mod restore_tests {
 mod agent_count_tests {
     use super::*;
 
-    fn options() -> crate::app_state::InteractiveOptions {
+    pub(super) fn options() -> crate::app_state::InteractiveOptions {
         crate::app_state::InteractiveOptions {
             load_project_presets: false,
             model: "test-model".to_string(),
@@ -1616,7 +1644,128 @@ mod agent_count_tests {
         assert_eq!(
             state.running_agent_count(),
             2,
-            "a running child counts without a progress event"
+            "a second running child counts without a progress event"
         );
+    }
+}
+
+/// A posture switch reaches the engine with no turn to carry it. Only the
+/// slash commands stated it (`commands::sync_engine_posture` from `dispatch`),
+/// so a switch that landed by key, by the model's plan follow or at the
+/// approval gate waited for the next real message — and a turn the engine
+/// synthesized meanwhile ran under the posture before the switch.
+#[cfg(test)]
+mod posture_sync_tests {
+    // The env lock spans the async body by the same convention as
+    // `restore_tests` above.
+    #![allow(clippy::await_holding_lock)]
+
+    use super::*;
+    use crate::core::engine::{MockEngineHandle, mock_engine_handle};
+
+    /// A REPL state on a mock engine: what a switch states to the engine is
+    /// what arrives on the mock's op channel.
+    fn state_on_mock_engine() -> (ReplState, MockEngineHandle) {
+        let mock = mock_engine_handle();
+        let mut state = ReplState::new(
+            super::agent_count_tests::options(),
+            &crate::config::Config::default(),
+        );
+        state.engine = Some(mock.handle.clone());
+        (state, mock)
+    }
+
+    /// The posture the next op on the engine's channel states — `None` when
+    /// nothing, or anything else, arrived.
+    async fn stated_posture(
+        mock: &mut MockEngineHandle,
+    ) -> Option<codesmith_agent_runtime::ops::TurnPosture> {
+        let received =
+            tokio::time::timeout(std::time::Duration::from_secs(2), mock.rx_op.recv()).await;
+        let Ok(Some(Op::ChangeMode { posture })) = received else {
+            eprintln!("no posture op reached the engine: {received:?}");
+            return None;
+        };
+        Some(posture)
+    }
+
+    /// A mode switch is stated to the engine even when no turn follows it —
+    /// with the posture after the switch, and the `Shift+Tab` ring
+    /// (`cycle_mode`) through the same door.
+    #[tokio::test]
+    async fn a_mode_switch_is_stated_to_the_engine_without_a_turn() {
+        let _lock = codesmith_agent_runtime::test_support::lock_test_env();
+        let (mut state, mut mock) = state_on_mock_engine();
+        assert_eq!(state.mode, AppMode::Agent);
+
+        state.set_mode(AppMode::Yolo);
+        let posture = stated_posture(&mut mock)
+            .await
+            .expect("the switch reached the engine");
+        assert_eq!(posture.mode, AppMode::Yolo);
+        assert!(posture.allow_shell && posture.trust_mode && posture.auto_approve);
+
+        state.cycle_mode();
+        let posture = stated_posture(&mut mock)
+            .await
+            .expect("the ring reached the engine");
+        assert_eq!(posture.mode, state.mode);
+        assert_ne!(posture.mode, AppMode::Yolo, "the ring left yolo");
+        assert!(!posture.trust_mode && !posture.auto_approve);
+    }
+
+    /// The approval gate's `[o]` answer inside a session that already is
+    /// Yolo: `set_mode` no-ops there, so the re-armed posture moves through
+    /// `set_approval_mode` — and that is the statement the engine needs.
+    #[tokio::test]
+    async fn re_armed_auto_approve_inside_yolo_is_stated_to_the_engine() {
+        let _lock = codesmith_agent_runtime::test_support::lock_test_env();
+        let (mut state, mut mock) = state_on_mock_engine();
+        state.set_mode(AppMode::Yolo);
+        stated_posture(&mut mock)
+            .await
+            .expect("the switch reached the engine");
+
+        // `/config approval_mode suggest` re-armed the gate inside Yolo.
+        state.approval_mode = ApprovalMode::Suggest;
+        state.set_approval_mode(ApprovalMode::Auto);
+        let posture = stated_posture(&mut mock)
+            .await
+            .expect("the re-armed posture reached the engine");
+        assert_eq!(posture.mode, AppMode::Yolo);
+        assert!(posture.auto_approve);
+        assert_eq!(posture.approval_mode, ApprovalMode::Auto);
+    }
+
+    /// `/preset plan` from tier `simple`: the mode switch inside the preset
+    /// applier and the command's own statement are separate queued tasks and
+    /// the engine adopts whichever lands last, so they have to agree — the
+    /// op `set_mode` sends already carries the preset's tool lists, not the
+    /// tier before.
+    #[tokio::test]
+    async fn a_preset_switch_states_its_mode_with_its_tool_lists() {
+        let _lock = codesmith_agent_runtime::test_support::lock_test_env();
+        let tmp = tempfile::TempDir::new().unwrap();
+        let _home = codesmith_agent_runtime::test_support::EnvVarGuard::set(
+            "CODESMITH_HOME",
+            tmp.path().join("home"),
+        );
+        let (mut state, mut mock) = state_on_mock_engine();
+        state.apply_preset_at_startup("simple");
+        assert!(
+            state.active_allowed_tools.is_some(),
+            "the minimal tier narrows the tools"
+        );
+
+        state.apply_preset_at_startup("plan");
+        let posture = stated_posture(&mut mock)
+            .await
+            .expect("the preset's mode switch reached the engine");
+        assert_eq!(posture.mode, AppMode::Plan);
+        assert_eq!(
+            posture.allowed_tools, None,
+            "the tier before no longer narrows the tools"
+        );
+        assert!(posture.blocked_tools.is_empty());
     }
 }

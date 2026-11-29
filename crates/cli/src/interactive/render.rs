@@ -2077,12 +2077,14 @@ async fn handle_approval(
         ApprovalAnswer::Yolo => {
             // `/yolo` spelled from the gate: the mode switch turns on shell +
             // trust + auto-approve, and every later gate this session is then
-            // answered by the `ApprovalMode::Auto` checks above. The mode
-            // field is set directly too because `set_mode` no-ops when the
-            // mode is already Yolo — `/config approval_mode suggest` can
-            // re-arm prompts inside it.
+            // answered by the `ApprovalMode::Auto` checks above. The approval
+            // posture is set again because `set_mode` no-ops when the mode is
+            // already Yolo — `/config approval_mode suggest` can re-arm
+            // prompts inside it. Each of the two states the posture to the
+            // engine, so a turn it synthesizes once this one ends runs under
+            // the switch.
             state.set_mode(crate::app_state::AppMode::Yolo);
-            state.approval_mode = ApprovalMode::Auto;
+            state.set_approval_mode(ApprovalMode::Auto);
             log_approval(
                 state,
                 &id,
@@ -4209,6 +4211,32 @@ mod tests {
         state.queued_messages = vec!["later".to_string()];
         handle_turn_key(&mut state, &mut view, TurnKey::Esc, &engine).await;
         assert_eq!(state.queued_messages, vec!["later".to_string()]);
+    }
+
+    /// `Shift+Tab` mid-turn switches the mode for the next turn and tells the
+    /// engine now: the running turn keeps its own posture, and a turn the
+    /// engine synthesizes after it — before the user's next message — must
+    /// find the switch recorded. Only the slash commands used to state it.
+    #[tokio::test]
+    async fn shift_tab_mid_turn_states_the_new_mode_to_the_engine() {
+        let _lock = codesmith_agent_runtime::test_support::lock_test_env();
+        let mut mock = crate::core::engine::mock_engine_handle();
+        let mut state = test_repl_state();
+        state.engine = Some(mock.handle.clone());
+        let mode_before = state.mode;
+        let mut view = TurnView::new();
+
+        handle_turn_key(&mut state, &mut view, TurnKey::CycleMode, &mock.handle).await;
+
+        assert_ne!(state.mode, mode_before, "the ring advanced");
+        let received = tokio::time::timeout(Duration::from_secs(2), mock.rx_op.recv()).await;
+        let Ok(Some(Op::ChangeMode { posture })) = received else {
+            panic!("the switch never reached the engine as a ChangeMode: {received:?}");
+        };
+        assert_eq!(
+            posture.mode, state.mode,
+            "the engine is told the mode it runs under next"
+        );
     }
 
     /// The approval gate's pre-prompt paths: auto mode approves, session
