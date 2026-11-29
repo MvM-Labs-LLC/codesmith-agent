@@ -262,6 +262,16 @@ Semantics shared by every backend:
   `--read-only` (the container fs stays ephemeral). Host file tools and
   the container agree because every mount uses the same path on both
   sides.
+- **A protected file on a case-insensitive host is refused, not promised.**
+  The read-only re-mount of a protected control-plane file (`AGENTS.md`,
+  …) protects one exact spelling of its name. On a filesystem that folds
+  case — the APFS, NTFS and exFAT defaults, so macOS out of the box —
+  `agents.md` reaches the same host file through the writable workspace
+  mount. The container family (`docker`, `gvisor`, `firecracker`) and
+  `gondolin` probe the host filesystem and refuse such a `workspace-write`
+  run with `SANDBOX_UNAVAILABLE` before anything starts, instead of
+  reporting a protection the mounts do not deliver. The alternatives the
+  refusal names: the local sandbox backend, or a case-sensitive volume.
 - **Background tasks join the normal machinery.** The container backends
   implement the sandbox task plane: task ids, `exec_shell_wait` polling,
   output spill, kill, and the foreground poll loop all work unchanged
