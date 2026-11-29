@@ -883,9 +883,11 @@ segment glyphs.
 - `default_mode` (agent, plan, yolo; legacy `normal` is accepted and normalized to `agent`)
 - `max_input_history` (number of submitted input history entries to save,
   default `500`). History is kept **per workspace**
-  (`~/.codesmith/history/<workspace>`); the pre-upgrade single-file history at
-  `~/.codesmith/history` is read once for a workspace that has none of its
-  own and then left in place.
+  (`~/.codesmith/history/<workspace>`); while that file has no entry, the
+  three older `$HOME/history` layouts are read as a fallback — the
+  per-workspace file from before the move, the pre-FNV key, then the single
+  shared file `~/history` from before per-workspace history — and those old
+  files are never moved or deleted.
 - `respond_to_shell_commands` (on/off, default on): whether a `!command` line
   (shell mode) starts a turn that answers from the command's output. `off`
   records the run in the transcript without asking the model about it.

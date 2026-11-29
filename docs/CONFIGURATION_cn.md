@@ -812,8 +812,9 @@ REPL 中使用 `/settings` 和 `/config`（交互式编辑器）查看或更新�
   vi 键位。用 `/config editor_mode vim` 设置；切换在下一个提示符生效
   （提示符会重建）。
 - `max_input_history`（保存的已提交输入历史条目数，默认 `500`）。历史按
-  **工作区**保存（`~/.codesmith/history/<workspace>`）；升级前那份单一文件
-  `~/.codesmith/history` 会在某工作区还没有自己的历史时读取一次，之后留在原地。
+  **工作区**保存（`~/.codesmith/history/<workspace>`）；该文件还没有条目时，
+  只读回退三种旧的 `$HOME/history` 布局——搬家前的工作区文件、FNV 之前的键、
+  按工作区分开之前那个单一共享文件 `~/history`——旧文件不搬不删。
 - `default_model`（模型名称覆盖）
 
 ### 附属文件
