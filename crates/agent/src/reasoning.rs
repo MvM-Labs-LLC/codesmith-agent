@@ -6,8 +6,9 @@
 //!
 //! Historically the same three predicates were duplicated across the rig
 //! adapter (`codesmith-providers` `rig_adapter/reasoning`) and the
-//! inspect/warmup path (`codesmith-agent-runtime` `prompt_inspect`).
-//! They were lifted here (ROADMAP §A slice 42) so both consumers share one
+//! inspect/warmup path (`prompt_inspect`, since deleted with its last
+//! caller).
+//! They were lifted here (ROADMAP §A slice 42) so consumers share one
 //! definition. The provider-aware wrapper
 //! (`should_replay_reasoning_content_for_provider`) and the per-provider
 //! `reasoning_effort` translation (`apply_reasoning_effort`) stay in

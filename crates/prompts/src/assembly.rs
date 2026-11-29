@@ -31,8 +31,7 @@
 //! Kept verbatim: the XML execution-discipline block, the `## Language`
 //! section, every article heading, and every phrase a test pins. No section
 //! id, title, `stability`, or `cache` attribute changed — only bodies got
-//! shorter, so the prefix fingerprint and `prompt_inspect` semantics are
-//! untouched.
+//! shorter, so the prefix fingerprint is untouched.
 
 use crate::runtime::{
     EffectiveSystemPromptInput, PromptBundle, PromptCachePolicy, PromptSection,

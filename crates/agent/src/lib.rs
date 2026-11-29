@@ -21,8 +21,7 @@
 //!   round-trips to [`RetryConfig`].
 //! - [`reasoning`] — [`reasoning`] model-name heuristics for the DeepSeek
 //!   thinking-mode family (`requires_reasoning_content` /
-//!   `should_replay_reasoning_content`), shared by the rig adapter and the
-//!   inspect/warmup path (§A).
+//!   `should_replay_reasoning_content`), consumed by the rig adapter (§A).
 //! - [`ModelRegistry`] — the model catalog (id/alias resolution), separate
 //!   from the provider registry.
 //! - [`tools`] — the framework-core [`tools::Tool`] trait (LangChain `BaseTool`

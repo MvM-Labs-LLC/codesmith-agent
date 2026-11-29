@@ -6,18 +6,16 @@
 //!   module historically named `prompts`.
 //! - [`runtime`] / [`sources`]: prompt-section registration with stability
 //!   and cache annotations, and the section sources.
-//! - [`inspect`]: `/inspect`-style prompt rendering for debugging.
 //! - [`prefix_cache`]: the `PrefixStabilityManager` drift check over the
 //!   three-zone contract's pinned prefix.
 //! - [`skills`]: skill discovery, the model-facing catalogue render, and
 //!   built-in system skills.
 //!
 //! The engine re-exports everything under its historical paths
-//! (`agent_runtime::{prompts, prompt_runtime, prompt_sources, prompt_inspect,
-//! prefix_cache, skills}`).
+//! (`agent_runtime::{prompts, prompt_runtime, prompt_sources, prefix_cache,
+//! skills}`).
 
 pub mod assembly;
-pub mod inspect;
 pub mod prefix_cache;
 pub mod runtime;
 pub mod skills;
