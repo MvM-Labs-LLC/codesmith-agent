@@ -554,7 +554,7 @@ default_text_model = "codesmith-coder:1.3b"
 - `OLLAMA_API_KEY`（可选；许多 localhost Ollama 服务器不需要认证）
 - `ANTHROPIC_API_KEY`（别名 `CLAUDE_API_KEY`）
 - `ANTHROPIC_BASE_URL`
-- `CODESMITH_LOG_LEVEL`（`info`/`debug`/`trace` 启用轻量详细日志；CLI 不读取 `RUST_LOG`）
+- `CODESMITH_LOG_LEVEL`（`info`/`debug`/`trace` 启用轻量详细控制台输出；该值同时也是 `~/.codesmith/logs/` 下文件日志的级别——RUST_LOG 风格的指令，默认 `info`，`--verbose` 会把它提到 `debug`。仅在未设置 `CODESMITH_LOG_LEVEL` 时才参考 `RUST_LOG`；`CODESMITH_FILE_LOG=off` 关闭文件日志。见 `docs/OPERATIONS_RUNBOOK.md`。）
 - `CODESMITH_SKILLS_DIR`
 - `CODESMITH_MCP_CONFIG`
 - `CODESMITH_NOTES_PATH`

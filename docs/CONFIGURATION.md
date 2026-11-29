@@ -599,7 +599,7 @@ Remaining app-level variables:
 - `OLLAMA_API_KEY` (optional; many localhost Ollama servers do not require auth)
 - `ANTHROPIC_API_KEY` (alias `CLAUDE_API_KEY`)
 - `ANTHROPIC_BASE_URL`
-- `CODESMITH_LOG_LEVEL` (`info`/`debug`/`trace` enables lightweight verbose logs; `RUST_LOG` is not consulted by the CLI)
+- `CODESMITH_LOG_LEVEL` (`info`/`debug`/`trace` enables lightweight verbose console lines; the value is also the level of the file log under `~/.codesmith/logs/` — RUST_LOG-style directives, `info` by default, and `--verbose` raises it to `debug`. `RUST_LOG` shapes that file log only while `CODESMITH_LOG_LEVEL` is unset; `CODESMITH_FILE_LOG=off` turns it off. See `docs/OPERATIONS_RUNBOOK.md`.)
 - `CODESMITH_SKILLS_DIR`
 - `CODESMITH_MCP_CONFIG`
 - `CODESMITH_NOTES_PATH`
