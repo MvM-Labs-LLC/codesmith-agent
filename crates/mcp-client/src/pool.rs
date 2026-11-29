@@ -2181,9 +2181,14 @@ impl McpConnection {
                         );
                     }
                     Decision::Prompt => {
+                        // The pool's decider is the policy snapshot the
+                        // engine loaded at startup: `/network allow` edits
+                        // config.toml, which a running session never re-reads.
                         anyhow::bail!(
                             "MCP server '{name}' connection to '{host}' requires approval; \
-                             re-run after `/network allow {host}` or set network.default = \"allow\" in config"
+                             after `/network allow {host}` (or network.default = \"allow\" in config) \
+                             it is allowed from the next session start — the running session \
+                             keeps the policy it loaded"
                         );
                     }
                 }
