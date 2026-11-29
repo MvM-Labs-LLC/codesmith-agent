@@ -3407,11 +3407,12 @@ mod tests {
 
     #[tokio::test]
     async fn provider_native_connection_failure_is_a_transport_error() {
-        // Grab a loopback port then close it: the connect is refused.
-        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind loopback");
-        let port = listener.local_addr().expect("local addr").port();
-        drop(listener);
-        let err = native_service(format!("http://127.0.0.1:{port}"))
+        // Port 1 takes privilege to bind, so no test process listens on it
+        // and the connect is refused. Binding a port and dropping the
+        // listener raced under `cargo test --workspace`, which runs several
+        // crates' test binaries at once: another process rebound the freed
+        // port, and this request once came back as that server's 502.
+        let err = native_service("http://127.0.0.1:1".to_string())
             .search(SearchRequest::new("q"))
             .await
             .expect_err("connection refused must fail");
