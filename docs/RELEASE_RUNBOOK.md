@@ -181,6 +181,18 @@ The publish helper is idempotent for reruns: already-published crate versions ar
 The release job also uploads `codesmith-artifacts-sha256.txt`. The npm installer and
 release verification script both depend on that checksum manifest.
 
+The npm wrapper's asset list (`ASSET_MATRIX` in
+`npm/codesmith/scripts/artifacts.js`) is those six binaries plus one extra:
+`codesmith.bat`, a Windows launcher that ships beside `codesmith-windows-x64.exe`
+but is never installed as the binary. No release workflow builds it and the
+installer never downloads it, yet `prepublishOnly` treats it as required — the
+release has to carry the file and its line in `codesmith-artifacts-sha256.txt`
+before `npm publish` passes. Today only
+`scripts/release/prepare-local-release-assets.js` produces it (it writes the
+launcher and the manifest line whenever `codesmith-windows-x64.exe` is among the
+prepared assets); whoever publishes the npm wrapper has to generate and upload
+it themselves.
+
 ## npm Wrapper Release
 
 **The npm publish step is manual.** `release.yml` does not run `npm publish`
@@ -194,7 +206,7 @@ on a workstation with `npm login` and an authenticator app.
 1. Set the npm package version in [npm/codesmith/package.json](../npm/codesmith/package.json) to match the workspace `Cargo.toml`. CI's version-drift guard will catch mismatches before tag.
 2. Set `codesmithBinaryVersion` to the GitHub release tag that should supply binaries.
 3. Push the version bump to `main`. `auto-tag.yml` creates the matching `vX.Y.Z` tag, and `release.yml` builds the binary matrix and drafts the GitHub Release.
-4. **Wait for the GitHub Release to finalize** with every signed release asset plus `codesmith-artifacts-sha256.txt`. The npm `prepublishOnly` hook (`scripts/verify-release-assets.js`) requires every asset to be present.
+4. **Wait for the GitHub Release to finalize** with every signed release asset plus `codesmith-artifacts-sha256.txt`. The npm `prepublishOnly` hook (`scripts/verify-release-assets.js`) requires every asset to be present — including `codesmith.bat`, which the workflow does not build (see "GitHub Release Assets" above).
 5. From a developer machine, publish the npm wrapper manually:
 
 ```bash

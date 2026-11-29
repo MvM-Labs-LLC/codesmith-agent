@@ -188,6 +188,16 @@ npm 包装器冒烟的 Linux 腿在同一个 `npm-wrapper-smoke` 作业中运行
 release 作业还会上传 `codesmith-artifacts-sha256.txt`。npm 安装器和
 发布验证脚本都依赖该校验和清单。
 
+npm 包装器的资产清单（`npm/codesmith/scripts/artifacts.js` 的
+`ASSET_MATRIX`）是这六个二进制加一个额外项：`codesmith.bat`——随
+`codesmith-windows-x64.exe` 一起发布、但从不作为二进制安装的 Windows
+启动器。没有任何 release workflow 构建它，安装器也从不下载它，但
+`prepublishOnly` 把它列为必需项——release 必须先带上该文件及其在
+`codesmith-artifacts-sha256.txt` 中的一行，`npm publish` 才能通过。目前只有
+`scripts/release/prepare-local-release-assets.js` 会生成它（只要待准备的
+资产里有 `codesmith-windows-x64.exe`，它就写出启动器及其清单行）；发布 npm
+包装器的人需要自己生成并上传它。
+
 ## npm 包装器发布
 
 **npm publish 步骤是手动的。** `release.yml` 不运行
@@ -201,7 +211,7 @@ release 作业还会上传 `codesmith-artifacts-sha256.txt`。npm 安装器和
 1. 将 [npm/codesmith/package.json](../npm/codesmith/package.json) 中的 npm 包版本设置为与工作区 `Cargo.toml` 一致。CI 的版本漂移守卫会在打 tag 之前发现不匹配。
 2. 将 `codesmithBinaryVersion` 设置为应提供二进制文件的 GitHub release tag。
 3. 将版本号提升推送到 `main`。`auto-tag.yml` 会创建对应的 `vX.Y.Z` tag，`release.yml` 会构建二进制矩阵并起草 GitHub Release。
-4. **等待 GitHub Release 完成**，包含全部签名 release 资产以及 `codesmith-artifacts-sha256.txt`。npm 的 `prepublishOnly` 钩子（`scripts/verify-release-assets.js`）要求每个资产都必须存在。
+4. **等待 GitHub Release 完成**，包含全部签名 release 资产以及 `codesmith-artifacts-sha256.txt`。npm 的 `prepublishOnly` 钩子（`scripts/verify-release-assets.js`）要求每个资产都必须存在——包括 workflow 并不构建的 `codesmith.bat`（见上文"GitHub Release 资产"一节）。
 5. 在开发者机器上手动发布 npm 包装器：
 
 ```bash

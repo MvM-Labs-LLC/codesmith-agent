@@ -92,6 +92,10 @@ build-from-source guide.
 ## Release integrity
 
 - `npm publish` runs a release-asset check to ensure all required binary assets
-  exist for the target GitHub release before publishing.
+  exist for the target GitHub release before publishing. That set includes the
+  Windows launcher `codesmith.bat`, which no release workflow builds and the
+  installer never downloads — see
+  [docs/RELEASE_RUNBOOK.md](https://github.com/camilesing/CodeSmith/blob/main/docs/RELEASE_RUNBOOK.md)
+  before publishing.
 - Install-time downloads are verified against the release checksum manifest before
   the wrapper marks them executable.
