@@ -1186,7 +1186,8 @@ DeepSeek V4 前缀缓存使得 token 标签很重要。这些数量是分开维�
     `~/.codesmith/audit.log` 追加一行
   表缺失时，运行时应用同样的 `prompt` 默认（首次调用未批准主机
   会弹出标准审批提示），而不是静默放行所有主机；YOLO 会话照常
-  自动批准。
+  自动批准。`/network` 编辑的是用户配置（默认 `~/.codesmith/config.toml`）
+  里的这张表；运行中的会话沿用已加载的策略，改动在下次会话启动时生效。
 - `skills.*`（可选）：社区技能安装器：
   - `[skills].registry_url`——`/skill install <name>` 查询的精选
     registry 索引；默认为内置 registry

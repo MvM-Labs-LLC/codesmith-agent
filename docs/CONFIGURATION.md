@@ -1343,7 +1343,9 @@ and the capacity controller remains disabled unless configured.
   When the table is absent the runtime applies the same `prompt` default
   (the first call to an unapproved host raises the standard approval
   prompt) instead of silently allowing every host; YOLO sessions
-  auto-approve as usual.
+  auto-approve as usual. `/network` edits this table in the user config
+  (`~/.codesmith/config.toml` by default); the running session keeps the
+  policy it loaded, so a change applies at the next session start.
 - `skills.*` (optional): community skill installer:
   - `[skills].registry_url` — curated registry index consulted by
     `/skill install <name>`; defaults to the bundled registry
