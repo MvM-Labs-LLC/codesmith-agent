@@ -40,8 +40,8 @@ to v0.8.48 — is archived in [docs/legacy/CHANGELOG-upstream.md](docs/legacy/CH
 
 ### Added
 
-- **Desktop app.** `--preset all` opens a Tauri 2 shell over `codesmith serve`
-  instead of the terminal REPL; `codesmith ui` runs its dev stack from a
+- **Desktop app (preview).** `--preset all` opens a Tauri 2 shell over
+  `codesmith serve`, not the REPL; `codesmith ui` runs its dev stack from a
   checkout.
 - **Script loops.** A Rhai mod's `register_loop` drives the turn
   (`turn_executor = "rhai"`) over the host's step services; compaction
