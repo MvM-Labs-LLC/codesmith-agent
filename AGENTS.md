@@ -229,8 +229,12 @@ a change to a protocol or config type regenerates `docs/schemas/*.json`
   preflight) execute the same `HostAgentExecutor` step services the
   builtin loop runs (`engine/rhai_executor.rs`). This is one registry
   entry at the same chokepoint — the single-loop contract holds; a script
-  loop does NOT inherit LSP flush / capacity gates / `turn-stopping`
-  (documented known limitations in the module). Compaction *strategies*
+  loop does NOT inherit capacity gates / `turn-stopping` (documented known
+  limitations in the module) and DOES inherit the post-edit LSP flush
+  (founder decision 2026-11-29): `run_tools` collects diagnostics after a
+  successful edit and the next `llm_request` flushes them into the
+  transcript — the builtin step-top seam and message shape, so a script
+  never calls `diagnostics` itself. Compaction *strategies*
   (trigger/plan decisions) are mod-pluggable via
   `register_compaction_strategy` + `[compaction] strategy` (immune zone:
   pairing invariant, append-only storage, the summary LLM call, the
