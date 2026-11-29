@@ -10,7 +10,7 @@ import {
   validateBridgeConfig
 } from "../src/lib.mjs";
 
-const DEFAULT_WORKSPACE_ROOT = "/opt/whalebro";
+const DEFAULT_WORKSPACE_ROOT = "/opt/codesmith-workspace";
 
 try {
   // Inside the try so an unknown argument gets the friendly failure path
