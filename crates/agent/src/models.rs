@@ -597,9 +597,9 @@ fn table_request_output_cap(model: &str) -> u32 {
 /// the framing of a transcript of a few hundred messages; a longer system
 /// prompt, a transcript of many short messages (12 tokens of framing each)
 /// or a thinking tail next to the kept-recent messages can still trip the
-/// preflight first. A budget smaller than the buffer caps the trigger at 0,
-/// the value the table formula already gives a window that cannot hold its
-/// summary reserve.
+/// preflight first. A budget no larger than the buffer — a window whose
+/// request output cap leaves it under 13K of input — keeps no margin: the
+/// cap is the budget itself, as it was before the margin existed.
 #[must_use]
 pub fn compaction_threshold_for_window(window: u32, model: &str, request_output_cap: u32) -> usize {
     let effective_window = auto_compact_effective_window(window, model);
@@ -613,10 +613,16 @@ pub fn compaction_threshold_for_window(window: u32, model: &str, request_output_
     match context_input_budget_from_request_output(window, request_output_cap) {
         Some(budget) => {
             let buffer = usize::try_from(AUTO_COMPACT_BUFFER_TOKENS).unwrap_or(0);
-            threshold.min(
-                budget.saturating_sub(buffer) * CONSERVATIVE_ESTIMATE_DENOMINATOR
-                    / CONSERVATIVE_ESTIMATE_NUMERATOR,
-            )
+            // A budget that cannot hold the buffer keeps no margin rather than
+            // capping the trigger at zero: at zero the session would compact on
+            // every step, and the budget alone still bounds the trigger.
+            let cap = if budget > buffer {
+                (budget - buffer) * CONSERVATIVE_ESTIMATE_DENOMINATOR
+                    / CONSERVATIVE_ESTIMATE_NUMERATOR
+            } else {
+                budget * CONSERVATIVE_ESTIMATE_DENOMINATOR / CONSERVATIVE_ESTIMATE_NUMERATOR
+            };
+            threshold.min(cap)
         }
         None => threshold,
     }
@@ -875,16 +881,39 @@ mod tests {
                         "{model} @ {window} (request cap {request_output_cap}): trigger \
                          {threshold} × 3/2 exceeds the preflight budget {budget}"
                     );
+                    // A budget that holds the buffer leaves all of it spare; one
+                    // that cannot holds none and only has to stay within budget.
+                    let spare_needed = if budget > buffer { buffer } else { 0 };
                     assert!(
-                        budget.saturating_sub(estimate) >= budget.min(buffer),
+                        budget.saturating_sub(estimate) >= spare_needed,
                         "{model} @ {window} (request cap {request_output_cap}): trigger \
                          {threshold} leaves {} under the preflight budget {budget}, less than \
-                         the {buffer} the preflight's uncounted overhead needs",
+                         the {spare_needed} the preflight's uncounted overhead needs",
                         budget.saturating_sub(estimate)
                     );
                 }
             }
         }
+    }
+
+    #[test]
+    fn compaction_trigger_stays_positive_when_the_budget_cannot_hold_the_buffer() {
+        // A 64K window whose request output cap leaves it under 13K of input
+        // budget cannot spare the buffer. The cap is then the budget itself,
+        // so the trigger is budget × 2/3 — not the 0 a saturated subtraction
+        // gives, at which the session would compact on every step.
+        let budget = context_input_budget_from_request_output(64_000, 50_000)
+            .expect("a u32 window always has a budget");
+        assert!(
+            budget <= usize::try_from(AUTO_COMPACT_BUFFER_TOKENS).unwrap(),
+            "the case needs a budget the buffer does not fit in, got {budget}"
+        );
+        let threshold = compaction_threshold_for_window(64_000, "claude-sonnet-4-5", 50_000);
+        assert_eq!(
+            threshold,
+            budget * CONSERVATIVE_ESTIMATE_DENOMINATOR / CONSERVATIVE_ESTIMATE_NUMERATOR
+        );
+        assert!(threshold > 0, "a zero trigger compacts on every step");
     }
 
     #[test]
