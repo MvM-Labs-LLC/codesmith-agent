@@ -393,20 +393,12 @@ impl HookExecutor {
                     target: "hooks",
                     hook = label,
                     event = "message_submit",
+                    continue_on_error = hook.continue_on_error,
                     exit_code = ?result.exit_code,
                     duration_ms = result.duration.as_millis() as u64,
                     error = result.error.as_deref().unwrap_or(""),
                     stderr_head = %result.stderr.lines().next().unwrap_or(""),
                     "message_submit hook failed"
-                );
-                warn_failed_hook(
-                    "message_submit",
-                    if hook.continue_on_error {
-                        "its transform is skipped"
-                    } else {
-                        "the submission is blocked"
-                    },
-                    &result,
                 );
 
                 if hook.continue_on_error {
@@ -435,10 +427,6 @@ impl HookExecutor {
                         reason = %reason,
                         "ignored invalid message_submit hook stdout"
                     );
-                    crate::logging::warn(format!(
-                        "hook message_submit `{}` stdout ignored: {reason}",
-                        result.name.as_deref().unwrap_or("(unnamed)")
-                    ));
                 }
             }
         }
@@ -503,7 +491,6 @@ impl HookExecutor {
                     stderr_head = %result.stderr.lines().next().unwrap_or(""),
                     "pre_compact hook failed; contributing no preserve context"
                 );
-                warn_failed_hook("pre_compact", "contributing no preserve context", &result);
                 continue;
             }
 
@@ -553,10 +540,11 @@ impl HookExecutor {
                     hook = result.name.as_deref().unwrap_or("(unnamed)"),
                     event = "shell_env",
                     exit_code = ?result.exit_code,
+                    duration_ms = result.duration.as_millis() as u64,
                     error = result.error.as_deref().unwrap_or(""),
+                    stderr_head = %result.stderr.lines().next().unwrap_or(""),
                     "shell_env hook failed; contributing no env vars"
                 );
-                warn_failed_hook("shell_env", "contributing no env vars", &result);
                 continue;
             }
             let parsed = parse_env_lines(&result.stdout);
@@ -623,30 +611,21 @@ impl HookExecutor {
             };
 
             // Log failures so a hook that fails on every run stays
-            // diagnosable: a structured `tracing` event (for a host that
-            // installs a subscriber) and, through `warn_failed_hook`, the
-            // CLI's verbose log. Successful runs log nothing (too noisy on
-            // per-tool events).
+            // diagnosable: one structured event, which the file log records
+            // (`logging::file_log`). Successful runs log nothing (too noisy
+            // on per-tool events).
             if !result.success {
                 let label = result.name.as_deref().unwrap_or("(unnamed)");
                 tracing::warn!(
                     target: "hooks",
                     hook = label,
                     event = event.as_str(),
+                    continue_on_error = hook.continue_on_error,
                     exit_code = ?result.exit_code,
                     duration_ms = result.duration.as_millis() as u64,
                     error = result.error.as_deref().unwrap_or(""),
                     stderr_head = %result.stderr.lines().next().unwrap_or(""),
                     "hook failed"
-                );
-                warn_failed_hook(
-                    event.as_str(),
-                    if hook.continue_on_error {
-                        "later hooks still run"
-                    } else {
-                        "later hooks for this event are skipped"
-                    },
-                    &result,
                 );
             }
 
@@ -872,7 +851,6 @@ impl HookExecutor {
                         target: "hooks",
                         "background hook '{cmd}' failed to spawn: {err}"
                     );
-                    crate::logging::warn(format!("background hook '{cmd}' failed to spawn: {err}"));
                     return;
                 }
             };
@@ -895,7 +873,6 @@ impl HookExecutor {
                             target: "hooks",
                             "background hook '{cmd}' wait failed: {err}"
                         );
-                        crate::logging::warn(format!("background hook '{cmd}' wait failed: {err}"));
                         kill_hook_child(&mut child);
                         break;
                     }
@@ -914,29 +891,6 @@ impl HookExecutor {
             error: None,
         }
     }
-}
-
-/// Say a failed hook run on the CLI's verbose log, beside the structured
-/// `tracing` event each caller also emits: the `codesmith` binary installs
-/// no `tracing` subscriber, so the event alone printed nowhere and a hook
-/// that failed on every run was invisible.
-fn warn_failed_hook(event: &str, consequence: &str, result: &HookResult) {
-    let exit = match result.exit_code {
-        Some(code) => format!("exit {code}"),
-        None => "no exit".to_string(),
-    };
-    let error = result
-        .error
-        .as_deref()
-        .filter(|error| !error.is_empty())
-        .map_or_else(String::new, |error| format!("; {error}"));
-    crate::logging::warn(format!(
-        "hook {event} `{}` failed ({}, {} ms{error}; stderr: {}) — {consequence}",
-        result.name.as_deref().unwrap_or("(unnamed)"),
-        exit,
-        result.duration.as_millis(),
-        result.stderr.lines().next().unwrap_or(""),
-    ));
 }
 
 /// Recursive condition matcher, free-standing so `All`/`Any` recursion
@@ -1004,9 +958,6 @@ fn spawn_pipe_reader(mut pipe: impl Read + Send + 'static) -> JoinHandle<String>
                 tracing::warn!(
                     target: "hooks",
                     "hook output was not valid UTF-8; invalid bytes were replaced"
-                );
-                crate::logging::warn(
-                    "hook output was not valid UTF-8; invalid bytes were replaced",
                 );
                 String::from_utf8_lossy(err.as_bytes()).into_owned()
             }
@@ -2102,5 +2053,89 @@ cat > '{capture_arg}'
         assert_eq!(payload["total_tokens"], 1234);
         assert_eq!(payload["duration_secs"], 14.5);
         assert_eq!(payload["stop_hook_active"], false);
+    }
+
+    /// The `WARN`+ `tracing` events `run` emits, as text. A scoped
+    /// subscriber (`with_default`): no global one is replaced. Compiled only
+    /// where its one caller is, so a Windows build sees no dead helper.
+    #[cfg(not(windows))]
+    fn captured_warnings(run: impl FnOnce() -> Vec<HookResult>) -> (Vec<HookResult>, String) {
+        #[derive(Clone, Default)]
+        struct Buffer(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+
+        impl std::io::Write for Buffer {
+            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                self.0
+                    .lock()
+                    .expect("warning buffer")
+                    .extend_from_slice(buf);
+                Ok(buf.len())
+            }
+
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+
+        impl tracing_subscriber::fmt::MakeWriter<'_> for Buffer {
+            type Writer = Self;
+
+            fn make_writer(&self) -> Self::Writer {
+                self.clone()
+            }
+        }
+
+        let buffer = Buffer::default();
+        let subscriber = tracing_subscriber::fmt()
+            .with_ansi(false)
+            .with_max_level(tracing::Level::WARN)
+            .with_writer(buffer.clone())
+            .finish();
+        let results = tracing::subscriber::with_default(subscriber, run);
+        let bytes = buffer.0.lock().expect("warning buffer").clone();
+        (results, String::from_utf8_lossy(&bytes).into_owned())
+    }
+
+    /// A failed hook is reported exactly once — the structured event the
+    /// file log records — and that event carries every fact `docs/HOOKS.md`
+    /// promises: event, name, exit code, duration, error, the first line of
+    /// stderr, and whether later hooks still run. With the verbose stderr
+    /// twin gone, this event is the only report: a hook failing on every run
+    /// goes silent again the day it stops landing.
+    #[cfg(not(windows))]
+    #[test]
+    fn a_failed_hook_is_reported_once_as_a_structured_event() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let command = write_hook_script(&dir, "fail.sh", "echo 'boom' >&2; exit 3");
+        let config = HooksConfig {
+            enabled: true,
+            hooks: vec![Hook::new(HookEvent::ToolCallBefore, &command).with_name("lint")],
+            working_dir: Some(dir.path().to_path_buf()),
+            ..HooksConfig::default()
+        };
+        let executor = HookExecutor::new(config, dir.path().to_path_buf());
+
+        let (results, reported) = captured_warnings(|| {
+            executor.execute(HookEvent::ToolCallBefore, &submit_context(&dir))
+        });
+
+        assert_eq!(results.len(), 1, "the failed hook is still in the results");
+        assert!(!results[0].success);
+        assert_eq!(
+            reported.lines().count(),
+            1,
+            "one report, not two: {reported}"
+        );
+        for fact in [
+            "WARN hooks: hook failed",
+            "hook=\"lint\"",
+            "event=\"tool_call_before\"",
+            "continue_on_error=true",
+            "exit_code=Some(3)",
+            "duration_ms=",
+            "stderr_head=boom",
+        ] {
+            assert!(reported.contains(fact), "missing {fact:?}: {reported}");
+        }
     }
 }

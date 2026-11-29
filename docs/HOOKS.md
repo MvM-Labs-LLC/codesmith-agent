@@ -72,8 +72,8 @@ Field notes:
   processes that inherit the pipes are not waited on, so the timeout holds).
 - `continue_on_error` only affects later hooks and (for `message_submit`)
   whether a failure blocks the submission; see below. Failures are always
-  reported, regardless: a `tracing::warn!` and a line on the verbose log
-  (see Troubleshooting).
+  reported, regardless: a structured `tracing::warn!` under the `hooks`
+  target, on record in the file log (see Troubleshooting).
 - Hooks run serially in config order. A failed hook with
   `continue_on_error = false` stops the remaining hooks for that event.
 - `background = true` spawns the command on a detached thread and returns
@@ -360,8 +360,9 @@ the facts you want to survive summarization.
 - **Timeout:** per-hook `timeout_secs` (default 30) unless the table-level
   `default_timeout_secs` is set, which wins. Timed-out hooks are killed and
   count as failed.
-- **Failure handling:** failures emit a `tracing::warn!` under the `hooks`
-  target and a line on the CLI's verbose log. With
+- **Failure handling:** failures emit a structured `tracing::warn!` under
+  the `hooks` target, which the file log records
+  (`~/.codesmith/logs/codesmith.log`). With
   `continue_on_error = true` (the default) later hooks still run; with
   `false` the remaining hooks for that event are skipped.
 - **Enablement:** `[hooks].enabled = false` suppresses everything;
@@ -493,12 +494,13 @@ command = "cat .codesmith/DECISIONS.md 2>/dev/null"
   and the header shows whether `[hooks].enabled = false` is suppressing
   everything. A project-level `[hooks]` table silently replaces your
   user-level one.
-- **Hook fails silently.** A failed hook is reported on stderr when verbose
-  logging is on — run with `CODESMITH_LOG_LEVEL=debug` (or `--verbose`) to
-  see each failure's event, name, exit code, duration, error and the first
-  line of stderr. A host that installs a `tracing` subscriber gets the same
-  facts as structured events under the `hooks` target; the `codesmith`
-  binary installs none, so `RUST_LOG` alone shows nothing.
+- **Hook fails silently.** A failed hook prints nothing; it is a structured
+  `WARN` event under the `hooks` target, recorded in the file log:
+  `grep 'WARN hooks:' ~/.codesmith/logs/codesmith.log` shows, for every hook
+  that ran, its event, name, exit code, duration, error and the first line of
+  stderr. The file log runs at `info` by default — nothing to enable;
+  `--verbose` or `CODESMITH_LOG_LEVEL=debug` adds the surrounding context
+  (Operations Runbook, "File log").
 - **`message_submit` stdout ignored.** The contract is strict: a single JSON
   object with a non-empty `text` field on exit `0`. `{"text": ""}` and
   non-JSON output are ignored with a warning. Background hooks never
