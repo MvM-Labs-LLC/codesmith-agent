@@ -1081,6 +1081,10 @@ fn subagent_ext_tool_origin_tiering() {
 /// child's path. Goes through the production path: `SubAgentToolRegistry::new`
 /// stamps the runtime's `dispatch_scope`, `into_surface` wraps the tool, and
 /// `finalize(1)` spawns no child, so the real spawner is never reached.
+/// `workflow` requires approval (its kernel runs model-authored Python
+/// unsandboxed), so the parent is auto-approved here: a child of any other
+/// parent never reaches the run (see
+/// `subagent_registry_blocks_approval_tools_without_parent_auto_approve`).
 #[tokio::test]
 async fn workflow_events_from_a_child_dispatch_at_its_scope() {
     use codesmith_agent::extension::{ExtensionEvent, ExtensionEventKind, HandlerOutcome};
@@ -1160,6 +1164,9 @@ async fn workflow_events_from_a_child_dispatch_at_its_scope() {
     let tmp = tempdir().expect("tempdir");
     let mut runtime = stub_runtime().with_extension_runner(Some(runner));
     runtime.context = ToolContext::new(tmp.path().to_path_buf());
+    // `workflow` is approval-gated: only an auto-approved parent's child
+    // gets as far as the run.
+    runtime.context.auto_approve = true;
     runtime.workflow_timeout = Duration::from_secs(60);
     let registry = SubAgentToolRegistry::new(
         runtime,
@@ -2565,6 +2572,33 @@ async fn subagent_registry_blocks_approval_tools_without_parent_auto_approve() {
         "agent_test",
         "exec_shell",
         json!({"command": "echo hi"}),
+    )
+    .await
+    .expect_err("approval-gated child tool should be blocked");
+
+    assert!(
+        err.to_string().contains("requires approval"),
+        "unexpected error: {err}"
+    );
+
+    // `workflow` sits on the same tier: its kernel runs model-authored
+    // Python unsandboxed. A child of a non-auto-approved parent is stopped
+    // at the gate, before any script runs.
+    let mut runtime = stub_runtime();
+    runtime.context.auto_approve = false;
+    let registry = SubAgentToolRegistry::new(
+        runtime,
+        SubAgentType::General,
+        Some(vec!["workflow".to_string()]),
+        Arc::new(Mutex::new(TodoList::new())),
+        Arc::new(Mutex::new(PlanState::default())),
+    );
+
+    let err = delegated_call(
+        registry,
+        "agent_test",
+        "workflow",
+        json!({"script": "finalize(1)"}),
     )
     .await
     .expect_err("approval-gated child tool should be blocked");
