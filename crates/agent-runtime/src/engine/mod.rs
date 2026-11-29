@@ -4390,6 +4390,10 @@ pub fn goal_objective_for_prompt(
 
 mod approval;
 mod capacity_flow;
+// Re-exported for one consumer: the cli's engine tests, which drive the
+// error-escalation checkpoint the executor loop runs. The probe is an
+// executor-internal type, not part of this crate's public contract.
+pub use self::capacity_flow::CapacityGateProbe;
 mod context;
 pub use context::compact_tool_result_for_context;
 pub use context::{

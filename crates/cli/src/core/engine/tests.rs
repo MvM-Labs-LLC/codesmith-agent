@@ -3650,14 +3650,59 @@ async fn error_escalation_triggers_replan_when_severe_or_repeated_failures() {
 
     let before_len = engine.session.messages.len();
     let turn = TurnContext::new(10);
+    let decision = decide_error_escalation(&engine, 2, 2, &[])
+        .expect("repeated failures escalate to a replan");
+    assert_eq!(decision.action, GuardrailAction::VerifyAndReplan);
+    assert!(
+        decision
+            .reason
+            .starts_with("error_escalation: step_errors=2, consecutive_steps=2"),
+        "the host records the probe's reason, got: {}",
+        decision.reason
+    );
+
+    // The controller's latest snapshot is what the host's post-`run` arm
+    // hands the apply call.
+    let snapshot = engine
+        .capacity_controller
+        .lock()
+        .expect("capacity_controller poisoned")
+        .last_snapshot()
+        .cloned();
+    // The transcript reset. The executor applies it mid-loop from
+    // `kept_verify_and_replan_messages`; `skip_transcript = false` is the
+    // engine-side form of that same reset.
     let restarted = engine
-        .run_capacity_error_escalation_checkpoint(&turn, AppMode::Agent, 2, 2, &[])
+        .apply_verify_and_replan(
+            &turn,
+            AppMode::Agent,
+            snapshot.as_ref(),
+            &decision.reason,
+            false,
+            None,
+        )
         .await;
 
     assert!(restarted);
     assert!(engine.session.messages.len() < before_len);
     assert!(engine.session.messages.len() <= 2);
 
+    // The host's post-`run` state work for that decision: it persists the
+    // canonical record and leaves the reset transcript alone.
+    let after_reset = engine.session.messages.to_vec();
+    let applied = engine
+        .apply_verify_and_replan(
+            &turn,
+            AppMode::Agent,
+            snapshot.as_ref(),
+            &decision.reason,
+            true,
+            None,
+        )
+        .await;
+
+    assert!(applied);
+    assert_eq!(engine.session.messages.to_vec(), after_reset);
     let records = load_last_k_capacity_records(&engine.session.id, 1).expect("load memory");
     assert!(!records.is_empty());
     assert!(!records[0].canonical_state.goal.is_empty());
@@ -3710,13 +3755,11 @@ async fn capacity_disabled_by_default_keeps_messages_intact() {
     });
 
     let before_len = engine.session.messages.len();
-    let turn = TurnContext::new(10);
-    let restarted = engine
-        .run_capacity_error_escalation_checkpoint(&turn, AppMode::Agent, 2, 2, &[])
-        .await;
+    let decision = decide_error_escalation(&engine, 2, 2, &[]);
 
-    // Capacity is disabled → no replan, no message clear.
-    assert!(!restarted);
+    // Capacity is disabled → the controller observes nothing → no replan
+    // decision, so no message clear.
+    assert!(decision.is_none());
     assert_eq!(engine.session.messages.len(), before_len);
 }
 
@@ -4522,43 +4565,70 @@ fn escalation_engine() -> Engine {
     engine
 }
 
+/// The production capacity-gate probe over `engine`'s own controller, model,
+/// workspace, working set and turn — the inputs `build_host_executor` hands
+/// it — so a test drives the error-escalation checkpoint the executor loop
+/// calls. `Engine::effective_context_window` is crate-private; the fixtures
+/// are built on `Config::default()`, so its provider resolves the window.
+fn capacity_gate_probe(engine: &Engine) -> CapacityGateProbe {
+    CapacityGateProbe::new(
+        Arc::clone(&engine.capacity_controller),
+        engine.session.model.clone(),
+        codesmith_agent_runtime::config_types::effective_context_window(
+            Config::default().api_provider(),
+            &engine.session.model,
+            engine.config.context_window_override,
+        ),
+        engine.session.workspace.clone(),
+        Arc::clone(&engine.session.working_set),
+        engine.config.capacity.profile_window,
+        engine.turn_counter,
+    )
+}
+
+/// `decide_error_escalation` the way the executor loop calls it: over the
+/// session's transcript and system prompt, at step 10, with no tool calls
+/// this run.
+fn decide_error_escalation(
+    engine: &Engine,
+    step_error_count: usize,
+    consecutive_tool_error_steps: u32,
+    error_envelopes: &[codesmith_agent_runtime::error_taxonomy::ErrorEnvelope],
+) -> Option<CapacityDecision> {
+    capacity_gate_probe(engine).decide_error_escalation(
+        &engine.session.messages,
+        10,
+        &[],
+        engine.session.system_prompt.as_ref(),
+        step_error_count,
+        consecutive_tool_error_steps,
+        error_envelopes,
+    )
+}
+
 /// A failed tool reaches the capacity escalation gate as the envelope
 /// `From<ToolError>` builds for it (the dispatch path's `into()`). A timeout
-/// is a transient, warning-severity envelope there, so repeated tool
-/// timeouts neither restart the turn nor clear the transcript. No audit
-/// record carries `category` / `severity` keys today; the envelope is the
-/// typed surface.
-#[tokio::test]
-async fn tool_timeout_envelope_is_transient_for_capacity_escalation() {
+/// is a transient, warning-severity envelope there, so the gate skips it —
+/// repeated tool timeouts neither restart the turn nor clear the transcript
+/// (that step is `error_escalation_skipped_transient_only`, on the executor).
+/// No audit record carries `category` / `severity` keys today; the envelope
+/// is the typed surface.
+#[test]
+fn tool_timeout_envelope_is_transient_for_capacity_escalation() {
     use codesmith_agent_runtime::error_taxonomy::{ErrorCategory, ErrorEnvelope, ErrorSeverity};
-
-    let _env = HermeticEnv::new();
-    let _env_lock = CAPACITY_MEMORY_ENV_LOCK.lock().await;
-    let tmp = tempdir().expect("tempdir");
-    let _env = ScopedCapacityMemoryDir::set(tmp.path());
 
     let envelope = ErrorEnvelope::from(ToolError::Timeout { seconds: 30 });
     assert_eq!(envelope.category, ErrorCategory::Timeout);
     assert_eq!(envelope.severity, ErrorSeverity::Warning);
-
-    let mut engine = escalation_engine();
-    let restarted = engine
-        .run_capacity_error_escalation_checkpoint(
-            &TurnContext::new(10),
-            AppMode::Agent,
-            1,
-            2,
-            &[envelope],
-        )
-        .await;
-
-    assert!(!restarted);
-    assert_eq!(engine.session.messages.len(), 3);
 }
 
 /// The overflow signal is the envelope CODE: a `context_overflow` error
 /// escalates without a second consecutive error step — the same counts stay
 /// out of the transcript for a plain `InvalidInput` (next test).
+///
+/// A live turn cannot produce this code today: only tool-dispatch errors
+/// reach the gate, and no `ToolError` variant maps to `context_overflow`. The
+/// test pins the gate function's decision branch at the probe.
 #[tokio::test]
 async fn capacity_escalation_restarts_on_a_context_overflow_code_without_consecutive_failures() {
     use codesmith_agent_runtime::error_taxonomy::ErrorEnvelope;
@@ -4572,13 +4642,20 @@ async fn capacity_escalation_restarts_on_a_context_overflow_code_without_consecu
     let envelopes = [ErrorEnvelope::context_overflow(
         "input exceeds the context window",
     )];
+    let decision = decide_error_escalation(&engine, 2, 0, &envelopes)
+        .expect("a context_overflow code escalates on its own");
+    assert_eq!(decision.action, GuardrailAction::VerifyAndReplan);
+
+    // Applying that decision resets the transcript (the engine-side form of
+    // the reset the executor applies mid-loop).
     let restarted = engine
-        .run_capacity_error_escalation_checkpoint(
+        .apply_verify_and_replan(
             &TurnContext::new(10),
             AppMode::Agent,
-            2,
-            0,
-            &envelopes,
+            None,
+            &decision.reason,
+            false,
+            None,
         )
         .await;
 
@@ -4601,7 +4678,7 @@ async fn capacity_escalation_ignores_a_plain_invalid_input_category() {
     let tmp = tempdir().expect("tempdir");
     let _env = ScopedCapacityMemoryDir::set(tmp.path());
 
-    let mut engine = escalation_engine();
+    let engine = escalation_engine();
     let envelopes = [ErrorEnvelope::new(
         ErrorCategory::InvalidInput,
         ErrorSeverity::Error,
@@ -4609,17 +4686,12 @@ async fn capacity_escalation_ignores_a_plain_invalid_input_category() {
         "tool_invalid_input",
         "unknown field `pattren`",
     )];
-    let restarted = engine
-        .run_capacity_error_escalation_checkpoint(
-            &TurnContext::new(10),
-            AppMode::Agent,
-            2,
-            0,
-            &envelopes,
-        )
-        .await;
+    let decision = decide_error_escalation(&engine, 2, 0, &envelopes);
 
-    assert!(!restarted);
+    assert!(
+        decision.is_none(),
+        "a plain InvalidInput category must not escalate, got {decision:?}"
+    );
     assert_eq!(engine.session.messages.len(), 3);
 }
 
@@ -4635,7 +4707,7 @@ async fn capacity_escalation_skips_transient_only_errors_even_when_repeated() {
     let tmp = tempdir().expect("tempdir");
     let _env = ScopedCapacityMemoryDir::set(tmp.path());
 
-    let mut engine = escalation_engine();
+    let engine = escalation_engine();
     let envelopes = [
         ErrorEnvelope::network("connection reset"),
         ErrorEnvelope::new(
@@ -4653,17 +4725,12 @@ async fn capacity_escalation_skips_transient_only_errors_even_when_repeated() {
             "the model gateway did not answer in time",
         ),
     ];
-    let restarted = engine
-        .run_capacity_error_escalation_checkpoint(
-            &TurnContext::new(10),
-            AppMode::Agent,
-            1,
-            2,
-            &envelopes,
-        )
-        .await;
+    let decision = decide_error_escalation(&engine, 1, 2, &envelopes);
 
-    assert!(!restarted);
+    assert!(
+        decision.is_none(),
+        "a transient-only step must not escalate, got {decision:?}"
+    );
     assert_eq!(engine.session.messages.len(), 3);
 }
 

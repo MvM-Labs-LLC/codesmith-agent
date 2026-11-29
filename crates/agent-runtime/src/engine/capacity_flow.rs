@@ -276,16 +276,22 @@ fn flatten_tool_results_to_text(mut msg: Message) -> Message {
     msg
 }
 
-/// Shared error-escalation gate (production lines 332–353): no errors at
-/// all; transient-only without context overflow; non-overflow with fewer
-/// than 2 consecutive error steps. The overflow signal is the envelope
-/// CODE, not the broad InvalidInput category — bad tool arguments and bad
-/// model names are also InvalidInput and must not trigger a
-/// VerifyAndReplan reset. Network / rate-limit / timeout are transient and
-/// skip escalation; anything else only escalates with consecutive
-/// failures. Both the probe (`CapacityGateProbe::decide_error_escalation`)
-/// and the Engine copy consult this — the duplicated inline forms had
-/// drifted.
+/// Error-escalation gate (production lines 332–353): no errors at all;
+/// transient-only without context overflow; non-overflow with fewer than 2
+/// consecutive error steps. The overflow signal is the envelope CODE, not
+/// the broad InvalidInput category — bad tool arguments and bad model names
+/// are also InvalidInput and must not trigger a VerifyAndReplan reset.
+/// Network / rate-limit / timeout are transient and skip escalation;
+/// anything else only escalates with consecutive failures. A free function
+/// because the probe and the engine-side checkpoint once held two drifted
+/// inline copies; `CapacityGateProbe::decide_error_escalation` is now its
+/// one caller.
+///
+/// Known limitation: the executor loop feeds this gate only tool-dispatch
+/// errors (`ErrorEnvelope::from(ToolError>`), and no `ToolError` variant
+/// maps to the `context_overflow` code — a live turn cannot reach the
+/// overflow arm today. It stays as the gate's contract for an envelope that
+/// carries that code.
 fn error_escalation_gated(
     step_error_count: usize,
     consecutive_tool_error_steps: u32,
@@ -314,8 +320,8 @@ fn error_escalation_gated(
 }
 
 /// Force the snapshot to High + severe when the step's failures repeated
-/// (production lines 371–376). Shared by the probe and Engine
-/// error-escalation copies.
+/// (production lines 371–376). `CapacityGateProbe::decide_error_escalation`
+/// is its one caller.
 fn forced_high_severe(
     snapshot: &CapacitySnapshot,
     step_error_count: usize,
@@ -818,12 +824,11 @@ impl CapacityGateProbe {
             .cloned()
     }
 
-    /// Error-escalation checkpoint (sub-slice 2 of Gate A, slice 34 §E).
-    /// Mirrors `Engine::run_capacity_error_escalation_checkpoint`'s
-    /// observe/force/decide logic. The executor tracks the per-step error
-    /// counts + categories; this method does the capacity-side
-    /// observe/force/decide, returning `Some(decision)` only when the
-    /// controller decides `VerifyAndReplan` (production lines 386–388).
+    /// Error-escalation checkpoint (sub-slice 2 of Gate A, slice 34 §E): the
+    /// one implementation. The executor tracks the per-step error counts +
+    /// categories; this method does the capacity-side observe/force/decide,
+    /// returning `Some(decision)` only when the controller decides
+    /// `VerifyAndReplan` (production lines 386–388).
     ///
     /// The controller's per-turn cooldown (`intervention_applied_turn`, set
     /// by seam 1/4's `mark_intervention_applied`) naturally blocks this when
@@ -837,9 +842,9 @@ impl CapacityGateProbe {
     /// `apply_verify_and_replan` records it via slice 33's
     /// `&decision.reason` plumbing.
     ///
-    /// Known asymmetry vs the Engine copy: this probe does not emit the
-    /// `CapacityDecision` event (no emit channel at this seam) — it RETURNS
-    /// the decision so the host can emit/record it post-`run`.
+    /// This probe does not emit the `CapacityDecision` event (no emit channel
+    /// at this seam) — it RETURNS the decision so the host can emit/record it
+    /// post-`run`.
     #[allow(clippy::too_many_arguments)]
     pub fn decide_error_escalation(
         &self,
@@ -851,10 +856,8 @@ impl CapacityGateProbe {
         consecutive_tool_error_steps: u32,
         error_envelopes: &[ErrorEnvelope],
     ) -> Option<CapacityDecision> {
-        // Shared gate + classification (see `error_escalation_gated` and
-        // `forced_high_severe` — extracted because this logic is duplicated
-        // verbatim by `Engine::run_capacity_error_escalation_checkpoint`
-        // and the two copies had drifted).
+        // Gate + classification: `error_escalation_gated` and
+        // `forced_high_severe`.
         if !error_escalation_gated(
             step_error_count,
             consecutive_tool_error_steps,
@@ -995,82 +998,6 @@ impl Engine {
             }
             GuardrailAction::NoIntervention | GuardrailAction::TargetedContextRefresh => false,
         }
-    }
-
-    pub async fn run_capacity_error_escalation_checkpoint(
-        &mut self,
-        turn: &TurnContext,
-        mode: AppMode,
-        step_error_count: usize,
-        consecutive_tool_error_steps: u32,
-        error_envelopes: &[ErrorEnvelope],
-    ) -> bool {
-        // Shared gate + classification — the probe copy
-        // (`CapacityGateProbe::decide_error_escalation`) uses the same
-        // helpers, so the two paths cannot drift again.
-        if !error_escalation_gated(
-            step_error_count,
-            consecutive_tool_error_steps,
-            error_envelopes,
-        ) {
-            return false;
-        }
-
-        let last = self
-            .capacity_controller
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .last_snapshot()
-            .cloned();
-        // Lock-ordering: the fallback observation is built before the
-        // second controller lock is taken (see the pre-request checkpoint)
-        // — and only when actually needed.
-        let snapshot = match last {
-            Some(snapshot) => Some(snapshot),
-            None => {
-                let input = self.capacity_observation(turn);
-                self.capacity_controller
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .observe_pre_turn(input)
-            }
-        };
-        let Some(snapshot) = snapshot else {
-            return false;
-        };
-
-        let forced = forced_high_severe(&snapshot, step_error_count, consecutive_tool_error_steps);
-
-        let decision = self
-            .capacity_controller
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .decide(self.turn_counter, Some(&forced));
-        self.emit_capacity_decision(turn, Some(&forced), &decision)
-            .await;
-
-        if decision.action != GuardrailAction::VerifyAndReplan {
-            return false;
-        }
-
-        let category_labels: Vec<String> = error_envelopes
-            .iter()
-            .map(|e| e.category.to_string())
-            .collect();
-        self.apply_verify_and_replan(
-            turn,
-            mode,
-            Some(&forced),
-            &format!(
-                "error_escalation: step_errors={}, consecutive_steps={}, categories={}",
-                step_error_count,
-                consecutive_tool_error_steps,
-                category_labels.join(",")
-            ),
-            false,
-            None,
-        )
-        .await
     }
 
     pub fn capacity_observation(&self, turn: &TurnContext) -> CapacityObservationInput {

@@ -51,6 +51,10 @@ pub use codesmith_agent_runtime::engine::{
 pub use codesmith_agent_runtime::engine::{
     // context
     COMPACTION_SUMMARY_MARKER,
+    // capacity_flow — the Gate A probe the engine tests drive the
+    // error-escalation checkpoint through (executor-internal; see AR's
+    // engine/mod.rs)
+    CapacityGateProbe,
     // streaming
     FAKE_WRAPPER_NOTICE,
     // The concurrent-batch width the classifier enforces.

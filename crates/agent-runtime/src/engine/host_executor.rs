@@ -481,8 +481,9 @@
 //!   probe: slice 33 §E wired its observe + decide + signal at seam-1
 //!   (pre-request, `observe_pre_turn`) / seam-4 (post-tool,
 //!   `observe_post_tool`) / error-escalation (`decide_error_escalation`) —
-//!   the retired engine's three `run_capacity_*_checkpoint` entry points are
-//!   gone — with the host
+//!   the engine-side error-escalation checkpoint is gone, and the two
+//!   remaining `run_capacity_*_checkpoint` entry points have no production
+//!   caller — with the host
 //!   applying the intervention cascade post-`run` (where `&mut self.session` is
 //!   back in host hands); slices 3a/3b/3c §E moved each action's transcript
 //!   portion mid-loop — `VerifyAndReplan` (seam-4 reset to
