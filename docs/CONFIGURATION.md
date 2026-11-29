@@ -1380,6 +1380,13 @@ and the capacity controller remains disabled unless configured.
     scheduled runs. The interactive engine default is effectively
     unlimited; raise this only if an automation legitimately needs longer
     turns.
+  - `[automations].max_run_record_bytes` (int, default `10737418240`, i.e.
+    10 GiB) — ceiling in bytes on the run records kept per automation (the
+    summed size of its run-record files under `automations/runs/<id>/`).
+    Once a record is written past the ceiling, that automation's oldest
+    finished records are deleted until it fits; queued or running records
+    are never deleted, and each automation gets the full ceiling. `0` keeps
+    every record.
 - `workshop.*` (optional): large-tool-output routing. Tool results
   above the threshold are condensed by the `[utility_model]` model; only
   the synthesis enters the parent context while the raw text is kept in

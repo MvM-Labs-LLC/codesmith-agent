@@ -8,6 +8,7 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result, bail};
 use async_trait::async_trait;
@@ -231,6 +232,10 @@ pub struct AutomationManager {
     /// no containment policy yet; existence + canonicalization still
     /// apply to every entry via `codesmith_agent_runtime::tools::automation_types::validate_cwds`).
     allowed_cwd_roots: Vec<PathBuf>,
+    /// Ceiling in bytes on the run records kept for one automation (the
+    /// summed size of its `runs/<id>/*.json`); see
+    /// [`AutomationManager::with_max_run_record_bytes`].
+    max_run_record_bytes: u64,
 }
 
 /// A due run planned by [`AutomationManager::plan_due_runs`]: the run
@@ -259,7 +264,20 @@ impl AutomationManager {
             automations_dir,
             runs_dir,
             allowed_cwd_roots: Vec::new(),
+            max_run_record_bytes: crate::config::AUTOMATION_DEFAULT_MAX_RUN_RECORD_BYTES,
         })
+    }
+
+    /// Ceiling in bytes on the run records kept for one automation: the
+    /// summed size of the files under `runs/<automation-id>/`. Every record
+    /// write checks it ([`AutomationManager::save_run`]) and, past it,
+    /// deletes that automation's oldest finished records until it fits.
+    /// Each automation gets the full ceiling. `0` keeps every record —
+    /// run history is never pruned.
+    #[must_use]
+    pub fn with_max_run_record_bytes(mut self, max_run_record_bytes: u64) -> Self {
+        self.max_run_record_bytes = max_run_record_bytes;
+        self
     }
 
     pub fn default_location() -> Result<Self> {
@@ -590,7 +608,74 @@ impl AutomationManager {
         // under); the join helpers validate them at the join.
         let dir = self.runs_dir_for(&run.automation_id)?;
         fs::create_dir_all(&dir).with_context(|| format!("Failed to create {}", dir.display()))?;
-        write_json_atomic(&self.run_path(&run.automation_id, &run.id)?, run)
+        let path = self.run_path(&run.automation_id, &run.id)?;
+        write_json_atomic(&path, run)?;
+        self.prune_run_records(&dir, &path);
+        Ok(())
+    }
+
+    /// Keep one automation's run records under
+    /// [`Self::max_run_record_bytes`]: once the summed size of `dir`'s
+    /// record files exceeds it, delete records oldest-modified first until
+    /// it fits. Never deletes `just_written`, a record that has not
+    /// finished (`Queued` / `Running` — the scheduler still updates it), or
+    /// a file this build does not understand (one that does not parse, or
+    /// is from a newer schema). Runs after every record write and reads no
+    /// file unless the ceiling is already exceeded, so a write under the
+    /// ceiling costs one directory listing. Failures are logged, never
+    /// propagated: the record itself is already on disk.
+    ///
+    /// Known limitation: the ceiling is per automation, and "oldest" is the
+    /// file's last-modified time — when the run last changed state, not
+    /// when it was scheduled.
+    fn prune_run_records(&self, dir: &Path, just_written: &Path) {
+        if self.max_run_record_bytes == 0 {
+            return;
+        }
+        let mut files = match run_record_files(dir) {
+            Ok(files) => files,
+            Err(err) => {
+                tracing::warn!("run records under {} were not pruned: {err}", dir.display());
+                return;
+            }
+        };
+        let mut total: u64 = files.iter().map(|file| file.len).sum();
+        if total <= self.max_run_record_bytes {
+            return;
+        }
+        // Ties keep directory order: records written within one clock tick
+        // are equally old, and only finished ones go.
+        files.sort_unstable_by_key(|file| file.modified);
+        for file in files {
+            if total <= self.max_run_record_bytes {
+                break;
+            }
+            if file.path == just_written {
+                continue;
+            }
+            let finished = fs::read_to_string(&file.path)
+                .ok()
+                .and_then(|raw| serde_json::from_str::<AutomationRunRecord>(&raw).ok())
+                .is_some_and(|record| {
+                    record.schema_version <= CURRENT_RUN_SCHEMA_VERSION
+                        && matches!(
+                            record.status,
+                            AutomationRunStatus::Completed
+                                | AutomationRunStatus::Canceled
+                                | AutomationRunStatus::Failed
+                        )
+                });
+            if !finished {
+                continue;
+            }
+            match fs::remove_file(&file.path) {
+                Ok(()) => total = total.saturating_sub(file.len),
+                Err(err) => tracing::warn!(
+                    "could not delete automation run record {}: {err}",
+                    file.path.display()
+                ),
+            }
+        }
     }
 
     async fn enqueue_run_task(
@@ -908,6 +993,36 @@ impl AutomationManager {
 
         Ok(())
     }
+}
+
+/// One run-record file of an automation's `runs/<id>/` directory, as the
+/// prune pass sees it: path, size and last-modified time.
+struct RunRecordFile {
+    path: PathBuf,
+    len: u64,
+    modified: SystemTime,
+}
+
+/// List `dir`'s run-record files (`*.json`) with their size and mtime.
+fn run_record_files(dir: &Path) -> std::io::Result<Vec<RunRecordFile>> {
+    let mut files = Vec::new();
+    for entry in fs::read_dir(dir)? {
+        let entry = entry?;
+        let path = entry.path();
+        if path.extension().is_none_or(|ext| ext != "json") {
+            continue;
+        }
+        let metadata = entry.metadata()?;
+        if !metadata.is_file() {
+            continue;
+        }
+        files.push(RunRecordFile {
+            path,
+            len: metadata.len(),
+            modified: metadata.modified().unwrap_or(UNIX_EPOCH),
+        });
+    }
+    Ok(files)
 }
 
 /// Automation ids are joined into record/run paths (`<dir>/<id>.json`,
@@ -1376,5 +1491,174 @@ mod tests {
         // The no-op must not bump `updated_at` or otherwise touch the record.
         let after = manager.get_automation(&created.id).expect("read back");
         assert_eq!(after.updated_at, before.updated_at);
+    }
+
+    fn hourly_automation(manager: &AutomationManager) -> AutomationRecord {
+        manager
+            .create_automation(CreateAutomationRequest {
+                name: "Runs".to_string(),
+                prompt: "prompt".to_string(),
+                rrule: "FREQ=HOURLY;INTERVAL=1".to_string(),
+                cwds: Vec::new(),
+                status: Some(AutomationStatus::Active),
+            })
+            .expect("create")
+    }
+
+    /// A run at a whole-second timestamp, so every record of one status
+    /// serializes to the same number of bytes.
+    fn run_record(
+        automation_id: &str,
+        at: DateTime<Utc>,
+        status: AutomationRunStatus,
+    ) -> AutomationRunRecord {
+        let finished = status == AutomationRunStatus::Completed;
+        AutomationRunRecord {
+            schema_version: CURRENT_RUN_SCHEMA_VERSION,
+            id: Uuid::new_v4().to_string(),
+            automation_id: automation_id.to_string(),
+            scheduled_for: at,
+            status,
+            created_at: at,
+            started_at: finished.then_some(at),
+            ended_at: finished.then_some(at),
+            task_id: None,
+            thread_id: None,
+            turn_id: None,
+            error: None,
+        }
+    }
+
+    /// Write `run` and stamp its file's mtime to `at`: the prune order is
+    /// oldest-modified first, and real writes land within one clock tick.
+    /// Returns the record's size in bytes.
+    fn save_run_dated(
+        manager: &AutomationManager,
+        run: &AutomationRunRecord,
+        at: DateTime<Utc>,
+    ) -> u64 {
+        manager.save_run(run).expect("save run");
+        let path = manager.run_path(&run.automation_id, &run.id).expect("path");
+        let file = fs::OpenOptions::new()
+            .write(true)
+            .open(&path)
+            .expect("open the record");
+        file.set_modified(at.into()).expect("stamp the mtime");
+        fs::metadata(&path).expect("metadata").len()
+    }
+
+    fn runs_dir_bytes(manager: &AutomationManager, automation_id: &str) -> u64 {
+        fs::read_dir(manager.runs_dir_for(automation_id).expect("runs dir"))
+            .expect("read the runs dir")
+            .map(|entry| {
+                fs::metadata(entry.expect("entry").path())
+                    .expect("metadata")
+                    .len()
+            })
+            .sum()
+    }
+
+    fn run_at(base: DateTime<Utc>, minutes: i64) -> DateTime<Utc> {
+        base + Duration::minutes(minutes)
+    }
+
+    /// Run records were never pruned. `0` keeps every record; past a
+    /// ceiling the automation's oldest finished records go, the newest
+    /// stay, and the total ends under it.
+    #[test]
+    fn prunes_oldest_finished_run_records_past_the_ceiling() {
+        let tempdir = tempfile::tempdir().expect("tempdir");
+        let unbounded = AutomationManager::open(tempdir.path().to_path_buf())
+            .expect("manager")
+            .with_max_run_record_bytes(0);
+        let created = hourly_automation(&unbounded);
+        let base = Utc.timestamp_opt(1_700_000_000, 0).unwrap();
+
+        let mut runs = Vec::new();
+        let mut record_bytes = 0;
+        for minutes in 0..5 {
+            let at = run_at(base, minutes);
+            let run = run_record(&created.id, at, AutomationRunStatus::Completed);
+            record_bytes = save_run_dated(&unbounded, &run, at);
+            runs.push(run);
+        }
+        assert_eq!(runs_dir_bytes(&unbounded, &created.id), 5 * record_bytes);
+
+        let bounded = AutomationManager::open(tempdir.path().to_path_buf())
+            .expect("manager")
+            .with_max_run_record_bytes(3 * record_bytes);
+        for minutes in 5..7 {
+            let at = run_at(base, minutes);
+            let run = run_record(&created.id, at, AutomationRunStatus::Completed);
+            save_run_dated(&bounded, &run, at);
+            runs.push(run);
+        }
+
+        for (index, run) in runs.iter().enumerate() {
+            let path = bounded.run_path(&created.id, &run.id).expect("path");
+            assert_eq!(
+                path.exists(),
+                index >= 4,
+                "record #{} (oldest first)",
+                index + 1
+            );
+        }
+        assert_eq!(runs_dir_bytes(&bounded, &created.id), 3 * record_bytes);
+        let listed = bounded.list_runs(&created.id, None).expect("list runs");
+        let listed_ids: Vec<&str> = listed.iter().map(|run| run.id.as_str()).collect();
+        let kept_ids: Vec<&str> = runs[4..].iter().rev().map(|run| run.id.as_str()).collect();
+        assert_eq!(
+            listed_ids, kept_ids,
+            "the newest three remain, newest first"
+        );
+    }
+
+    /// A queued or running record is the scheduler's to update: past the
+    /// ceiling the prune skips it and takes finished records instead.
+    #[test]
+    fn prune_never_deletes_an_unfinished_run_record() {
+        let tempdir = tempfile::tempdir().expect("tempdir");
+        let unbounded = AutomationManager::open(tempdir.path().to_path_buf())
+            .expect("manager")
+            .with_max_run_record_bytes(0);
+        let base = Utc.timestamp_opt(1_700_000_000, 0).unwrap();
+        // A finished record under a sibling automation measures the byte
+        // size every finished record has.
+        let sibling = hourly_automation(&unbounded);
+        let finished_bytes = save_run_dated(
+            &unbounded,
+            &run_record(&sibling.id, base, AutomationRunStatus::Completed),
+            base,
+        );
+
+        let bounded = AutomationManager::open(tempdir.path().to_path_buf())
+            .expect("manager")
+            .with_max_run_record_bytes(2 * finished_bytes);
+        let created = hourly_automation(&bounded);
+        let mut runs = Vec::new();
+        for (minutes, status) in [
+            (0, AutomationRunStatus::Queued),
+            (1, AutomationRunStatus::Queued),
+            (2, AutomationRunStatus::Completed),
+            (3, AutomationRunStatus::Completed),
+            (4, AutomationRunStatus::Completed),
+        ] {
+            let at = run_at(base, minutes);
+            let run = run_record(&created.id, at, status);
+            save_run_dated(&bounded, &run, at);
+            runs.push(run);
+        }
+
+        for (index, run) in runs.iter().enumerate() {
+            let path = bounded.run_path(&created.id, &run.id).expect("path");
+            // The two queued records and the last finished one remain; the
+            // two finished records between them went.
+            assert_eq!(
+                path.exists(),
+                matches!(index, 0 | 1 | 4),
+                "record #{} (oldest first)",
+                index + 1
+            );
+        }
     }
 }

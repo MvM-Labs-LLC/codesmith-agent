@@ -424,7 +424,10 @@ pub async fn run_http_server(
     let task_manager =
         TaskManager::start_with_runtime_manager(task_cfg, config.clone(), runtime_threads.clone())
             .await?;
-    let automations = Arc::new(Mutex::new(AutomationManager::default_location()?));
+    let automations = Arc::new(Mutex::new(
+        AutomationManager::default_location()?
+            .with_max_run_record_bytes(config.automation_max_run_record_bytes()),
+    ));
     runtime_threads.attach_automation_manager(automations.clone());
     let scheduler_cancel = CancellationToken::new();
     let scheduler_handle = spawn_scheduler(

@@ -910,6 +910,15 @@
           ],
           "format": "uint32",
           "minimum": 0
+        },
+        "max_run_record_bytes": {
+          "description": "Ceiling in bytes on the run records kept per automation (the summed\nsize of its run-record files). After a record is written past the\nceiling, the automation's oldest finished records are deleted until\nit fits. Defaults to [`AUTOMATION_DEFAULT_MAX_RUN_RECORD_BYTES`];\n`0` keeps every record.",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint64",
+          "minimum": 0
         }
       }
     },

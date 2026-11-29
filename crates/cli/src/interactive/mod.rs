@@ -109,7 +109,8 @@ pub async fn run_repl(
     )
     .await?;
     let automations = std::sync::Arc::new(tokio::sync::Mutex::new(
-        crate::automation_manager::AutomationManager::default_location()?,
+        crate::automation_manager::AutomationManager::default_location()?
+            .with_max_run_record_bytes(config.automation_max_run_record_bytes()),
     ));
     let automation_cancel = tokio_util::sync::CancellationToken::new();
     let automation_scheduler = crate::automation_manager::spawn_scheduler(

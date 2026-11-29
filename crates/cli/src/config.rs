@@ -1311,6 +1311,17 @@ impl Config {
     pub fn automation_max_steps(&self) -> Option<u32> {
         self.automations.as_ref().and_then(|a| a.max_steps)
     }
+
+    /// Ceiling in bytes on the run records kept per automation: the
+    /// `[automations] max_run_record_bytes` value, else
+    /// [`AUTOMATION_DEFAULT_MAX_RUN_RECORD_BYTES`].
+    #[must_use]
+    pub fn automation_max_run_record_bytes(&self) -> u64 {
+        self.automations
+            .as_ref()
+            .and_then(|automations| automations.max_run_record_bytes)
+            .unwrap_or(AUTOMATION_DEFAULT_MAX_RUN_RECORD_BYTES)
+    }
 }
 
 /// `[mods]` table (§F script mod layer).
@@ -1367,6 +1378,10 @@ pub struct CommandsConfig {
 /// bound is what protects unattended spend.
 pub const AUTOMATION_DEFAULT_MAX_STEPS: u32 = 100;
 
+/// Default ceiling on the run records kept per automation, in bytes (see
+/// [`AutomationsConfig::max_run_record_bytes`]).
+pub const AUTOMATION_DEFAULT_MAX_RUN_RECORD_BYTES: u64 = 10 * 1024 * 1024 * 1024;
+
 /// `[automations]` table — bounds for scheduled automation runs.
 /// Documented in `config.example.toml` + `docs/CLI.md`.
 #[derive(Debug, Clone, Default, serde::Deserialize, serde::Serialize, schemars::JsonSchema)]
@@ -1374,6 +1389,12 @@ pub struct AutomationsConfig {
     /// Step cap per turn for scheduled (unattended) runs. Defaults to
     /// [`AUTOMATION_DEFAULT_MAX_STEPS`].
     pub max_steps: Option<u32>,
+    /// Ceiling in bytes on the run records kept per automation (the summed
+    /// size of its run-record files). After a record is written past the
+    /// ceiling, the automation's oldest finished records are deleted until
+    /// it fits. Defaults to [`AUTOMATION_DEFAULT_MAX_RUN_RECORD_BYTES`];
+    /// `0` keeps every record.
+    pub max_run_record_bytes: Option<u64>,
 }
 
 /// `[lsp]` table — mirrors [`crate::lsp::LspConfig`]. Documented in
@@ -12290,5 +12311,36 @@ context_window = 200000
         let raw = std::fs::read_to_string(&cred_path).unwrap();
         let parsed: KimiOAuthCredential = serde_json::from_str(&raw).unwrap();
         assert_eq!(parsed.access_token.as_deref(), Some("tok-stale"));
+    }
+
+    /// `[automations] max_run_record_bytes` is a plain byte count: the
+    /// bundled default is 10 GiB, `0` is an explicit "keep everything", and
+    /// anything that is not a non-negative integer fails to parse.
+    #[test]
+    fn automations_run_record_budget_defaults_to_ten_gib_and_reads_the_key() {
+        let unset = Config::default();
+        assert_eq!(
+            unset.automation_max_run_record_bytes(),
+            AUTOMATION_DEFAULT_MAX_RUN_RECORD_BYTES
+        );
+        assert_eq!(
+            AUTOMATION_DEFAULT_MAX_RUN_RECORD_BYTES,
+            10 * 1024 * 1024 * 1024
+        );
+
+        let table: AutomationsConfig =
+            toml::from_str("max_run_record_bytes = 0\nmax_steps = 7\n").expect("parse");
+        assert_eq!(table.max_run_record_bytes, Some(0));
+        assert_eq!(table.max_steps, Some(7));
+        for bad in [
+            "max_run_record_bytes = \"10GiB\"",
+            "max_run_record_bytes = -1",
+            "max_run_record_bytes = 1.5",
+        ] {
+            assert!(
+                toml::from_str::<AutomationsConfig>(bad).is_err(),
+                "{bad} must fail loud"
+            );
+        }
     }
 }
