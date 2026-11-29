@@ -101,14 +101,14 @@ impl Default for CompactionConfig {
             // ON BY DEFAULT since v0.8.6 (#402 P0 survivability) — but the
             // engine-level `auto_compact` setting was flipped OFF in v0.8.11
             // (#665) so this default is mostly a fallback for code paths
-            // that build a `CompactionConfig` without going through
-            // `compaction_threshold_for_model_and_effort`. Real per-model
-            // values are still derived through that helper.
+            // that build a `CompactionConfig` without a host-derived trigger.
+            // Real values come from the host (`Config::compaction_threshold`
+            // → `compaction_threshold_for_window`).
             enabled: true,
-            // Provider-neutral default: near the effective context window after
-            // reserving summary output and a safety buffer. Real call sites
-            // override this via `compaction_threshold_for_model_and_effort`,
-            // which caps windows >=400K at 4/5 of the window.
+            // Provider-neutral default: near a 1M window after reserving
+            // summary output and a safety buffer. Not bounded by the preflight
+            // input budget the way the host-derived trigger is — a real turn
+            // always carries that trigger instead.
             token_threshold: 967_000,
             model: DEFAULT_TEXT_MODEL.to_string(),
             summary_model: None,
