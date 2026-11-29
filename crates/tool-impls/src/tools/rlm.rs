@@ -173,10 +173,6 @@ impl ToolSpec for RlmOpenTool {
         ]
     }
 
-    fn approval_requirement(&self) -> ApprovalRequirement {
-        ApprovalRequirement::Auto
-    }
-
     async fn execute(&self, input: Value, context: &ToolContext) -> Result<ToolResult, ToolError> {
         let source_count = rlm_open_source_count(&input);
         if source_count != 1 {
@@ -319,10 +315,6 @@ impl ToolSpec for RlmEvalTool {
 
     fn capabilities(&self) -> Vec<ToolCapability> {
         vec![ToolCapability::Network, ToolCapability::ExecutesCode]
-    }
-
-    fn approval_requirement(&self) -> ApprovalRequirement {
-        ApprovalRequirement::Auto
     }
 
     async fn execute(&self, input: Value, context: &ToolContext) -> Result<ToolResult, ToolError> {
@@ -854,6 +846,26 @@ mod tests {
         assert_eq!(eval_tool(None, "deepseek-v4-flash").name(), "rlm_eval");
         assert_eq!(RlmConfigureTool.name(), "rlm_configure");
         assert_eq!(RlmCloseTool.name(), "rlm_close");
+    }
+
+    /// `rlm_open` and `rlm_eval` run a Python kernel as a plain local
+    /// interpreter — no sandbox — so they are gated like `exec_shell`
+    /// (`ExecutesCode` ⇒ `Required`), never auto-approved. The read-only
+    /// object listing stays `Auto`.
+    #[test]
+    fn kernel_tools_require_approval() {
+        assert_eq!(
+            RlmOpenTool.approval_requirement(),
+            ApprovalRequirement::Required
+        );
+        assert_eq!(
+            eval_tool(None, "deepseek-v4-flash").approval_requirement(),
+            ApprovalRequirement::Required
+        );
+        assert_eq!(
+            RlmSessionObjectsTool.approval_requirement(),
+            ApprovalRequirement::Auto
+        );
     }
 
     #[test]

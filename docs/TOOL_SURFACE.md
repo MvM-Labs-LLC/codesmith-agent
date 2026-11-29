@@ -259,7 +259,8 @@ The `workflow` tool is model-writable orchestration: the model writes one
 Python script, it runs on a one-shot kernel, and it coordinates
 sub-agents through helpers injected before the script. The kernel is a
 plain `python3` child with the user's privileges — not sandboxed — and the
-call is auto-approved.
+call requires approval (`Required`, the same tier as `exec_shell`); plan
+mode refuses it like every other code-executing tool.
 
 | Tool | Niche |
 |---|---|
@@ -296,9 +297,9 @@ RLM is now persistent as well:
 | `rlm_configure` | Adjust output feedback and child-query timeout/depth. |
 | `rlm_close` | Shut down the Python runtime and return final session stats. |
 
-`rlm_eval` executes its code in a plain `python3` child — the user's
-privileges, no sandbox — and is auto-approved; `exec_shell` is the gated path
-for anything that should prompt.
+`rlm_open` and `rlm_eval` run their Python in a plain `python3` child —
+the user's privileges, no sandbox — so both require approval (`Required`,
+the same tier as `exec_shell`).
 
 `rlm_open` also accepts `session_object`, a stable ref returned by
 `rlm_session_objects`, such as `session://active/system_prompt`,

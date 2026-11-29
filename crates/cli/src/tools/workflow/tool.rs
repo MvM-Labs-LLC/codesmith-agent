@@ -21,7 +21,7 @@ use async_trait::async_trait;
 use serde_json::{Value, json};
 
 use codesmith_agent_runtime::tools::spec::{
-    ApprovalRequirement, ToolCapability, ToolContext, ToolError, ToolResult, ToolSpec,
+    ToolCapability, ToolContext, ToolError, ToolResult, ToolSpec,
 };
 use codesmith_agent_runtime::workflow::{
     MAX_WORKFLOW_AGENTS, SubAgentObjective, SubAgentRunResult, SubAgentSpawner, WorkflowEngine,
@@ -164,22 +164,14 @@ impl ToolSpec for WorkflowTool {
         })
     }
 
+    /// `ExecutesCode` and no override: the kernel runs model-authored
+    /// Python on a local interpreter with no OS sandbox, so the default
+    /// `Required` applies — the same gate as `exec_shell`. Plan mode's
+    /// execution gate refuses the tool for the same reason; it is not
+    /// exempt like the spawn family, whose children are narrowed by their
+    /// own registries (the kernel is narrowed by nothing).
     fn capabilities(&self) -> Vec<ToolCapability> {
-        vec![
-            ToolCapability::ExecutesCode,
-            // Orchestration is session management like the spawn family —
-            // the children's own registries are what plan mode narrows.
-            ToolCapability::AllowedInPlanMode,
-        ]
-    }
-
-    fn approval_requirement(&self) -> ApprovalRequirement {
-        // Same tier as `agent_open`/`agent_run`: the spawned children
-        // inherit the parent's approval posture as their ceiling. The
-        // kernel itself runs model-authored Python on a local interpreter
-        // with no OS sandbox, so this Auto is a product decision left open:
-        // it is the one code-executing surface that does not prompt.
-        ApprovalRequirement::Auto
+        vec![ToolCapability::ExecutesCode]
     }
 
     async fn execute(&self, input: Value, context: &ToolContext) -> Result<ToolResult, ToolError> {
@@ -421,6 +413,7 @@ impl SubAgentSpawner for CliSubAgentSpawner {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use codesmith_agent_runtime::tools::spec::ApprovalRequirement;
     use std::sync::Mutex;
     use std::time::Instant;
 
@@ -577,6 +570,23 @@ mod tests {
         assert!(
             !description.contains("sandboxed"),
             "the workflow kernel is not sandboxed: {description}"
+        );
+    }
+
+    /// The kernel runs model-authored Python on a local interpreter with no
+    /// sandbox: gated like `exec_shell` (`ExecutesCode` ⇒ `Required`), and
+    /// plan mode — which refuses code-executing tools — does not exempt it.
+    #[test]
+    fn requires_approval_and_plan_mode_does_not_exempt_it() {
+        let (tool, _context) = tool_with(Arc::new(RecordedSpawner {
+            calls: Mutex::new(Vec::new()),
+        }));
+        assert_eq!(tool.approval_requirement(), ApprovalRequirement::Required);
+        assert!(
+            !tool
+                .capabilities()
+                .contains(&ToolCapability::AllowedInPlanMode),
+            "plan mode refuses code-executing tools; the kernel is one"
         );
     }
 
