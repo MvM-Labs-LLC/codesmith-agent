@@ -38,7 +38,7 @@ use self::registry::Command;
 use super::state::ReplState;
 use crate::app_state::AppMode;
 use crate::presets;
-use codesmith_agent_runtime::ops::Op;
+use codesmith_agent_runtime::ops::{Op, TurnPosture};
 
 /// Dispatch one `/command args…` line. Returns `true` when the REPL
 /// should exit.
@@ -141,6 +141,9 @@ pub async fn dispatch(state: &mut ReplState, line: &str) -> bool {
         }
         Command::Mode => {
             cmd_mode(state, &arg_str);
+            // Every command that can move the posture re-states it to the
+            // engine (`sync_engine_posture`).
+            sync_engine_posture(state);
             false
         }
         // Upstream #1247 kept /plan and /agent as compatibility shorthands
@@ -148,23 +151,28 @@ pub async fn dispatch(state: &mut ReplState, line: &str) -> bool {
         // plan is a state you leave, not a ring stop you toggle past.
         Command::Plan => {
             cmd_plan(state, &arg_str);
+            sync_engine_posture(state);
             false
         }
         Command::Agent => {
             cmd_mode(state, info.name);
+            sync_engine_posture(state);
             false
         }
         Command::Permission => {
             cmd_permission(state, &arg_str);
+            sync_engine_posture(state);
             false
         }
         Command::Yolo => {
             state.set_mode(AppMode::Yolo);
             println!("{}", "YOLO mode: shell + trust + auto-approve ON".yellow());
+            sync_engine_posture(state);
             false
         }
         Command::Preset => {
             cmd_preset(state, &arg_str);
+            sync_engine_posture(state);
             false
         }
         Command::Provider => {
@@ -384,6 +392,8 @@ pub async fn dispatch(state: &mut ReplState, line: &str) -> bool {
         }
         Command::Config => {
             config_cmds::config_command(state, &arg_str);
+            // `/config approval_mode …` is an approval-posture switch.
+            sync_engine_posture(state);
             false
         }
         Command::Settings => {
@@ -410,6 +420,7 @@ pub async fn dispatch(state: &mut ReplState, line: &str) -> bool {
                     Some(&arg_str)
                 },
             );
+            sync_engine_posture(state);
             false
         }
         Command::Slop => {
@@ -1286,6 +1297,51 @@ fn cmd_plan(state: &mut ReplState, arg: &str) {
     }
 }
 
+/// Re-state the host's posture to the engine after a command moved it, so a
+/// turn the engine synthesizes while idle (idle wake, goal round) runs under
+/// the switch instead of the last real turn's. `ReplState` is the REPL's
+/// source of truth and `submit` states it on every real `Op::SendMessage`;
+/// this is the same statement for the turns no user message precedes.
+/// Fire-and-forget: the op is queued ahead of any synthesized turn (the op
+/// loop claims queued ops before its idle wake) and starts no turn itself.
+///
+/// Known limitation: only commands go through here. A mode change made by
+/// a key binding (`Shift+Tab` calls `ReplState::set_mode` from the key
+/// handler) reaches the engine with the next real turn.
+pub(crate) fn sync_engine_posture(state: &ReplState) {
+    let Some(engine) = state.engine.as_ref() else {
+        return;
+    };
+    // No runtime, no engine loop to tell: plain unit tests build a
+    // `ReplState` and switch modes without one.
+    let Ok(runtime) = tokio::runtime::Handle::try_current() else {
+        return;
+    };
+    let op = engine_posture_op(state);
+    let tx = engine.tx_op.clone();
+    runtime.spawn(async move {
+        if let Err(err) = tx.send(op).await {
+            crate::logging::warn(format!("engine posture sync failed: {err}"));
+        }
+    });
+}
+
+/// The [`Op::ChangeMode`] stating the host's current posture — the fields
+/// `submit` puts on every `Op::SendMessage`.
+fn engine_posture_op(state: &ReplState) -> Op {
+    Op::ChangeMode {
+        posture: TurnPosture {
+            mode: state.mode,
+            allow_shell: state.allow_shell,
+            trust_mode: state.trust_mode,
+            auto_approve: state.approval_mode == codesmith_agent_runtime::mode::ApprovalMode::Auto,
+            approval_mode: state.approval_mode,
+            allowed_tools: state.active_allowed_tools.clone(),
+            blocked_tools: state.active_blocked_tools.clone().unwrap_or_default(),
+        },
+    }
+}
+
 /// The general-agent permission preset a mode currently represents. `plan` and
 /// `coordinator` are derived values outside the selectable table.
 fn permission_preset(mode: AppMode) -> &'static str {
@@ -1716,6 +1772,41 @@ mod tests {
             plain.approval_mode,
             codesmith_agent_runtime::mode::ApprovalMode::default()
         );
+    }
+
+    /// The op a posture sync sends is the posture `submit` would put on the
+    /// next real turn. A Yolo switch turns shell, trust and auto-approve on
+    /// together, and the active tool lists ride along.
+    #[test]
+    fn engine_posture_op_states_the_host_posture() {
+        let mut state = ReplState::new(test_options(), &crate::config::Config::default());
+        let Op::ChangeMode { posture } = engine_posture_op(&state) else {
+            panic!("the posture op is a ChangeMode");
+        };
+        assert_eq!(posture.mode, AppMode::Agent);
+        assert!(
+            !posture.trust_mode && !posture.auto_approve,
+            "startup posture is untrusted: {posture:?}"
+        );
+        assert!(posture.allowed_tools.is_none() && posture.blocked_tools.is_empty());
+
+        state.set_mode(AppMode::Yolo);
+        state.active_allowed_tools = Some(vec!["read_file".to_string()]);
+        state.active_blocked_tools = Some(vec!["exec_shell".to_string()]);
+        let Op::ChangeMode { posture } = engine_posture_op(&state) else {
+            panic!("the posture op is a ChangeMode");
+        };
+        assert_eq!(posture.mode, AppMode::Yolo);
+        assert!(posture.allow_shell && posture.trust_mode && posture.auto_approve);
+        assert_eq!(
+            posture.approval_mode,
+            codesmith_agent_runtime::mode::ApprovalMode::Auto
+        );
+        assert_eq!(
+            posture.allowed_tools.as_deref(),
+            Some(&["read_file".to_string()][..])
+        );
+        assert_eq!(posture.blocked_tools, ["exec_shell"]);
     }
 
     struct PresetScratch {

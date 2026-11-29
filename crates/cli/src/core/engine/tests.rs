@@ -5446,6 +5446,210 @@ async fn idle_wake_turn_keeps_the_model_set_between_turns() {
     );
 }
 
+/// The model-visible tool names of the (single) `TurnComplete` among
+/// `events`, sorted so two turns' surfaces compare directly.
+fn turn_catalog(events: &[Event]) -> Vec<String> {
+    let Event::TurnComplete {
+        tool_catalog: Some(catalog),
+        ..
+    } = events
+        .iter()
+        .find(|event| matches!(event, Event::TurnComplete { .. }))
+        .expect("the turn completes")
+    else {
+        panic!("TurnComplete carries the turn's tool catalog");
+    };
+    let mut names: Vec<String> = catalog.iter().map(|tool| tool.name.clone()).collect();
+    names.sort();
+    names
+}
+
+/// The system prompt the turn published in its `SessionUpdated`.
+fn turn_system_prompt(events: &[Event]) -> SystemPrompt {
+    events
+        .iter()
+        .find_map(|event| match event {
+            Event::SessionUpdated {
+                system_prompt: Some(prompt),
+                ..
+            } => Some(prompt.clone()),
+            _ => None,
+        })
+        .expect("the turn publishes its system prompt")
+}
+
+/// The posture of a narrowed Plan turn: no shell, untrusted, approvals on,
+/// one read tool.
+fn plan_posture() -> codesmith_agent_runtime::ops::TurnPosture {
+    codesmith_agent_runtime::ops::TurnPosture {
+        mode: AppMode::Plan,
+        allow_shell: false,
+        trust_mode: false,
+        auto_approve: false,
+        approval_mode: ApprovalMode::Suggest,
+        allowed_tools: Some(vec!["read_file".to_string()]),
+        blocked_tools: Vec::new(),
+    }
+}
+
+/// An `Op::SendMessage` for a simple turn under `posture`.
+fn send_op_under(content: &str, posture: codesmith_agent_runtime::ops::TurnPosture) -> Op {
+    let mut op = make_send_op(content);
+    let Op::SendMessage {
+        mode,
+        allow_shell,
+        trust_mode,
+        auto_approve,
+        approval_mode,
+        allowed_tools,
+        blocked_tools,
+        ..
+    } = &mut op
+    else {
+        unreachable!("make_send_op builds a SendMessage");
+    };
+    *mode = posture.mode;
+    *allow_shell = posture.allow_shell;
+    *trust_mode = posture.trust_mode;
+    *auto_approve = posture.auto_approve;
+    *approval_mode = posture.approval_mode;
+    *allowed_tools = posture.allowed_tools;
+    *blocked_tools = posture.blocked_tools;
+    op
+}
+
+/// A synthesized turn takes the posture the host recorded between turns.
+/// `Op::ChangeMode` folds it into the snapshot and into the fields a real
+/// turn writes, so an idle-wake turn after a switch to a narrowed Plan
+/// posture gets exactly the tool surface and system prompt a real Plan turn
+/// gets — not the trusted, auto-approving Agent posture the last real turn
+/// ran with.
+#[tokio::test]
+async fn idle_wake_turn_takes_the_posture_recorded_between_turns() {
+    let _env = HermeticEnv::new();
+    let tmp = tempdir().expect("tempdir");
+    let mock = MockLlmClient::new(vec![
+        canned::simple_text_turn("first turn done"),
+        canned::simple_text_turn("coordinated"),
+        canned::simple_text_turn("a real plan turn"),
+    ]);
+    let mut config = test_engine_config(tmp.path());
+    config.idle_wake = true;
+    let (handle, _mock_arc) = spawn_engine_with_mock(config, mock);
+
+    handle.send(make_send_op("hello")).await.expect("send op");
+    let first = collect_until_turn_complete(&handle).await;
+    assert!(
+        turn_catalog(&first)
+            .iter()
+            .any(|name| name == "search_sessions"),
+        "the first turn ran with the unrestricted Agent surface"
+    );
+
+    // `/mode plan` while idle: recorded, no turn running.
+    let plan = plan_posture();
+    handle
+        .send(Op::ChangeMode {
+            posture: plan.clone(),
+        })
+        .await
+        .expect("record posture");
+
+    handle
+        .tx_subagent_completion
+        .send(parked_completion("agent_a", "Surveyed the tree"));
+    let second = tokio::time::timeout(
+        std::time::Duration::from_secs(10),
+        collect_until_turn_complete(&handle),
+    )
+    .await
+    .expect("idle wake synthesizes the next turn");
+    assert!(turn_started_tag(&second));
+
+    // What a real turn under the same posture gets.
+    handle
+        .send(send_op_under("a real plan turn", plan))
+        .await
+        .expect("send op");
+    let third = collect_until_turn_complete(&handle).await;
+
+    assert_eq!(
+        turn_catalog(&second),
+        turn_catalog(&third),
+        "the synthesized turn's tool surface is the one a real turn under the \
+         recorded posture gets"
+    );
+    assert!(
+        !turn_catalog(&second)
+            .iter()
+            .any(|name| name == "search_sessions"),
+        "the replaced posture's surface is gone"
+    );
+    assert_eq!(
+        turn_system_prompt(&second),
+        turn_system_prompt(&third),
+        "the synthesized turn's system prompt is the one a real turn under the \
+         recorded posture gets"
+    );
+    assert_ne!(
+        turn_system_prompt(&second),
+        turn_system_prompt(&first),
+        "the synthesized turn left the last real turn's posture"
+    );
+}
+
+/// `Op::ChangeMode` starts no turn, and a real turn states its own posture:
+/// recorded while idle with nothing parked, the op returns the loop to its
+/// idle wait, and the next `Op::SendMessage` runs under the posture it
+/// carries — not the recorded one.
+#[tokio::test]
+async fn change_mode_starts_no_turn_and_a_real_turn_keeps_its_own_posture() {
+    let _env = HermeticEnv::new();
+    let tmp = tempdir().expect("tempdir");
+    let mock = MockLlmClient::new(vec![
+        canned::simple_text_turn("first turn done"),
+        canned::simple_text_turn("second turn done"),
+    ]);
+    let mut config = test_engine_config(tmp.path());
+    config.idle_wake = true;
+    let (handle, mock_arc) = spawn_engine_with_mock(config, mock);
+
+    handle.send(make_send_op("hello")).await.expect("send op");
+    let first = collect_until_turn_complete(&handle).await;
+
+    handle
+        .send(Op::ChangeMode {
+            posture: plan_posture(),
+        })
+        .await
+        .expect("record posture");
+
+    // Nothing is parked and the op started nothing: no turn, no request.
+    let leaked = tokio::time::timeout(
+        std::time::Duration::from_millis(750),
+        collect_until_turn_complete(&handle),
+    )
+    .await;
+    assert!(leaked.is_err(), "a posture record must not start a turn");
+    drop(leaked);
+    assert_eq!(mock_arc.captured_requests().len(), 1);
+
+    handle
+        .send(make_send_op("a real agent turn"))
+        .await
+        .expect("send op");
+    let second = collect_until_turn_complete(&handle).await;
+    assert!(
+        !turn_started_tag(&second),
+        "the real turn is not synthesized"
+    );
+    assert_eq!(
+        turn_catalog(&second),
+        turn_catalog(&first),
+        "the real turn runs under the posture its own op states"
+    );
+}
+
 /// Idle wake off (the default): the same completion stays parked — no
 /// synthesized turn — and the NEXT user turn's pre-request drain delivers
 /// it. Pins the old behavior for hosts that leave the flag off.

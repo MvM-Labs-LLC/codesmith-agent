@@ -48,6 +48,7 @@ use crate::tools::spec::{ApprovalRequirement, ToolError, ToolResult};
 use crate::utils::spawn_supervised;
 use codesmith_session::zones::RebuildReason;
 
+use self::idle_wake::rebind_posture;
 use super::capacity::{
     CapacityController, CapacityDecision, CapacityObservationInput, CapacitySnapshot,
     GuardrailAction, ReplayOutcome, RiskBand, TargetedRefreshOutcome,
@@ -58,7 +59,7 @@ use super::capacity_memory::{
 };
 use super::coherence::{CoherenceSignal, CoherenceState, next_coherence_state};
 use super::events::{Event, TurnOutcomeStatus};
-use super::ops::Op;
+use super::ops::{Op, TurnPosture};
 use super::session::Session;
 use super::turn::{TurnContext, TurnToolCall, post_turn_snapshot, pre_turn_snapshot};
 
@@ -284,7 +285,8 @@ pub struct Engine {
     /// posture, tool lists, …) with the session's current model; only the
     /// content is replaced with the wake notice. `None` until the first
     /// user-driven turn. A host-side switch made without sending a turn
-    /// does not reach it (see `idle_wake`'s known limitations).
+    /// reaches it through `Op::ChangeMode`, which folds its
+    /// [`TurnPosture`] into the snapshot (see `engine::idle_wake`).
     pub(crate) last_send_op: Option<Op>,
     /// The next `Op::SendMessage` the op loop runs is engine-synthesized
     /// (idle wake / goal round). Set on the op-loop task immediately before
@@ -906,11 +908,25 @@ impl Engine {
                         }
                     }
                 }
-                Op::ChangeMode { mode } => {
-                    let _ = self
-                        .tx_event
-                        .send(Event::status(format!("Mode changed to: {mode:?}")))
-                        .await;
+                Op::ChangeMode { posture } => {
+                    // A switch the host made between turns — a `/mode`, a
+                    // trust or approval toggle, a runtime-API `PATCH`. The
+                    // same bookkeeping a real turn does at
+                    // `handle_send_message`, plus the snapshot a synthesized
+                    // turn reuses (`engine::idle_wake`). Starts no turn: ops
+                    // are claimed here, between turns, so a turn that was
+                    // already running kept its own posture.
+                    rebind_posture(self.last_send_op.as_mut(), &posture);
+                    self.adopt_posture(&posture);
+                    tracing::debug!(
+                        target: "codesmith::engine",
+                        "host posture recorded between turns: mode={:?} allow_shell={} \
+                         trust_mode={} auto_approve={}",
+                        posture.mode,
+                        posture.allow_shell,
+                        posture.trust_mode,
+                        posture.auto_approve
+                    );
                 }
                 Op::SetModel { model } => {
                     self.session.auto_model = model.trim().eq_ignore_ascii_case("auto");
@@ -1473,6 +1489,28 @@ impl Engine {
         msg
     }
 
+    /// Make `posture` the posture the next turn is assembled under. Every
+    /// real `Op::SendMessage` runs this at `handle_send_message`; between
+    /// turns the op loop runs it for `Op::ChangeMode` alone, so
+    /// `Op::EditLastTurn` — which reads these fields, not the snapshot —
+    /// and a synthesized turn find the host's switch here instead of
+    /// waiting for the next user message.
+    fn adopt_posture(&mut self, posture: &TurnPosture) {
+        self.last_dispatched_mode = Some(posture.mode);
+        self.config.allowed_tools.clone_from(&posture.allowed_tools);
+        self.config.blocked_tools.clone_from(&posture.blocked_tools);
+        self.session.allow_shell = posture.allow_shell;
+        self.config.allow_shell = posture.allow_shell;
+        self.session.trust_mode = posture.trust_mode;
+        self.config.trust_mode = posture.trust_mode;
+        self.session.auto_approve = posture.auto_approve;
+        self.session.approval_mode = if posture.auto_approve {
+            crate::mode::ApprovalMode::Auto
+        } else {
+            posture.approval_mode
+        };
+    }
+
     /// Handle a send message operation
     #[allow(clippy::too_many_arguments)]
     async fn handle_send_message(
@@ -1499,7 +1537,6 @@ impl Engine {
         let synthesized = std::mem::take(&mut self.synthesizing);
         // Reset cancel token for fresh turn (in case previous was cancelled)
         self.reset_cancel_token();
-        self.last_dispatched_mode = Some(mode);
         // Round 10 TODO-69 — a turn is executing from here until the final
         // `TurnComplete` (cleared just before it is sent). Frontends use this
         // to keep pumping when their own turn queues behind a synthesized
@@ -1681,24 +1718,21 @@ impl Engine {
                 false,
             );
         }
-        self.config.allowed_tools = allowed_tools;
-        self.config.blocked_tools = blocked_tools;
+        self.adopt_posture(&TurnPosture {
+            mode,
+            allow_shell,
+            trust_mode,
+            auto_approve,
+            approval_mode,
+            allowed_tools,
+            blocked_tools,
+        });
         self.session.reasoning_effort = reasoning_effort;
         self.session.reasoning_effort_auto = reasoning_effort_auto;
         self.session.auto_model = auto_model;
-        self.session.allow_shell = allow_shell;
-        self.config.allow_shell = allow_shell;
-        self.session.trust_mode = trust_mode;
-        self.config.trust_mode = trust_mode;
         self.config.translation_enabled = translation_enabled;
         self.config.show_thinking = show_thinking;
         self.config.is_simple = is_simple;
-        self.session.auto_approve = auto_approve;
-        self.session.approval_mode = if auto_approve {
-            crate::mode::ApprovalMode::Auto
-        } else {
-            approval_mode
-        };
 
         // Update system prompt to match current mode and include persisted compaction context.
         self.refresh_system_prompt_offloaded(mode).await;

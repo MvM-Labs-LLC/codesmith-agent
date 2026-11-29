@@ -44,7 +44,7 @@ use crate::models::{ContentBlock, Message, SystemPrompt, Usage};
 use crate::task_manager::wrap_task_manager;
 use crate::tools::plan::new_shared_plan_state;
 use crate::tools::todo::new_shared_todo_list;
-use codesmith_agent_runtime::ops::Op;
+use codesmith_agent_runtime::ops::{Op, TurnPosture};
 use codesmith_agent_runtime::tool_state::goal::{
     GoalSnapshot, SharedGoalState, new_shared_goal_state, new_shared_goal_state_from_host,
 };
@@ -1953,6 +1953,41 @@ impl RuntimeThreadManager {
             })
             .await?;
 
+        // A posture change on a loaded thread reaches the engine without a
+        // turn, so a turn it synthesizes while idle runs under it. The
+        // reader's approval auto-decision already reads this record; the
+        // engine's own posture — mode, tool surface, trust — used to move
+        // only with the next real turn.
+        if changes
+            .keys()
+            .any(|key| POSTURE_FIELDS.contains(&key.as_str()))
+        {
+            let engine = self
+                .active
+                .lock()
+                .await
+                .engines
+                .get(id)
+                .map(|state| state.engine.clone());
+            if let Some(engine) = engine {
+                let posture = thread_posture(
+                    parse_mode(&thread.mode),
+                    thread.allow_shell,
+                    thread.trust_mode,
+                    thread.auto_approve,
+                );
+                if let Err(err) = engine.send(Op::ChangeMode { posture }).await {
+                    // The record is the source of truth and is already
+                    // updated; a dead engine is rebuilt from it at the
+                    // thread's next use.
+                    tracing::warn!(
+                        "failed to record the patched posture with thread '{}': {err:#}",
+                        thread.id
+                    );
+                }
+            }
+        }
+
         if !changes.is_empty() {
             self.emit_event(
                 &thread.id,
@@ -2707,29 +2742,26 @@ impl RuntimeThreadManager {
             )
             .await?;
 
+            let posture = thread_posture(mode, allow_shell, trust_mode, auto_approve);
             engine
                 .send(Op::SendMessage {
                     content: content.clone(),
                     image_paths,
-                    mode,
+                    mode: posture.mode,
                     model: model.clone(),
                     goal_objective: None,
                     reasoning_effort: reasoning_effort.clone(),
                     reasoning_effort_auto: auto_model,
                     auto_model,
-                    allow_shell,
-                    trust_mode,
-                    auto_approve,
+                    allow_shell: posture.allow_shell,
+                    trust_mode: posture.trust_mode,
+                    auto_approve: posture.auto_approve,
                     translation_enabled: false,
                     show_thinking,
                     is_simple,
-                    allowed_tools: None,
-                    blocked_tools: Vec::new(),
-                    approval_mode: if auto_approve {
-                        codesmith_agent_runtime::mode::ApprovalMode::Auto
-                    } else {
-                        codesmith_agent_runtime::mode::ApprovalMode::Suggest
-                    },
+                    allowed_tools: posture.allowed_tools,
+                    blocked_tools: posture.blocked_tools,
+                    approval_mode: posture.approval_mode,
                 })
                 .await
                 .map_err(|e| anyhow!("Failed to start turn: {e}"))
@@ -3739,8 +3771,11 @@ impl RuntimeThreadManager {
     ) -> Result<String> {
         // The reader was spawned with a copy of the record; a `PATCH` since
         // then — `auto_approve` turned off, most importantly — must govern
-        // this turn too. The engine's own config is not refreshed (known
-        // limitation: a separate decision).
+        // this turn too. (`update_thread` also records a posture `PATCH`
+        // with `Op::ChangeMode`, so the engine's own posture follows from
+        // the next turn on. This read still covers a turn that was already
+        // running, and `remember_thread_auto_approve`, which flips the
+        // record without telling the engine.)
         let fresh = self.get_thread(&thread.id).await?;
         let thread = &fresh;
         let now = Utc::now();
@@ -5291,6 +5326,35 @@ fn parse_mode(mode: &str) -> AppMode {
     }
 }
 
+/// The `UpdateThreadRequest` fields that move a thread's turn posture.
+const POSTURE_FIELDS: [&str; 4] = ["mode", "allow_shell", "trust_mode", "auto_approve"];
+
+/// The posture a turn of a runtime thread runs under, off the flags that
+/// govern it. `start_turn` sends it (with the request's overrides applied)
+/// and a posture `PATCH` records it with `Op::ChangeMode`, so a turn the
+/// engine synthesizes between client turns runs under the posture the next
+/// `start_turn` would send.
+fn thread_posture(
+    mode: AppMode,
+    allow_shell: bool,
+    trust_mode: bool,
+    auto_approve: bool,
+) -> TurnPosture {
+    TurnPosture {
+        mode,
+        allow_shell,
+        trust_mode,
+        auto_approve,
+        approval_mode: if auto_approve {
+            codesmith_agent_runtime::mode::ApprovalMode::Auto
+        } else {
+            codesmith_agent_runtime::mode::ApprovalMode::Suggest
+        },
+        allowed_tools: None,
+        blocked_tools: Vec::new(),
+    }
+}
+
 fn tool_kind_for_name(name: &str) -> TurnItemKind {
     let lower = name.to_ascii_lowercase();
     if lower == "exec_shell" || lower == "exec_shell_wait" || lower == "exec_shell_interact" {
@@ -6497,6 +6561,66 @@ pub(crate) mod tests {
             Some(Op::SendMessage { auto_approve, .. }) => assert!(auto_approve),
             other => panic!("expected SendMessage op, got {other:?}"),
         }
+
+        Ok(())
+    }
+
+    /// A posture `PATCH` on a loaded thread reaches the engine without a
+    /// turn. The reader's approval auto-decision already read the record
+    /// (`idle_wake_turn_honours_a_later_patch_of_auto_approve`), but the
+    /// engine's own posture moved only with the next real turn, so a turn
+    /// it synthesized while idle ran under the posture the `PATCH` had just
+    /// replaced.
+    #[tokio::test]
+    async fn a_posture_patch_records_the_posture_with_the_loaded_engine() -> Result<()> {
+        let manager = test_manager(test_runtime_dir())?;
+        let thread = manager.create_thread(create_request(Some(true))).await?;
+        let harness = install_mock_engine(&manager, &thread.id).await;
+        let mut rx_op = harness.rx_op;
+
+        let updated = manager
+            .update_thread(
+                &thread.id,
+                UpdateThreadRequest {
+                    mode: Some("plan".to_string()),
+                    auto_approve: Some(false),
+                    ..Default::default()
+                },
+            )
+            .await?;
+
+        match tokio::time::timeout(Duration::from_secs(2), rx_op.recv()).await {
+            Ok(Some(Op::ChangeMode { posture })) => assert_eq!(
+                posture,
+                TurnPosture {
+                    mode: AppMode::Plan,
+                    allow_shell: updated.allow_shell,
+                    trust_mode: false,
+                    auto_approve: false,
+                    approval_mode: codesmith_agent_runtime::mode::ApprovalMode::Suggest,
+                    allowed_tools: None,
+                    blocked_tools: Vec::new(),
+                }
+            ),
+            other => panic!("expected a ChangeMode op, got {other:?}"),
+        }
+
+        // A `PATCH` that moves no posture field records nothing.
+        manager
+            .update_thread(
+                &thread.id,
+                UpdateThreadRequest {
+                    title: Some("renamed".to_string()),
+                    ..Default::default()
+                },
+            )
+            .await?;
+        assert!(
+            tokio::time::timeout(Duration::from_millis(200), rx_op.recv())
+                .await
+                .is_err(),
+            "a title PATCH must not record a posture"
+        );
 
         Ok(())
     }

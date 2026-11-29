@@ -27,6 +27,13 @@
 //!   real `Op::SendMessage` snapshot — its mode, approval posture and tool
 //!   lists — with the session's current model (`Op::SetModel` and
 //!   `Op::SyncSession` move it between turns).
+//! - **posture between turns** — a host that switches mode / shell / trust
+//!   / approval / tool lists without sending a turn states it with
+//!   `Op::ChangeMode` ([`TurnPosture`]). The op loop adopts it the way a
+//!   real turn does (`Engine::adopt_posture`) and [`rebind_posture`] folds
+//!   it into the snapshot, so a turn synthesized afterwards runs under the
+//!   switch. The op starts no turn: a queued op wins the idle select, and a
+//!   latched wake replays right after it.
 //! - **delivery** — the synthesized op goes through the *same*
 //!   `Op::SendMessage` arm as a user message; the executor's pre-request
 //!   drain (`HostAgentExecutor::drain_subagent_completions`, seam 1)
@@ -49,16 +56,20 @@
 //! - The synthesized turn's wake notice is a real user-role message (it
 //!   enters the transcript and the session journal, per "model-visible
 //!   means logged"); it is NOT prefix-cache-frozen content.
-//! - A mode or approval-posture switch the host made WITHOUT sending a turn
-//!   does not reach a synthesized turn: the engine learns those only from an
-//!   `Op::SendMessage` (no host sends `Op::ChangeMode`). The next real turn
-//!   carries them.
+//! - Only a host that sends `Op::ChangeMode` gets a between-turns switch:
+//!   the REPL's mode / permission / preset / approval / trust commands and
+//!   the runtime API's posture `PATCH` do. A REPL mode change made by a key
+//!   binding (`Shift+Tab`, i.e. `ReplState::set_mode` straight from the key
+//!   handler) and settings outside [`TurnPosture`] (reasoning effort,
+//!   `show_thinking`, `is_simple`, translation) still reach the engine with
+//!   the next real turn. ACP has no switch to send: every turn is `Agent`,
+//!   untrusted and not auto-approved.
 
 use super::inbox::followup_wake_pending;
 use super::runtime_event::{RuntimeEventKind, runtime_event_frame};
 use crate::engine::{Engine, TurnEnd};
 use crate::events::TurnOutcomeStatus;
-use crate::ops::Op;
+use crate::ops::{Op, TurnPosture};
 use crate::tool_state::goal::{
     GoalSnapshot, MAX_GOAL_ROUNDS, RoundDecision, render_continuation_prompt,
 };
@@ -174,6 +185,36 @@ fn rebind_to_session_model(op: &mut Op, session: &crate::session::Session) {
     }
 }
 
+/// Fold a host switch into the snapshot a synthesized turn reuses: every
+/// posture field of `snapshot` (an `Op::SendMessage`) takes `posture`'s
+/// value. The content, attachments, model route and presentation settings
+/// stay — the synthesized turn replaces the content and rebinds the model
+/// itself. `false` when no real turn ever ran: there is no snapshot to
+/// re-bind, and the first real turn states its own posture.
+pub(super) fn rebind_posture(snapshot: Option<&mut Op>, posture: &TurnPosture) -> bool {
+    let Some(Op::SendMessage {
+        mode,
+        allow_shell,
+        trust_mode,
+        auto_approve,
+        approval_mode,
+        allowed_tools,
+        blocked_tools,
+        ..
+    }) = snapshot
+    else {
+        return false;
+    };
+    *mode = posture.mode;
+    *allow_shell = posture.allow_shell;
+    *trust_mode = posture.trust_mode;
+    *auto_approve = posture.auto_approve;
+    *approval_mode = posture.approval_mode;
+    allowed_tools.clone_from(&posture.allowed_tools);
+    blocked_tools.clone_from(&posture.blocked_tools);
+    true
+}
+
 /// The remedy that lifts a goal pause. `/goal resume` only re-arms the
 /// status: it lifts neither the round cap (only a new objective resets the
 /// counter) nor a budget nobody raised — naming it for every reason sent the
@@ -209,6 +250,99 @@ XML unless the user explicitly asks to debug sub-agent internals."
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::mode::{AppMode, ApprovalMode};
+
+    /// An `Op::SendMessage` as a host states it, under the posture a
+    /// trusted, auto-approving Agent turn runs with.
+    fn send_op() -> Op {
+        Op::SendMessage {
+            content: "hello".to_string(),
+            image_paths: Vec::new(),
+            mode: AppMode::Agent,
+            model: "model-a".to_string(),
+            goal_objective: None,
+            reasoning_effort: None,
+            reasoning_effort_auto: false,
+            auto_model: false,
+            allow_shell: true,
+            trust_mode: true,
+            auto_approve: true,
+            approval_mode: ApprovalMode::Auto,
+            translation_enabled: false,
+            show_thinking: true,
+            is_simple: false,
+            allowed_tools: None,
+            blocked_tools: Vec::new(),
+        }
+    }
+
+    /// What the host switched to between turns: a narrowed Plan turn.
+    fn plan_posture() -> TurnPosture {
+        TurnPosture {
+            mode: AppMode::Plan,
+            allow_shell: false,
+            trust_mode: false,
+            auto_approve: false,
+            approval_mode: ApprovalMode::Suggest,
+            allowed_tools: Some(vec!["read_file".to_string()]),
+            blocked_tools: vec!["exec_shell".to_string()],
+        }
+    }
+
+    fn posture_of(op: &Op) -> TurnPosture {
+        let Op::SendMessage {
+            mode,
+            allow_shell,
+            trust_mode,
+            auto_approve,
+            approval_mode,
+            allowed_tools,
+            blocked_tools,
+            ..
+        } = op
+        else {
+            unreachable!("the snapshot is a SendMessage");
+        };
+        TurnPosture {
+            mode: *mode,
+            allow_shell: *allow_shell,
+            trust_mode: *trust_mode,
+            auto_approve: *auto_approve,
+            approval_mode: *approval_mode,
+            allowed_tools: allowed_tools.clone(),
+            blocked_tools: blocked_tools.clone(),
+        }
+    }
+
+    /// The snapshot a synthesized turn clones carries the host's switch on
+    /// every posture field. It used to keep the last real turn's, so an
+    /// idle-wake turn ran a Plan switch under the full trusted Agent
+    /// posture.
+    #[test]
+    fn a_host_switch_rebinds_the_whole_posture_of_the_snapshot() {
+        let mut op = send_op();
+        assert!(rebind_posture(Some(&mut op), &plan_posture()));
+        assert_eq!(posture_of(&op), plan_posture());
+
+        // Not posture: the message, the model and the presentation stay.
+        let Op::SendMessage {
+            content,
+            model,
+            show_thinking,
+            ..
+        } = op
+        else {
+            unreachable!("the snapshot is a SendMessage");
+        };
+        assert_eq!(content, "hello");
+        assert_eq!(model, "model-a");
+        assert!(show_thinking);
+    }
+
+    #[test]
+    fn a_switch_before_the_first_turn_has_no_snapshot_to_rebind() {
+        assert!(!rebind_posture(None, &plan_posture()));
+    }
 
     #[test]
     fn wake_message_is_internal_and_names_the_count() {
