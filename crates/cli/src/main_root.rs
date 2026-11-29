@@ -6887,6 +6887,72 @@ fn exec_outcome(status: Option<&str>, error: Option<&str>) -> Result<()> {
 
 /// `codesmith team-teammate` — run a single teammate turn in this process.
 ///
+/// What the team-teammate loop does with a sandbox-denied tool. A pane
+/// teammate has no human to ask: a run that does not auto-approve is denied
+/// outright (`None`), and an auto-approving one elevates only on the
+/// trust/YOLO opt-in. That opt-in is [`crate::auto_mode::decide_auto_elevation`]'s
+/// second argument and it is `trust_mode`, never `auto_approve` — approval
+/// bypass is not sandbox bypass. `trust_mode` is the lead's YOLO trust
+/// carried into the teammate (`--trust-mode`), so the target is full access.
+fn teammate_elevation_decision(
+    command: Option<&str>,
+    auto_approve: bool,
+    trust_mode: bool,
+) -> Option<crate::auto_mode::AutoElevationDecision> {
+    if !auto_approve {
+        return None;
+    }
+    Some(crate::auto_mode::decide_auto_elevation(
+        command,
+        trust_mode,
+        crate::sandbox::SandboxPolicy::DangerFullAccess,
+    ))
+}
+
+#[cfg(test)]
+mod teammate_elevation_tests {
+    use super::teammate_elevation_decision;
+    use crate::auto_mode::AutoElevationDecision;
+    use crate::sandbox::SandboxPolicy;
+
+    /// Auto-approve alone never elevates — the contract
+    /// `auto_mode::decide_denies_when_not_allowed_and_not_dangerous` pins for
+    /// the decider. This loop used to pass `auto_approve` as the opt-in, so
+    /// an auto-approved teammate re-ran a sandbox-denied command with full
+    /// access.
+    #[test]
+    fn an_auto_approved_teammate_without_trust_is_denied_elevation() {
+        let decision = teammate_elevation_decision(Some("cargo build"), true, false);
+        assert!(
+            matches!(
+                &decision,
+                Some(AutoElevationDecision::Deny { reason })
+                    if reason.contains("does not bypass the sandbox")
+            ),
+            "unexpected decision: {decision:?}"
+        );
+    }
+
+    #[test]
+    fn a_trusted_auto_approved_teammate_elevates_unless_the_command_is_catastrophic() {
+        assert!(matches!(
+            teammate_elevation_decision(Some("cargo build"), true, true),
+            Some(AutoElevationDecision::ElevateTo(
+                SandboxPolicy::DangerFullAccess
+            ))
+        ));
+        assert!(matches!(
+            teammate_elevation_decision(Some("rm -rf /"), true, true),
+            Some(AutoElevationDecision::Deny { .. })
+        ));
+    }
+
+    #[test]
+    fn a_teammate_that_does_not_auto_approve_gets_no_elevation_decision() {
+        assert!(teammate_elevation_decision(Some("cargo build"), false, true).is_none());
+    }
+}
+
 /// Invoked by the tmux / iTerm2 pane backends. Loads the teammate's
 /// registration from the on-disk team file, runs the assigned prompt
 /// through the headless agent engine with the team context attached (so
@@ -7109,30 +7175,20 @@ pub(crate) async fn run_team_teammate(config: &Config, args: TeamTeammateArgs) -
                 command,
                 denial_reason,
                 ..
-            } => {
-                if auto_approve {
-                    let decision = crate::auto_mode::decide_auto_elevation(
-                        command.as_deref(),
-                        auto_approve,
-                        crate::sandbox::SandboxPolicy::DangerFullAccess,
-                    );
-                    match decision {
-                        crate::auto_mode::AutoElevationDecision::Deny { reason } => {
-                            eprintln!("sandbox denied {tool_name}: {reason}");
-                            let _ = engine_handle.deny_tool_call(tool_id).await;
-                        }
-                        crate::auto_mode::AutoElevationDecision::ElevateTo(policy) => {
-                            eprintln!(
-                                "sandbox denied {tool_name}: {denial_reason} (auto-elevating)"
-                            );
-                            let _ = engine_handle.retry_tool_with_policy(tool_id, policy).await;
-                        }
-                    }
-                } else {
+            } => match teammate_elevation_decision(command.as_deref(), auto_approve, trust_mode) {
+                Some(crate::auto_mode::AutoElevationDecision::Deny { reason }) => {
+                    eprintln!("sandbox denied {tool_name}: {reason}");
+                    let _ = engine_handle.deny_tool_call(tool_id).await;
+                }
+                Some(crate::auto_mode::AutoElevationDecision::ElevateTo(policy)) => {
+                    eprintln!("sandbox denied {tool_name}: {denial_reason} (auto-elevating)");
+                    let _ = engine_handle.retry_tool_with_policy(tool_id, policy).await;
+                }
+                None => {
                     eprintln!("sandbox denied {tool_name}: {denial_reason}");
                     let _ = engine_handle.deny_tool_call(tool_id).await;
                 }
-            }
+            },
             Event::Error { envelope, .. } => {
                 turn_error = Some(envelope.message.clone());
                 eprintln!("error: {}", envelope.message);
