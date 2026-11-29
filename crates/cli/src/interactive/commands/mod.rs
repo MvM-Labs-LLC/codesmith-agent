@@ -139,11 +139,11 @@ pub async fn dispatch(state: &mut ReplState, line: &str) -> bool {
             cmd_model(state, &arg_str).await;
             false
         }
+        // /mode, /plan, /agent, /permission and /yolo move the posture through
+        // `ReplState::set_mode` / `set_approval_mode`, which state it to the
+        // engine themselves (`sync_engine_posture`).
         Command::Mode => {
             cmd_mode(state, &arg_str);
-            // Every command that can move the posture re-states it to the
-            // engine (`sync_engine_posture`).
-            sync_engine_posture(state);
             false
         }
         // Upstream #1247 kept /plan and /agent as compatibility shorthands
@@ -151,25 +151,23 @@ pub async fn dispatch(state: &mut ReplState, line: &str) -> bool {
         // plan is a state you leave, not a ring stop you toggle past.
         Command::Plan => {
             cmd_plan(state, &arg_str);
-            sync_engine_posture(state);
             false
         }
         Command::Agent => {
             cmd_mode(state, info.name);
-            sync_engine_posture(state);
             false
         }
         Command::Permission => {
             cmd_permission(state, &arg_str);
-            sync_engine_posture(state);
             false
         }
         Command::Yolo => {
             state.set_mode(AppMode::Yolo);
             println!("{}", "YOLO mode: shell + trust + auto-approve ON".yellow());
-            sync_engine_posture(state);
             false
         }
+        // The commands below set posture fields without going through the
+        // setters, so each re-states the posture itself.
         Command::Preset => {
             cmd_preset(state, &arg_str);
             sync_engine_posture(state);
@@ -1297,7 +1295,7 @@ fn cmd_plan(state: &mut ReplState, arg: &str) {
     }
 }
 
-/// Re-state the host's posture to the engine after a command moved it, so a
+/// Re-state the host's posture to the engine after the host moved it, so a
 /// turn the engine synthesizes while idle (idle wake, goal round) runs under
 /// the switch instead of the last real turn's. `ReplState` is the REPL's
 /// source of truth and `submit` states it on every real `Op::SendMessage`;
@@ -1305,9 +1303,14 @@ fn cmd_plan(state: &mut ReplState, arg: &str) {
 /// Fire-and-forget: the op is queued ahead of any synthesized turn (the op
 /// loop claims queued ops before its idle wake) and starts no turn itself.
 ///
-/// Known limitation: only commands go through here. A mode change made by
-/// a key binding (`Shift+Tab` calls `ReplState::set_mode` from the key
-/// handler) reaches the engine with the next real turn.
+/// `ReplState::set_mode` and `set_approval_mode` call this, so key bindings
+/// (`Shift+Tab`, the approval gate's `[o]`) are covered; commands that set
+/// posture fields without the setters (`/preset`, `/config`, `/trust`) call
+/// it themselves.
+///
+/// Known limitation: settings outside `TurnPosture` (reasoning effort,
+/// `show_thinking`, `is_simple`, translation) reach the engine with the next
+/// real turn.
 pub(crate) fn sync_engine_posture(state: &ReplState) {
     let Some(engine) = state.engine.as_ref() else {
         return;
