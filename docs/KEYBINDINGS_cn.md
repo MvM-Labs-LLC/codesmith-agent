@@ -148,9 +148,12 @@ Option 作为 Meta 发送；macOS 上这是终端设置 —— 见 `/terminal-se
 | `Up` / `Down`、`Ctrl+P` / `Ctrl+N` | 浏览历史；空提示符下 `Up` 先取回被清空的草稿，再取回排队消息，最后才是历史 |
 | `Ctrl+R` | 反向搜索；`Enter` 接受并发送，`Tab`/`Esc` 接受并继续编辑，`Ctrl+C` 取消 |
 
-历史按**工作区**存放在 `~/.codesmith/history/<workspace>`，上限由
-`max_input_history` 决定（默认 500）。升级前那份单一历史文件
-`~/.codesmith/history` 会在某个工作区还没有自己的文件时读取一次，并保留原地。
+历史按**工作区**存放在 `~/.codesmith/history/<key>`（每个工作区路径一个文件；设置了
+`$CODESMITH_HOME` 时随之移动），上限由 `max_input_history` 决定（默认 500）。此前的
+版本把这些文件写在 `~/history/`；当工作区在新位置还没有历史时，会读取那些旧文件
+——先是按工作区分的文件，再是 FNV 之前的键，最后是 `~/history` 这个单一共享文件
+——并保持原样不动；等到你输入新的一条，它们才会落到新位置。新的输入只会写进
+`~/.codesmith/`。
 
 ### 补全
 

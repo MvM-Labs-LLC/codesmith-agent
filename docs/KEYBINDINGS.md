@@ -157,10 +157,14 @@ real terminal sends, so it never reaches a handler. `Ctrl+J` and a trailing
 | `Up` / `Down`, `Ctrl+P` / `Ctrl+N` | Walk the history; `Up` on an empty prompt recalls a cleared draft first, then queued messages, then history |
 | `Ctrl+R` | Reverse search; `Enter` accepts and sends, `Tab`/`Esc` accept and keep editing, `Ctrl+C` cancels |
 
-History is stored **per workspace** in `~/.codesmith/history/<workspace>`,
-capped by the `max_input_history` setting (default 500). The pre-upgrade
-single-file history at `~/.codesmith/history` is read once for a workspace
-that has no file of its own, and is left in place.
+History is stored **per workspace** in `~/.codesmith/history/<key>` (one file
+per workspace path, under `$CODESMITH_HOME` when it is set), capped by the
+`max_input_history` setting (default 500). Builds before this layout kept the
+files in `~/history/`; when a workspace has nothing in the new location, those
+older files are read — the per-workspace file, then the pre-FNV key, then the
+single shared `~/history` file — and left in place; they reach the new
+location the first time a new line is typed. New lines are only ever written
+under `~/.codesmith/`.
 
 ### Completion
 

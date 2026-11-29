@@ -44,6 +44,9 @@ use std::path::PathBuf;
 
 use anyhow::{Context as _, Result};
 use colored::Colorize;
+// Trait methods only (`is_empty` on the editor's history): the type is named
+// through `ReplEditor`.
+use rustyline::history::History as _;
 
 use crate::app_state::{InitialInput, InteractiveOptions, ReasoningEffort};
 use crate::config::Config;
@@ -1526,26 +1529,50 @@ fn build_editor(
         if let Some(parent) = history.parent() {
             let _ = std::fs::create_dir_all(parent);
         }
-        if editor.load_history(history).is_err() {
-            // Older builds keyed the file with std's DefaultHasher; read the
-            // old file once so recall survives the key change. Before
-            // per-workspace files, history lived in one shared file; the old
-            // files are left alone, and saves go to the new key.
-            let recovered = stale_hash_history_path(&state.workspace)
-                .is_some_and(|stale| editor.load_history(&stale).is_ok());
-            if !recovered && let Some(legacy) = legacy_history_path() {
-                let _ = editor.load_history(&legacy);
-            }
-        }
+        load_history_with_fallback(&mut editor, history, &state.workspace);
     }
     Ok((editor, history))
 }
 
+/// Read `workspace`'s input history: the file at its current location first
+/// and, while that yields no entry, every older layout, newest first.
+///
+/// Storage location moved once (founder decision 2026-11-29, P33-7). The
+/// per-workspace file used to be `$HOME/history/<key>`: it ignored
+/// `$CODESMITH_HOME`, and an unrelated `~/history` a user happened to keep
+/// was loaded as prompt history. It now lives under
+/// [`codesmith_config::codesmith_home`] — `~/.codesmith/history/<key>` — and
+/// every write goes there. The old files are **read, never moved or
+/// deleted**: the first save after a new line is submitted writes the whole
+/// history, the recovered entries included, into the new location, so a
+/// copy step would only add a second thing to fail. rustyline skips a save
+/// with no new entry, so until a line is typed nothing is written and the
+/// next start reads the old file again — it stays the recoverable copy the
+/// whole time. Known limitations: a history that an older build keeps
+/// growing in the old location is read only while the new file has no
+/// entry, and is never merged into one that does.
+fn load_history_with_fallback(
+    editor: &mut ReplEditor,
+    history: &std::path::Path,
+    workspace: &std::path::Path,
+) {
+    let _ = editor.load_history(history);
+    if !editor.history().is_empty() {
+        return;
+    }
+    for older in legacy_history_paths(workspace) {
+        if editor.load_history(&older).is_ok() {
+            break;
+        }
+    }
+}
+
 /// Per-workspace history file. Claude Code keeps input history per working
 /// directory; a single shared file mixed unrelated projects' prompts into
-/// every session's Up-arrow recall.
+/// every session's Up-arrow recall. Rooted at `codesmith_home()`, so
+/// `$CODESMITH_HOME` moves it like every other piece of CodeSmith state.
 fn history_path(workspace: &std::path::Path) -> Option<std::path::PathBuf> {
-    let home = crate::config::effective_home_dir()?;
+    let home = codesmith_config::codesmith_home().ok()?;
     Some(
         home.join("history")
             .join(format!("{:016x}", workspace_key(workspace))),
@@ -1565,6 +1592,31 @@ fn workspace_key(workspace: &std::path::Path) -> u64 {
         key = key.wrapping_mul(FNV_PRIME);
     }
     key
+}
+
+/// Every older layout, newest first, all of them read-only and all under
+/// `$HOME/history/` (see [`load_history_with_fallback`]): the per-workspace
+/// file at its pre-move location, then the pre-FNV key, then the single
+/// shared file from before per-workspace history.
+fn legacy_history_paths(workspace: &std::path::Path) -> Vec<std::path::PathBuf> {
+    [
+        pre_move_history_path(workspace),
+        stale_hash_history_path(workspace),
+        legacy_history_path(),
+    ]
+    .into_iter()
+    .flatten()
+    .collect()
+}
+
+/// `$HOME/history/<key>` — where builds before the move wrote the
+/// per-workspace file, `$CODESMITH_HOME` notwithstanding.
+fn pre_move_history_path(workspace: &std::path::Path) -> Option<std::path::PathBuf> {
+    let home = crate::config::effective_home_dir()?;
+    Some(
+        home.join("history")
+            .join(format!("{:016x}", workspace_key(workspace))),
+    )
 }
 
 /// The pre-FNV key (std `DefaultHasher`), kept only to read a history file
@@ -1941,6 +1993,153 @@ mod coverage_tests {
             _smith_home_guard: smith_home_guard,
             _config_guard: config_guard,
         }
+    }
+
+    /// `$CODESMITH_HOME` somewhere other than `$HOME/.codesmith`, so a test
+    /// can tell which of the two roots the history code used. Returns the
+    /// guard (bind it after the scratch env so it drops first), the new root
+    /// and a workspace path.
+    fn separate_codesmith_home(
+        env: &ScratchEnv,
+    ) -> (
+        codesmith_agent_runtime::test_support::EnvVarGuard,
+        std::path::PathBuf,
+        std::path::PathBuf,
+    ) {
+        let smith = env._home.path().join("smith-state");
+        let workspace = env._home.path().join("ws");
+        (
+            codesmith_agent_runtime::test_support::EnvVarGuard::set("CODESMITH_HOME", &smith),
+            smith,
+            workspace,
+        )
+    }
+
+    fn history_lines(editor: &ReplEditor) -> Vec<String> {
+        editor.history().iter().cloned().collect()
+    }
+
+    /// Found in the review: the history file lived at `$HOME/history/<key>`,
+    /// so `$CODESMITH_HOME` was ignored. Writes now land under
+    /// `<CODESMITH_HOME>/history/` and never create `~/history`.
+    #[test]
+    fn history_writes_land_under_codesmith_home_and_never_under_home() {
+        let env = scratch_env();
+        let (_smith_guard, smith, workspace) = separate_codesmith_home(&env);
+        let path = history_path(&workspace).expect("a history path");
+        assert_eq!(
+            path,
+            smith
+                .join("history")
+                .join(format!("{:016x}", workspace_key(&workspace)))
+        );
+        std::fs::create_dir_all(path.parent().unwrap()).expect("mkdir");
+        let mut editor = ReplEditor::new().expect("editor");
+        editor
+            .add_history_entry("first prompt")
+            .expect("history is attached");
+        save_history(&mut editor, history_path(&workspace).as_deref()).expect("save");
+        let saved = std::fs::read_to_string(&path).expect("reread");
+        assert!(
+            saved.contains("first prompt"),
+            "the entry landed in the new location: {saved:?}"
+        );
+        let under_home = std::fs::read_dir(env._home.path())
+            .expect("list home")
+            .map(|entry| entry.expect("entry").file_name())
+            .collect::<Vec<_>>();
+        assert!(
+            !under_home.iter().any(|name| name == "history"),
+            "nothing is written under $HOME: {under_home:?}"
+        );
+    }
+
+    /// With nothing at the new location, the older `$HOME/history` layouts
+    /// are read — all three, newest first — and only read: the first save
+    /// lands in the new location and leaves the old file as it was.
+    #[test]
+    fn history_reads_older_home_layouts_only_while_the_new_location_is_empty() {
+        let env = scratch_env();
+        let (_smith_guard, _smith, workspace) = separate_codesmith_home(&env);
+        let home_history = env._home.path().join("history");
+        let current = history_path(&workspace).expect("a history path");
+        std::fs::create_dir_all(current.parent().unwrap()).expect("mkdir");
+        let older = legacy_history_paths(&workspace);
+        assert_eq!(
+            older[0],
+            home_history.join(format!("{:016x}", workspace_key(&workspace))),
+            "the pre-move per-workspace file comes first"
+        );
+        assert_eq!(
+            older[2], home_history,
+            "the pre-per-project shared file last"
+        );
+        assert!(
+            older.iter().all(|path| path.starts_with(&home_history)),
+            "every older layout is under $HOME/history: {older:?}"
+        );
+        // Seed oldest first: `$HOME/history` is a file in the oldest layout
+        // and a directory in the other two, so one cannot follow the other.
+        for path in older.iter().rev() {
+            std::fs::create_dir_all(path.parent().unwrap()).expect("mkdir");
+            std::fs::write(path, "from an older layout\n").expect("seed");
+            let mut editor = ReplEditor::new().expect("editor");
+            load_history_with_fallback(&mut editor, &current, &workspace);
+            assert_eq!(
+                history_lines(&editor),
+                ["from an older layout"],
+                "read from {}",
+                path.display()
+            );
+            std::fs::remove_file(path).expect("unseed");
+            if path.parent() != Some(env._home.path()) {
+                std::fs::remove_dir(path.parent().unwrap()).expect("rmdir");
+            }
+        }
+
+        let pre_move = older[0].clone();
+        std::fs::create_dir_all(pre_move.parent().unwrap()).expect("mkdir");
+        std::fs::write(&pre_move, "older prompt\n").expect("seed");
+        let mut editor = ReplEditor::new().expect("editor");
+        load_history_with_fallback(&mut editor, &current, &workspace);
+        assert_eq!(history_lines(&editor), ["older prompt"]);
+        // Nothing new to save: rustyline skips the write and the old file
+        // stays the only copy.
+        save_history(&mut editor, Some(&current)).expect("save");
+        assert!(!current.exists(), "a save with no new entry writes nothing");
+        // The first new line is when the recovered entries reach the new
+        // location — the whole history is written, old lines included.
+        editor
+            .add_history_entry("typed now")
+            .expect("history is attached");
+        save_history(&mut editor, Some(&current)).expect("save");
+        let saved = std::fs::read_to_string(&current).expect("reread");
+        assert!(
+            saved.contains("older prompt") && saved.contains("typed now"),
+            "the whole history lands in the new location: {saved:?}"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&pre_move).expect("reread"),
+            "older prompt\n",
+            "the old file is neither moved nor deleted"
+        );
+    }
+
+    /// A history already at the new location is the history: nothing from
+    /// `~/history` is merged into it.
+    #[test]
+    fn history_at_the_new_location_is_not_merged_with_older_files() {
+        let env = scratch_env();
+        let (_smith_guard, _smith, workspace) = separate_codesmith_home(&env);
+        let current = history_path(&workspace).expect("a history path");
+        std::fs::create_dir_all(current.parent().unwrap()).expect("mkdir");
+        std::fs::write(&current, "current prompt\n").expect("seed");
+        let pre_move = legacy_history_paths(&workspace).remove(0);
+        std::fs::create_dir_all(pre_move.parent().unwrap()).expect("mkdir");
+        std::fs::write(&pre_move, "older prompt\n").expect("seed");
+        let mut editor = ReplEditor::new().expect("editor");
+        load_history_with_fallback(&mut editor, &current, &workspace);
+        assert_eq!(history_lines(&editor), ["current prompt"]);
     }
 
     #[test]
