@@ -932,9 +932,9 @@ fn last4_label(value: &str) -> String {
 }
 
 /// The secret store only warns through `tracing` when it refuses the
-/// configured backend and falls back to the file store — and the CLI
-/// installs no `tracing` subscriber, so the user was told nothing and found
-/// the key in a plaintext file.
+/// configured backend and falls back to the file store. That event lands in
+/// the file log, which nobody is reading while a key lands in plaintext — the
+/// notice is repeated on stderr, where the user is looking.
 fn report_secret_backend_notice(secrets: &Secrets) {
     if let Some(notice) = secrets.backend_notice() {
         eprintln!("warning: {notice}");

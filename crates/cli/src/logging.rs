@@ -1,4 +1,11 @@
-//! Lightweight verbose logging helpers for the CLI.
+//! Console logging helpers for the CLI, plus the file-backed `tracing`
+//! subscriber ([`file_log`]).
+//!
+//! Two channels, kept apart on purpose: [`warn`] / [`info`] print to stderr
+//! only under `--verbose` / `CODESMITH_LOG_LEVEL`; every `tracing` event goes
+//! to the file log whatever the console setting.
+
+pub(crate) mod file_log;
 
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -16,9 +23,10 @@ pub fn set_verbose(enabled: bool) {
 
 /// Return true when `CODESMITH_LOG_LEVEL` requests verbose output.
 ///
-/// Note: `RUST_LOG` is intentionally NOT checked here — the CLI has no
-/// `tracing` subscriber; `RUST_LOG` only passes through to spawned child
-/// processes and should not gate CLI verbose output.
+/// `RUST_LOG` is deliberately not read here. It shapes the file log's filter
+/// ([`file_log`]) and passes through to spawned child processes, but it does
+/// not gate console output: the channels stay independent, so a `RUST_LOG`
+/// exported for other tools never turns this console chatty.
 #[must_use]
 pub fn env_requests_verbose_logging() -> bool {
     codesmith_config::codesmith_env("LOG_LEVEL")

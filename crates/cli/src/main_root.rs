@@ -76,7 +76,8 @@ pub(crate) struct Cli {
     #[arg(long)]
     pub(crate) config: Option<PathBuf>,
 
-    /// Enable verbose logging
+    /// Enable verbose logging: verbose lines on stderr, and the file log at
+    /// debug for this run
     #[arg(short, long)]
     pub(crate) verbose: bool,
 
@@ -1060,6 +1061,13 @@ pub(crate) async fn real_main() -> Result<()> {
             err.exit();
         }
     };
+
+    // The file log comes before anything that can log: config loading,
+    // presets and every subsystem emit `tracing` events, which were dropped
+    // on the floor before this subscriber existed. It resolves its home from
+    // `$CODESMITH_HOME` alone — `--config` selects a file, not a state root —
+    // so argv parsing is all it has to wait for.
+    let _file_log = logging::file_log::init(cli.verbose)?;
     logging::set_verbose(cli.verbose || logging::env_requests_verbose_logging());
 
     // Handle subcommands first
@@ -6100,10 +6108,10 @@ pub(crate) fn resolve_exec_system_prompt_override(
 
 /// The append blocks of an `exec` run. A `--append-system-prompt-file`
 /// path is read eagerly, like its sibling `--system-prompt-file`: the engine
-/// only logs an unreadable append file (to a subscriber the CLI does not
-/// install) and runs on without it, so a typo'd path ended the run with the
-/// role instructions absent and exit 0. Config-file paths keep the loader's
-/// own contract.
+/// only logs an unreadable append file — the line lands in the file log,
+/// where nobody is reading mid-run — and runs on without it, so a typo'd
+/// path ended the run with the role instructions absent and exit 0.
+/// Config-file paths keep the loader's own contract.
 pub(crate) fn resolve_exec_append_system_prompts(
     config: &Config,
     args: &ExecArgs,
@@ -8834,21 +8842,12 @@ mod setup_helper_tests {
         for key in keys {
             // Wired means read somewhere, not mentioned: a doc comment naming
             // the key satisfied the old substring search.
-            let by_convention = WIRED_BY_CONVENTION.contains(&key.as_str());
             assert!(
-                by_convention || reads_env_key(&reads, &key),
+                reads_env_key(&reads, &key),
                 ".env.example documents {key}, but no source under crates/ reads it"
             );
         }
     }
-
-    /// Keys `.env.example` documents that no crate reads — wired by
-    /// convention, so they are listed by name rather than matched.
-    const WIRED_BY_CONVENTION: &[&str] = &[
-        // The CLI has no `tracing` subscriber; `RUST_LOG` is documented as
-        // passing through to child processes (`logging.rs`).
-        "RUST_LOG",
-    ];
 
     /// Append every `.rs` under `dir` to `out`, line by line, without the
     /// `//` comment lines. `target` and `node_modules` are not descended

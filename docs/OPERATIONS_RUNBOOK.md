@@ -7,9 +7,10 @@ This runbook covers practical debugging and incident response for the local CLI 
 1. Confirm binary + config:
    - `cargo run -p codesmith-cli -- --version`
    - `cat ~/.codesmith/config.toml` (or inspect configured profile)
-2. Enable verbose logs (console-only; there is no file logging):
-   - `CODESMITH_LOG_LEVEL=debug cargo run -p codesmith-cli` (or pass `--verbose`; `info`/`trace` also enable it)
-   - `RUST_LOG` is not read by the CLI itself — it only reaches spawned child processes
+2. Read the file log — every `tracing` event, `warn`/`error` included, is
+   recorded in `~/.codesmith/logs/codesmith.log` (see "File log" below):
+   - `tail -n 100 ~/.codesmith/logs/codesmith.log`
+   - Verbose console lines are a separate channel: `CODESMITH_LOG_LEVEL=debug cargo run -p codesmith-cli` (or pass `--verbose`; `info`/`trace` also enable them)
 3. Capture current state:
    - `ls ~/.codesmith/sessions`
    - `ls ~/.codesmith/sessions/checkpoints`
@@ -22,7 +23,7 @@ Symptoms:
 - partial assistant output with no completion
 
 Checks:
-1. Re-run with `CODESMITH_LOG_LEVEL=debug` (or `--verbose`) and watch the console for retry/health messages
+1. Read the turn's `warn`/`error` lines in `~/.codesmith/logs/codesmith.log`; re-run with `CODESMITH_LOG_LEVEL=debug` (or `--verbose`) for the console lines as well
 2. Verify endpoint connectivity:
    - `curl -sS https://api.deepseek.com/beta/models -H "Authorization: Bearer $DEEPSEEK_API_KEY"`
 3. Confirm no local sandbox/permission deadlock in tool output
@@ -125,6 +126,45 @@ Actions:
 1. Retry with required approvals (or YOLO only when appropriate)
 2. Temporarily disable failing MCP server and isolate issue
 3. Re-enable after verification with `/mcp` diagnostics
+
+## File log
+
+The `codesmith` binary — every subcommand, `exec`, `serve` and `app-server`
+included — records each `tracing` event in one file per user, so a warning
+that never reaches the console (a hook failing on every run, a mod guard that
+never bound, an unreadable state file) is still on record.
+
+- Location: `$CODESMITH_HOME/logs/codesmith.log` — `~/.codesmith/logs/` unless
+  `CODESMITH_HOME` is set. `--config` selects a config file; it does not move
+  the log. The directory and the file appear with the first event, so a run
+  that logs nothing (`--version`, `--help`, `completion`) writes no file. The
+  file is created owner-only (mode `0600` on Unix).
+- Line: `<pid> <RFC 3339 UTC time> <LEVEL> <target>: <message> <fields>`.
+  Several `codesmith` processes (a REPL, an `exec`, headless sub-agent
+  children, team panes) append to the same file and the pid tells them
+  apart: `grep '^<pid> ' ~/.codesmith/logs/codesmith.log`.
+- Level, first match wins: `--verbose` (`debug` for that run), then
+  `CODESMITH_LOG_LEVEL`, then `RUST_LOG`, then `info`. Both variables take
+  `RUST_LOG`-style directives — a level, or `target=level` pairs such as
+  `warn,codesmith_cli::llm_client=trace`. `RUST_LOG` covers every crate in the
+  process, dependencies included, so one exported for other tools re-levels
+  this log until `CODESMITH_LOG_LEVEL` is set. A value that is not a filter
+  fails the run at startup and names the variable.
+- Console: the file log never writes to the terminal. The verbose console
+  lines stay a separate channel — `--verbose`, or `CODESMITH_LOG_LEVEL` at
+  `info`/`debug`/`trace`; `/debug on` in a session turns on console lines
+  only.
+- Rotation: at 10 MiB the active file is renamed to
+  `codesmith-<local timestamp>.log` and the three newest such files are kept,
+  about 40 MiB in all. The size and the count are fixed.
+- Disable: `CODESMITH_FILE_LOG=off` for a run (also `0`, `false`, `no`,
+  `disabled`).
+- Not recorded: `log`-crate records, span enter/exit, events raised before
+  argv parses (a panic there is in the crash dump instead), and events queued
+  in the instant before a signal-driven exit or the desktop hand-off. The
+  separate `codesmith-app-server` binary installs no subscriber.
+
+The file can be deleted at any time; the next event recreates it.
 
 ## Telemetry (local jsonl sink)
 

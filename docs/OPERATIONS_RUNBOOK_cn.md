@@ -7,9 +7,10 @@
 1. 确认二进制与配置：
    - `cargo run -p codesmith-cli -- --version`
    - `cat ~/.codesmith/config.toml`（或查看已配置的 profile）
-2. 开启详细日志（仅输出到控制台；没有文件日志）：
-   - `CODESMITH_LOG_LEVEL=debug cargo run -p codesmith-cli`（或传 `--verbose`；`info`/`trace` 同样生效）
-   - `RUST_LOG` 不会被 CLI 自身读取——它只会传递给派生的子进程
+2. 阅读文件日志——每条 `tracing` 事件（含 `warn`/`error`）都记录在
+   `~/.codesmith/logs/codesmith.log`（见下文「文件日志」）：
+   - `tail -n 100 ~/.codesmith/logs/codesmith.log`
+   - 详细控制台输出是独立的通道：`CODESMITH_LOG_LEVEL=debug cargo run -p codesmith-cli`（或传 `--verbose`；`info`/`trace` 同样生效）
 3. 捕获当前状态：
    - `ls ~/.codesmith/sessions`
    - `ls ~/.codesmith/sessions/checkpoints`
@@ -22,7 +23,7 @@
 - 助手输出不完整且没有结束
 
 检查：
-1. 以 `CODESMITH_LOG_LEVEL=debug`（或 `--verbose`）重跑，在控制台观察重试/健康消息
+1. 在 `~/.codesmith/logs/codesmith.log` 中阅读该回合的 `warn`/`error` 行；需要控制台输出时，再以 `CODESMITH_LOG_LEVEL=debug`（或 `--verbose`）重跑
 2. 验证端点连通性：
    - `curl -sS https://api.deepseek.com/beta/models -H "Authorization: Bearer $DEEPSEEK_API_KEY"`
 3. 确认工具输出中不存在本地沙箱/权限死锁
@@ -115,6 +116,38 @@
 1. 带上所需审批后重试（或仅在合适时使用 YOLO 模式）
 2. 暂时禁用出错的 MCP 服务器以隔离问题
 3. 通过 `/mcp` 诊断验证后再重新启用
+
+## 文件日志
+
+`codesmith` 二进制——包括每个子命令、`exec`、`serve` 与 `app-server`——把每条
+`tracing` 事件记录到每个用户一份的文件里，因此从不落到控制台的告警（每次运行
+都失败的钩子、从未绑定的 mod 守卫、读不出的状态文件）也留有记录。
+
+- 位置：`$CODESMITH_HOME/logs/codesmith.log`——未设置 `CODESMITH_HOME` 时即
+  `~/.codesmith/logs/`。`--config` 只选择配置文件，不移动日志。目录和文件在
+  第一条事件时才出现，因此什么都不记录的运行（`--version`、`--help`、
+  `completion`）不会写文件。文件以仅属主可读写的方式创建（Unix 上为 `0600`）。
+- 行格式：`<pid> <RFC 3339 UTC 时间> <LEVEL> <target>: <message> <fields>`。
+  多个 `codesmith` 进程（REPL、`exec`、无头子代理子进程、team 窗格）追加到
+  同一个文件，靠 pid 区分：`grep '^<pid> ' ~/.codesmith/logs/codesmith.log`。
+- 级别，先匹配者生效：`--verbose`（本次运行为 `debug`），其次
+  `CODESMITH_LOG_LEVEL`，再次 `RUST_LOG`，最后 `info`。两个变量都接受
+  `RUST_LOG` 风格的指令——一个级别，或 `target=level` 对，例如
+  `warn,codesmith_cli::llm_client=trace`。`RUST_LOG` 覆盖进程内的每个 crate
+  （含依赖），因此为其他工具导出的 `RUST_LOG` 会改变本日志的级别，直到设置了
+  `CODESMITH_LOG_LEVEL`。不是合法过滤器的值会在启动时让运行失败，并点名该变量。
+- 控制台：文件日志从不写终端。详细控制台输出仍是独立的通道——`--verbose`，
+  或 `CODESMITH_LOG_LEVEL` 为 `info`/`debug`/`trace`；会话内的 `/debug on` 只
+  打开控制台输出。
+- 轮转：活动文件达到 10 MiB 时改名为 `codesmith-<本地时间戳>.log`，保留最新的
+  三份，总计约 40 MiB。大小与份数是固定的。
+- 关闭：某次运行设 `CODESMITH_FILE_LOG=off`（也接受 `0`、`false`、`no`、
+  `disabled`）。
+- 不记录：`log` crate 的记录、span 的进入/退出、argv 解析之前产生的事件
+  （那时的 panic 在崩溃转储里），以及在信号触发的退出或桌面端交接前一刻
+  排队的事件。独立的 `codesmith-app-server` 二进制不安装 subscriber。
+
+该文件可随时删除；下一条事件会重新创建它。
 
 ## 遥测（本地 jsonl 数据汇）
 
