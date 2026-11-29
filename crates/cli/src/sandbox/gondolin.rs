@@ -37,7 +37,14 @@
 //! - the workspace mount happens at session boot, so the first request for
 //!   a policy shape defines its mounts for the engine's lifetime (shapes
 //!   are keyed by the compiled spec, so differing shapes get their own
-//!   VM).
+//!   VM);
+//! - a read-only mount of a protected control-plane file protects one exact
+//!   spelling of its name. On a case-folding host filesystem (APFS, NTFS
+//!   and exFAT defaults — macOS is the common case here) a variant such as
+//!   `agents.md` reaches the same host file through the writable workspace
+//!   mount, so a `WorkspaceWrite` run with a protected file is REFUSED
+//!   before any session boots ([`admit`]) rather than reported as enforced
+//!   — the same check as the container family.
 //!
 //! [earendil-works/gondolin]: https://github.com/earendil-works/gondolin
 
@@ -52,7 +59,7 @@ use async_trait::async_trait;
 
 use super::backend::{
     FsIsolation, NetworkControl, SandboxBackend, SandboxBackendCapabilities, SandboxExecRequest,
-    SandboxOutput,
+    SandboxOutput, refuse_case_variant_escape,
 };
 use codesmith_sandbox::runtime::{
     SandboxPolicy, SandboxTaskPlane, SandboxTaskSpawn, SandboxTaskStatus,
@@ -310,9 +317,9 @@ impl SandboxBackend for GondolinBackend {
             bail!("the gondolin backend cannot feed stdin; pipe input inside the command instead");
         }
         let inner = std::sync::Arc::clone(&self.inner);
-        let spec = compile_session_spec(&request);
         let timeout = Duration::from_millis(request.timeout_ms);
         let result: Result<SandboxOutput> = tokio::task::spawn_blocking(move || {
+            let spec = admit(&request)?;
             let session = inner.session_for(&spec)?;
             let task = inner.spawn_in_session(&session, &request)?;
             let (stdout, stderr, exit_code) = inner.wait_collect(task, Instant::now() + timeout)?;
@@ -338,6 +345,17 @@ impl GondolinInner {
             .clear();
         Ok(())
     }
+}
+
+/// What a run needs from its request before any session boots: the policy
+/// check every host-mounting backend runs, then the compiled session shape.
+/// Both entry points — the one-shot `exec` and the task plane's `spawn` —
+/// go through here, so neither boots a VM for a run that is refused.
+/// Blocking (the check probes the filesystem): `exec` runs it under
+/// `spawn_blocking`.
+fn admit(request: &SandboxExecRequest) -> Result<SessionSpec> {
+    refuse_case_variant_escape("gondolin", &request.policy, &request.cwd)?;
+    Ok(compile_session_spec(request))
 }
 
 /// Compile the session shape for a request: the writable-root legislation
@@ -393,7 +411,7 @@ impl SandboxTaskPlane for GondolinBackend {
         if request.stdin.is_some() {
             bail!("the gondolin backend cannot feed stdin; pipe input inside the command instead");
         }
-        let spec = compile_session_spec(&request);
+        let spec = admit(&request)?;
         let session = self.inner.session_for(&spec)?;
         let task = self.inner.spawn_in_session(&session, &request)?;
         Ok(task)
@@ -641,6 +659,94 @@ mod tests {
         // Nothing else exists on disk, so nothing else is mounted.
         assert_eq!(spec.mounts.len(), 2, "{:?}", spec.mounts);
         assert!(spec.allow_hosts.is_empty(), "network off by default");
+    }
+
+    /// A real workspace holding a protected file, plus whether its
+    /// filesystem folds case. The probe is the refusal's input AND these
+    /// tests' expectation, so it is pinned against the filesystem first: a
+    /// probe that under-reported would flip the expectation to "not
+    /// refused" and pass on the fail-open side.
+    fn workspace_with_protected_file() -> (tempfile::TempDir, String, bool) {
+        use crate::sandbox::backend::directory_folds_case;
+
+        let tmp = tempfile::tempdir().expect("tempdir");
+        std::fs::write(tmp.path().join("AGENTS.md"), "guidance").expect("write");
+        let root = tmp.path().canonicalize().expect("canonical root");
+        let cwd = root.to_str().expect("utf-8 root").to_string();
+        let folded = directory_folds_case(&root).expect("the probe runs");
+        assert_eq!(
+            folded,
+            root.join("agents.md").exists(),
+            "the probe agrees with the filesystem about case folding"
+        );
+        (tmp, cwd, folded)
+    }
+
+    /// The same refusal as the container family, in the same words: a
+    /// `WorkspaceWrite` run with a protected file is refused on a
+    /// case-folding filesystem, before its shape is compiled; nothing else
+    /// changes.
+    #[test]
+    fn a_protected_file_on_a_case_folding_filesystem_is_refused() {
+        let (_tmp, cwd, folded) = workspace_with_protected_file();
+        assert!(admit(&request(SandboxPolicy::ReadOnly, "ls", &cwd)).is_ok());
+        let outcome = admit(&request(workspace_write(), "cargo build", &cwd));
+        assert_eq!(
+            outcome.is_err(),
+            folded,
+            "refused exactly where a case variant would reach the file"
+        );
+        if folded {
+            let err = outcome.unwrap_err().to_string();
+            assert!(err.starts_with("SANDBOX_UNAVAILABLE"), "{err}");
+            assert!(
+                err.contains("the gondolin backend cannot keep read-only control-plane files"),
+                "{err}"
+            );
+        } else {
+            // Case-sensitive here: the run proceeds, and its shape carries
+            // the read-only mount the refusal stands in for elsewhere.
+            let spec = outcome.expect("nothing to refuse on a case-sensitive filesystem");
+            assert!(
+                spec.mounts.iter().any(|mount| mount.ends_with("/AGENTS.md:ro")),
+                "{:?}",
+                spec.mounts
+            );
+        }
+    }
+
+    /// Both entry points go through `admit` before a session boots: on a
+    /// case-folding filesystem the refusal is the error, and no session
+    /// exists afterwards.
+    #[tokio::test]
+    async fn both_entry_points_refuse_before_a_session_boots() {
+        let (_tmp, cwd, folded) = workspace_with_protected_file();
+        if !folded {
+            // Nothing on this host for the refusal to catch.
+            return;
+        }
+        let backend = GondolinBackend::new();
+        let refused = "the gondolin backend cannot keep read-only control-plane files";
+        let err = refusal(backend.exec(request(workspace_write(), "true", &cwd)).await);
+        assert!(err.contains(refused), "{err}");
+        let err = refusal(SandboxTaskPlane::spawn(
+            &backend,
+            request(workspace_write(), "true", &cwd),
+        ));
+        assert!(err.contains(refused), "{err}");
+        assert!(
+            backend.inner.sessions.lock().unwrap().is_empty(),
+            "no session was booted for a refused run"
+        );
+    }
+
+    /// The error of a call that must refuse. `SandboxTaskSpawn` is not
+    /// `Debug`, so `expect_err` is not available for every call.
+    fn refusal<T>(result: Result<T>) -> String {
+        match result {
+            Err(err) => err.to_string(),
+            Ok(_) => panic!("a refused run never reaches a session"),
+        }
     }
 
     #[test]
