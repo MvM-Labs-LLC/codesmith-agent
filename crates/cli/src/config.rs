@@ -8587,15 +8587,14 @@ model = "account-model-id"
         fs::create_dir_all(&temp_root)?;
         let _guard = EnvGuard::new(&temp_root);
 
-        // Safety: test-only environment mutation guarded by a global mutex.
-        unsafe {
-            env::set_var("CODESMITH_PROVIDER", "anthropic");
-            env::set_var("ANTHROPIC_API_KEY", "anthropic-env-key");
-            env::set_var(
-                "ANTHROPIC_BASE_URL",
-                "https://token-plan.cn-beijing.maas.aliyuncs.com/apps/anthropic",
-            );
-        }
+        // `EnvGuard` does not save the ANTHROPIC_* pair: each value rides an
+        // `EnvVarGuard` so it is restored when this test returns.
+        let _provider = EnvVarGuard::set("CODESMITH_PROVIDER", "anthropic");
+        let _api_key = EnvVarGuard::set("ANTHROPIC_API_KEY", "anthropic-env-key");
+        let _base_url = EnvVarGuard::set(
+            "ANTHROPIC_BASE_URL",
+            "https://token-plan.cn-beijing.maas.aliyuncs.com/apps/anthropic",
+        );
 
         let config = Config::load(None, None)?;
         assert_eq!(config.api_provider(), ApiProvider::Anthropic);
@@ -8605,6 +8604,34 @@ model = "account-model-id"
             "https://token-plan.cn-beijing.maas.aliyuncs.com/apps/anthropic"
         );
         Ok(())
+    }
+
+    /// The test above used to leave `ANTHROPIC_API_KEY` and
+    /// `ANTHROPIC_BASE_URL` exported for the rest of the process — `EnvGuard`
+    /// never saved them — so a later test reading the Anthropic key
+    /// (`utility_provider_own_key_reads_the_providers_config_and_env`) saw a
+    /// key nobody set. Run as a function, it must leave both as it found them.
+    #[test]
+    fn anthropic_env_test_leaves_the_anthropic_environment_as_it_found_it() {
+        let before = {
+            let _lock = lock_test_env();
+            (
+                env::var_os("ANTHROPIC_API_KEY"),
+                env::var_os("ANTHROPIC_BASE_URL"),
+            )
+        };
+        anthropic_provider_reads_anthropic_base_url_env().expect("the env test itself passes");
+        let _lock = lock_test_env();
+        assert_eq!(
+            env::var_os("ANTHROPIC_API_KEY"),
+            before.0,
+            "ANTHROPIC_API_KEY was left exported"
+        );
+        assert_eq!(
+            env::var_os("ANTHROPIC_BASE_URL"),
+            before.1,
+            "ANTHROPIC_BASE_URL was left exported"
+        );
     }
 
     #[test]
