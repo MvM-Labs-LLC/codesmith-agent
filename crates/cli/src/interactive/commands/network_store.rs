@@ -159,7 +159,7 @@ fn update_default(value: &str, config_path: Option<&Path>) -> anyhow::Result<Str
         save_config_doc(&path, &doc)?;
 
         Ok(format!(
-            "Network default set to {normalized}\nSaved to {}.",
+            "Network default set to {normalized}\nSaved to {}. The running session keeps the policy it loaded; the change applies at the next session start.",
             path.display()
         ))
     })
@@ -347,7 +347,10 @@ mod tests {
         let seed = "";
         let (_guard, _dir, path) = scoped_config(seed);
 
-        network_inner(Some("default deny"), None).expect("edit succeeds");
+        let out = network_inner(Some("default deny"), None).expect("edit succeeds");
+        // The same truth the host edits print: no decider in a running
+        // session re-reads the file, so the new default is for the next one.
+        assert!(out.contains("next session start"), "{out}");
 
         let body = fs::read_to_string(&path).expect("reread config");
         assert!(body.contains("default = \"deny\""));
