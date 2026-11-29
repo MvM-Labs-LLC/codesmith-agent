@@ -2357,14 +2357,23 @@ impl Config {
     }
 
     /// Auto-compaction trigger for `model`, honouring
-    /// [`Self::effective_context_window`]. The window→threshold formula stays
-    /// in the agent crate; this only picks the window.
+    /// [`Self::effective_context_window`] and the active provider's request
+    /// output cap — the two inputs of the preflight input budget the trigger
+    /// is bounded by. The window→threshold formula stays in the agent crate;
+    /// this only picks the window and the cap.
     #[must_use]
     pub fn compaction_threshold(&self, model: &str) -> usize {
-        match self.effective_context_window(model) {
-            Some(window) => crate::models::compaction_threshold_for_window(window, model),
-            None => crate::models::compaction_threshold_for_model(model),
-        }
+        let Some(window) = self.effective_context_window(model) else {
+            return crate::models::compaction_threshold_for_model(model);
+        };
+        let provider = self.api_provider();
+        crate::models::compaction_threshold_for_window(
+            window,
+            model,
+            codesmith_agent_runtime::engine::effective_max_output_tokens_for_window(
+                provider, model, window,
+            ),
+        )
     }
 
     /// §B3 slice 52 — read-side fallback for hand-edited `[providers.deepseek_cn]`
@@ -10440,8 +10449,9 @@ display_model = "behind-the-gateway"
         );
         assert_eq!(config.model_display_name(), Some("behind-the-gateway"));
 
-        // A large override drives the proportional trigger: a 500K gateway
-        // window compacts at 4/5 of the window (400_000), not window − 33K.
+        // A large override still drives the trigger, now through the preflight
+        // budget: a 500K window reserves the full 262K turn output, so the
+        // trigger is (500,000 − 262,144 − 1,024) × 2/3 — not window − 33K.
         fs::write(
             &config_path,
             r#"api_key = "codesmith-test-key"
@@ -10458,7 +10468,102 @@ context_window = 500000
             config.effective_context_window("claude-sonnet-4-5"),
             Some(500_000)
         );
-        assert_eq!(config.compaction_threshold("claude-sonnet-4-5"), 400_000);
+        assert_eq!(config.compaction_threshold("claude-sonnet-4-5"), 157_888);
+        Ok(())
+    }
+
+    /// The clean auto-compaction trigger must never sit above what the
+    /// capacity preflight lets through. On windows of 200K and up the old
+    /// table formula (window − 33K, capped at 4/5) did: the forced emergency
+    /// compaction — no pins, no `SessionBeforeCompact`, no strategy — always
+    /// fired first, and the threshold `/autocompact` printed was unreachable.
+    /// The trigger is bounded by the preflight's own budget function, here
+    /// through the production entry `Config::compaction_threshold`.
+    #[test]
+    fn compaction_threshold_never_exceeds_the_preflight_budget() -> Result<()> {
+        use codesmith_agent_runtime::engine::context_input_budget_for_window;
+
+        let _lock = lock_test_env();
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .expect("clock after the epoch")
+            .as_nanos();
+        let temp_root = env::temp_dir().join(format!(
+            "codesmith-cli-trigger-under-budget-{}-{}",
+            std::process::id(),
+            nanos
+        ));
+        fs::create_dir_all(&temp_root)?;
+        let _guard = EnvGuard::new(&temp_root);
+        let config_path = temp_root.join(".codesmith").join("config.toml");
+        ensure_parent_dir(&config_path)?;
+
+        for (provider, model, base_url, window_override, expected_window) in [
+            // 128K is not regressed: an id no table knows resolves to the
+            // legacy 128K window, whose tightened table trigger already fit.
+            (
+                "openai",
+                "totally-unknown-model-xyz",
+                "https://gateway.example.com/v1",
+                None,
+                128_000u32,
+            ),
+            (
+                "anthropic",
+                "glm-5.3",
+                "https://open.bigmodel.cn/api/anthropic",
+                None,
+                200_000,
+            ),
+            (
+                "openai",
+                "totally-unknown-model-xyz",
+                "https://gateway.example.com/v1",
+                Some(200_000),
+                200_000,
+            ),
+            (
+                "anthropic",
+                "glm-5.3",
+                "https://open.bigmodel.cn/api/anthropic",
+                Some(500_000),
+                500_000,
+            ),
+            (
+                "deepseek",
+                "deepseek-v4-pro",
+                "https://api.deepseek.com/beta",
+                None,
+                1_000_000,
+            ),
+        ] {
+            let override_line = window_override.map_or(String::new(), |window| {
+                format!("context_window = {window}\n")
+            });
+            fs::write(
+                &config_path,
+                format!(
+                    "api_key = \"codesmith-test-key\"\nprovider = \"{provider}\"\n\n\
+                     [providers.{provider}]\nbase_url = \"{base_url}\"\nmodel = \"{model}\"\n\
+                     {override_line}"
+                ),
+            )?;
+            let config = Config::load(None, None)?;
+            assert_eq!(
+                config.effective_context_window(model),
+                Some(expected_window),
+                "{model}"
+            );
+            let budget =
+                context_input_budget_for_window(expected_window, config.api_provider(), model)
+                    .expect("a resolved window always has a budget");
+            let threshold = config.compaction_threshold(model);
+            assert!(
+                threshold * 3 / 2 <= budget,
+                "{model} @ {expected_window}: trigger {threshold} × 3/2 exceeds the \
+                 preflight budget {budget}"
+            );
+        }
         Ok(())
     }
 
@@ -10501,10 +10606,9 @@ model = "glm-5.3"
             context_input_budget_for_window(200_000, ApiProvider::Anthropic, "glm-5.3"),
             Some(200_000 - 8_192 - 1_024)
         );
-        assert_eq!(
-            config.compaction_threshold("glm-5.3"),
-            crate::models::compaction_threshold_for_window(200_000, "glm-5.3")
-        );
+        // The trigger is that budget ÷ 1.5: the table formula (167,000) no
+        // longer decides.
+        assert_eq!(config.compaction_threshold("glm-5.3"), 127_189);
 
         // 2. An override moves the preflight budget in lockstep: a 500K
         // window reserves the full 262K turn output, giving 236,832 tokens.
@@ -10525,14 +10629,12 @@ context_window = 500000
             context_input_budget_for_window(500_000, ApiProvider::Anthropic, "glm-5.3"),
             Some(500_000 - 262_144 - 1_024)
         );
-        assert_eq!(
-            config.compaction_threshold("glm-5.3"),
-            crate::models::compaction_threshold_for_window(500_000, "glm-5.3")
-        );
+        assert_eq!(config.compaction_threshold("glm-5.3"), 157_888);
 
         // 3. An unknown model on an OpenAI-compatible gateway: only the
         // override supplies the window, and the status value, the preflight
-        // budget and the compaction threshold all derive from it.
+        // budget and the compaction threshold all derive from it (the
+        // gateway reserves 4,096 output tokens: 194,880 ÷ 1.5).
         fs::write(
             &config_path,
             r#"api_key = "codesmith-test-key"
@@ -10551,10 +10653,7 @@ context_window = 200000
             context_input_budget_for_window(200_000, ApiProvider::Openai, model),
             Some(200_000 - 4_096 - 1_024)
         );
-        assert_eq!(
-            config.compaction_threshold(model),
-            crate::models::compaction_threshold_for_window(200_000, model)
-        );
+        assert_eq!(config.compaction_threshold(model), 129_920);
         Ok(())
     }
 

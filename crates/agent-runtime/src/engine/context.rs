@@ -6,26 +6,16 @@
 
 use crate::config_types::{ApiProvider, provider_capability};
 use crate::error_taxonomy::ErrorCategory;
+// The input budget itself (`window − reserved output − headroom`) lives in
+// the agent crate next to the automatic-compaction trigger, which is bounded
+// by it; this module keeps the provider-aware output reservation and the
+// three entry points over it.
+pub use crate::models::TURN_MAX_OUTPUT_TOKENS;
 use crate::models::{
-    SMALL_CONTEXT_WINDOW_TOKENS, SystemPrompt, context_window_for_model,
-    max_output_tokens_for_model,
+    API_MAX_OUTPUT_TOKENS, SystemPrompt, context_input_budget_from_request_output,
+    context_window_for_model, max_output_tokens_for_model,
 };
 use crate::tools::spec::ToolResult;
-
-/// Max output tokens requested for normal agent turns. Generous on purpose:
-/// V4 thinking models can produce tens of thousands of reasoning tokens on
-/// hard prompts before the visible reply, and DeepSeek V4 ships with a 1M
-/// context window. v0.7.5 keeps this cap fixed instead of silently lowering
-/// `max_tokens` near pressure; hard-cycle/preflight checks reserve this budget
-/// plus safety headroom before sending the next request.
-pub const TURN_MAX_OUTPUT_TOKENS: u32 = 262_144;
-
-/// Safe max output tokens sent in the API request. This must be low enough to
-/// work with providers that have smaller context limits than the model's native
-/// window (e.g., self-hosted vLLM/SGLang with `--max-model-len 131072`).
-/// Large-output providers can opt into higher caps through provider capability
-/// metadata or explicit user overrides.
-const API_MAX_OUTPUT_TOKENS: u32 = 65_536;
 
 fn parse_env_max_output_tokens(var: &str) -> Option<u32> {
     std::env::var(var)
@@ -99,8 +89,6 @@ pub fn effective_max_output_tokens_for_window(
 pub const MIN_RECENT_MESSAGES_TO_KEEP: usize = 4;
 /// Allow a few emergency recovery attempts before failing the turn.
 pub const MAX_CONTEXT_RECOVERY_ATTEMPTS: u8 = 2;
-/// Reserve additional headroom to avoid hitting provider hard limits.
-const CONTEXT_HEADROOM_TOKENS: usize = 1024;
 /// Hard cap for any tool output inserted into model context.
 const TOOL_RESULT_CONTEXT_HARD_LIMIT_CHARS: usize = 12_000;
 /// Soft cap for known noisy tools inserted into model context.
@@ -419,83 +407,12 @@ pub use crate::compaction::estimate_input_tokens_anchored;
 /// `[context].tokenizer_path` sharpens both parts equally.
 pub use crate::compaction::estimate_input_tokens_conservative;
 
-/// Context windows at or above this size reserve the full
-/// [`TURN_MAX_OUTPUT_TOKENS`] (262K) when computing the internal input budget,
-/// leaving room for V4-class interleaved thinking. Below it, the reservation
-/// falls back to [`effective_max_output_tokens`] so a smaller self-hosted
-/// window does not underflow to a negative budget.
-const INTERNAL_BUDGET_LARGE_WINDOW_THRESHOLD: u32 = 500_000;
-
-/// Extra preflight headroom for sub-[`SMALL_CONTEXT_WINDOW_TOKENS`]
-/// windows: 1% of the window. Small-window providers hard-reject on context
-/// length and the default Heuristic token counter can undercount dense
-/// (e.g. CJK) content, so the preflight should trip slightly before the
-/// provider does; scaling with the window keeps the margin meaningful at
-/// 128K (≈1,280 tokens) without swallowing a meaningful slice of a tiny
-/// (e.g. 8K self-hosted) window. Windows at or above the cutoff keep the
-/// plain headroom, so the default deepseek (1M) budget is unchanged.
-const SMALL_WINDOW_EXTRA_HEADROOM_PERCENT: usize = 100;
-
-fn small_window_extra_headroom_tokens(window_tokens: u32) -> usize {
-    usize::try_from(window_tokens).unwrap_or(0) / SMALL_WINDOW_EXTRA_HEADROOM_PERCENT
-}
-
-fn context_headroom_for_window(window_tokens: u32) -> usize {
-    if window_tokens < SMALL_CONTEXT_WINDOW_TOKENS {
-        CONTEXT_HEADROOM_TOKENS + small_window_extra_headroom_tokens(window_tokens)
-    } else {
-        CONTEXT_HEADROOM_TOKENS
-    }
-}
-
-/// Internal input-side token budget for a model: `window - reserved_output -
-/// headroom`. Used by the preflight check, emergency recovery, and capacity
-/// trimming to decide when to compact.
-///
-/// The reserved-output term is window-dependent:
-///   * `window >= 500K` (V4-class large-context) -> [`TURN_MAX_OUTPUT_TOKENS`]
-///     (262K). Preserves the "leave room for interleaved thinking" contract.
-///   * `window < 500K` (smaller / self-hosted, e.g. a 256K vLLM Qwen window)
-///     -> [`effective_max_output_tokens`], i.e. what the API actually caps
-///     output at. Reserving the full 262K here would compute
-///     `256K - 262K - 1K`, which underflows `checked_sub` to `None` and
-///     *silently disables every preflight and emergency recovery path* — the
-///     session then runs until the provider hard-rejects on context length.
-///
-/// Windows below [`SMALL_CONTEXT_WINDOW_TOKENS`] additionally reserve
-/// [`small_window_extra_headroom_tokens`] (see there for why).
-fn input_budget_from_window_and_output(window_tokens: u32, reserved_output: u32) -> Option<usize> {
-    let window = usize::try_from(window_tokens).ok()?;
-    let output = usize::try_from(reserved_output).ok()?;
-    window
-        .checked_sub(output)
-        .and_then(|v| v.checked_sub(context_headroom_for_window(window_tokens)))
-}
-
-fn reserved_output_for_input_budget(window_tokens: u32, fallback_output: u32) -> u32 {
-    let reserved = if window_tokens >= INTERNAL_BUDGET_LARGE_WINDOW_THRESHOLD {
-        TURN_MAX_OUTPUT_TOKENS
-    } else {
-        fallback_output
-    };
-    // An env override (`CODESMITH_MAX_OUTPUT_TOKENS=65536` against an 8K
-    // Ollama window) larger than the window makes the input budget
-    // `checked_sub` to `None` — silently disabling every preflight and
-    // emergency-recovery path. Degrade the budget instead: reserve at most
-    // window-minus-headroom.
-    let headroom = u32::try_from(context_headroom_for_window(window_tokens)).unwrap_or(0);
-    let ceiling = window_tokens.saturating_sub(headroom);
-    reserved.min(ceiling)
-}
-
 /// Static-table-only input budget. Host/test compatibility: it cannot see the
 /// engine's `context_window` override and returns `None` for unknown models.
 /// Engine paths must use [`context_input_budget_for_window`].
 pub fn context_input_budget(model: &str) -> Option<usize> {
     let window_tokens = context_window_for_model(model)?;
-    let reserved_output =
-        reserved_output_for_input_budget(window_tokens, effective_max_output_tokens(model));
-    input_budget_from_window_and_output(window_tokens, reserved_output)
+    context_input_budget_from_request_output(window_tokens, effective_max_output_tokens(model))
 }
 
 /// Provider-aware input budget without an explicit override. Host/test
@@ -509,17 +426,19 @@ pub fn context_input_budget_for_provider(provider: ApiProvider, model: &str) -> 
 /// Input-side token budget against an already-resolved context window. The
 /// engine passes its one effective window (config override → provider
 /// capability → static table → 128K) so preflight, emergency recovery and
-/// capacity trimming all trip at the same threshold.
+/// capacity trimming all trip at the same threshold. The reservation rules
+/// (the full 262K turn output from 500K windows, the headroom) are
+/// [`context_input_budget_from_request_output`]'s, shared with the
+/// automatic-compaction trigger.
 pub fn context_input_budget_for_window(
     window_tokens: u32,
     provider: ApiProvider,
     model: &str,
 ) -> Option<usize> {
-    let reserved_output = reserved_output_for_input_budget(
+    context_input_budget_from_request_output(
         window_tokens,
         effective_max_output_tokens_for_window(provider, model, window_tokens),
-    );
-    input_budget_from_window_and_output(window_tokens, reserved_output)
+    )
 }
 
 pub fn is_context_length_error_message(message: &str) -> bool {
@@ -557,28 +476,6 @@ mod tests {
     fn context_input_budget_returns_none_for_unknown_model() {
         let budget = context_input_budget("totally-unknown-model-xyz");
         assert!(budget.is_none());
-    }
-
-    #[test]
-    fn small_window_budget_adds_extra_preflight_headroom() {
-        // Sub-200K windows reserve 1% of the window as extra headroom so the
-        // preflight trips before the provider hard-rejects (the Heuristic
-        // counter can undercount dense content).
-        assert_eq!(
-            input_budget_from_window_and_output(128_000, 4_096),
-            Some(128_000 - 4_096 - CONTEXT_HEADROOM_TOKENS - 1_280)
-        );
-        // Windows at or above the cutoff keep the plain headroom: the
-        // boundary window itself (200K) and the default deepseek 1M budget
-        // are unchanged.
-        assert_eq!(
-            input_budget_from_window_and_output(200_000, 8_192),
-            Some(200_000 - 8_192 - CONTEXT_HEADROOM_TOKENS)
-        );
-        assert_eq!(
-            input_budget_from_window_and_output(1_000_000, TURN_MAX_OUTPUT_TOKENS),
-            Some(1_000_000 - 262_144 - CONTEXT_HEADROOM_TOKENS)
-        );
     }
 
     #[test]

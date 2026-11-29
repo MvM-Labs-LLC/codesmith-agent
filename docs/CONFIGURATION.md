@@ -799,9 +799,13 @@ codesmith also stores user preferences in:
 
 Notable settings include `auto_compact` (default `true`, provider-neutral):
 near the active model limit the transcript is replacement-compacted
-automatically. On context windows of 400K tokens or larger the automatic
-trigger fires at four-fifths of the window, so the remaining headroom scales
-with the window instead of staying a fixed buffer. Set `auto_compact = off`
+automatically. The trigger is derived from the one effective context window
+and is capped at what the engine's capacity preflight lets through — the
+window minus the reserved turn output and headroom, divided by the
+conservative estimator's 3/2 — so clean auto-compaction is reachable before
+the forced emergency path on every window size (a 1M window triggers at
+491,221 tokens and 500K at 157,888; 128K keeps its tightened 63,333). Set
+`auto_compact = off`
 for cache-first workflows that need the stable message prefix preserved;
 manual `/compact` always remains available. You can inspect or update these
 from the REPL with `/settings` and `/config` (interactive editor).
