@@ -35,7 +35,7 @@ Validate the env files before starting the service:
 npm run validate:config -- \
   --env /etc/codesmith/feishu-bridge.env \
   --runtime-env /etc/codesmith/runtime.env \
-  --workspace-root /opt/whalebro \
+  --workspace-root /opt/codesmith-workspace \
   --check-filesystem
 ```
 

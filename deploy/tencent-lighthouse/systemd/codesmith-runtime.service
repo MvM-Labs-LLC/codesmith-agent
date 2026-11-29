@@ -7,7 +7,7 @@ After=network-online.target
 Type=simple
 User=codesmith
 Group=codesmith
-WorkingDirectory=/opt/whalebro
+WorkingDirectory=/opt/codesmith-workspace
 EnvironmentFile=/etc/codesmith/runtime.env
 # No --auth-token here: `serve` reads CODESMITH_RUNTIME_TOKEN from the
 # EnvironmentFile above. On the command line the bearer — the credential for
@@ -19,7 +19,7 @@ RestartSec=5
 NoNewPrivileges=true
 PrivateTmp=true
 ProtectSystem=full
-ReadWritePaths=/home/codesmith/.codesmith /opt/whalebro
+ReadWritePaths=/home/codesmith/.codesmith /opt/codesmith-workspace
 
 [Install]
 WantedBy=multi-user.target
