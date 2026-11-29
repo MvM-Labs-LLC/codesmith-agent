@@ -10644,7 +10644,8 @@ display_model = "behind-the-gateway"
 
         // A large override still drives the trigger, now through the preflight
         // budget: a 500K window reserves the full 262K turn output, so the
-        // trigger is (500,000 − 262,144 − 1,024) × 2/3 — not window − 33K.
+        // trigger is (500,000 − 262,144 − 1,024 − 13,000) × 2/3 — not
+        // window − 33K.
         fs::write(
             &config_path,
             r#"api_key = "codesmith-test-key"
@@ -10661,7 +10662,7 @@ context_window = 500000
             config.effective_context_window("claude-sonnet-4-5"),
             Some(500_000)
         );
-        assert_eq!(config.compaction_threshold("claude-sonnet-4-5"), 157_888);
+        assert_eq!(config.compaction_threshold("claude-sonnet-4-5"), 149_221);
         Ok(())
     }
 
@@ -10671,7 +10672,9 @@ context_window = 500000
     /// compaction — no pins, no `SessionBeforeCompact`, no strategy — always
     /// fired first, and the threshold `/autocompact` printed was unreachable.
     /// The trigger is bounded by the preflight's own budget function, here
-    /// through the production entry `Config::compaction_threshold`.
+    /// through the production entry `Config::compaction_threshold`, and it
+    /// keeps the 13K buffer under that budget for what the preflight counts
+    /// on top of the transcript.
     #[test]
     fn compaction_threshold_never_exceeds_the_preflight_budget() -> Result<()> {
         use codesmith_agent_runtime::engine::context_input_budget_for_window;
@@ -10752,9 +10755,150 @@ context_window = 500000
                     .expect("a resolved window always has a budget");
             let threshold = config.compaction_threshold(model);
             assert!(
-                threshold * 3 / 2 <= budget,
-                "{model} @ {expected_window}: trigger {threshold} × 3/2 exceeds the \
-                 preflight budget {budget}"
+                threshold * 3 / 2 + 13_000 <= budget,
+                "{model} @ {expected_window}: trigger {threshold} × 3/2 plus the 13K buffer \
+                 exceeds the preflight budget {budget}"
+            );
+        }
+        Ok(())
+    }
+
+    /// A user/assistant transcript of messages of roughly 2K tokens whose raw
+    /// token estimate is the first value above `raw_tokens`: the state the
+    /// trigger fires in, holding nothing the trigger does not count (no
+    /// kept-recent tail, no thinking blocks).
+    fn transcript_reaching(raw_tokens: usize) -> Vec<crate::models::Message> {
+        use crate::models::{ContentBlock, Message};
+        use codesmith_agent_runtime::compaction::estimate_text_tokens_conservative;
+
+        let message = |role: &str, text: String| Message {
+            role: role.to_string(),
+            content: vec![ContentBlock::Text {
+                text,
+                cache_control: None,
+            }],
+        };
+        let filler = "x".repeat(8_000);
+        let per_message = estimate_text_tokens_conservative(&filler);
+        let full = raw_tokens / per_message;
+        // The last message closes the remaining distance: the shortest text
+        // whose estimate exceeds it.
+        let rest = raw_tokens - full * per_message;
+        let (mut low, mut high) = (0usize, filler.len());
+        while low < high {
+            let mid = (low + high) / 2;
+            if estimate_text_tokens_conservative(&"x".repeat(mid)) > rest {
+                high = mid;
+            } else {
+                low = mid + 1;
+            }
+        }
+        (0..=full)
+            .map(|index| {
+                let role = if index.is_multiple_of(2) {
+                    "user"
+                } else {
+                    "assistant"
+                };
+                let text = if index == full {
+                    "x".repeat(low)
+                } else {
+                    filler.clone()
+                };
+                message(role, text)
+            })
+            .collect()
+    }
+
+    /// The trigger must clear the preflight *with what the preflight counts
+    /// on top of it*. At the first step of a turn there is no usage anchor,
+    /// so the preflight estimates the whole request — the transcript × 3/2
+    /// plus the unscaled system prompt and per-message framing — while the
+    /// trigger measures the transcript alone. With the cap at exactly
+    /// budget × 2/3 the preflight tripped first from a few thousand raw
+    /// tokens below the trigger and took the emergency path; the cap now
+    /// keeps 13K of the preflight's estimate free for that overhead.
+    ///
+    /// The request here is the smallest one that reaches the trigger under
+    /// the default Agent-mode system prompt: messages of roughly 2K tokens,
+    /// no kept-recent tail, no thinking blocks. Those compete for the same
+    /// 13K (see the known limitation on `compaction_threshold_for_window`).
+    #[test]
+    fn compaction_trigger_clears_the_unanchored_preflight_at_the_turn_start() -> Result<()> {
+        use crate::app_state::AppMode;
+        use crate::models::SystemPrompt;
+        use codesmith_agent_runtime::engine::context_input_budget_for_window;
+        use codesmith_agent_runtime::prompts::{Personality, compose_prompt};
+
+        let _lock = lock_test_env();
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .expect("clock after the epoch")
+            .as_nanos();
+        let temp_root = env::temp_dir().join(format!(
+            "codesmith-cli-trigger-clears-preflight-{}-{}",
+            std::process::id(),
+            nanos
+        ));
+        fs::create_dir_all(&temp_root)?;
+        let _guard = EnvGuard::new(&temp_root);
+        let config_path = temp_root.join(".codesmith").join("config.toml");
+        ensure_parent_dir(&config_path)?;
+
+        for (provider, model, base_url, window_override, expected_window) in [
+            (
+                "anthropic",
+                "glm-5.3",
+                "https://open.bigmodel.cn/api/anthropic",
+                None,
+                200_000u32,
+            ),
+            (
+                "anthropic",
+                "glm-5.3",
+                "https://open.bigmodel.cn/api/anthropic",
+                Some(500_000),
+                500_000,
+            ),
+            (
+                "deepseek",
+                "deepseek-v4-pro",
+                "https://api.deepseek.com/beta",
+                None,
+                1_000_000,
+            ),
+        ] {
+            let override_line = window_override.map_or(String::new(), |window| {
+                format!("context_window = {window}\n")
+            });
+            fs::write(
+                &config_path,
+                format!(
+                    "api_key = \"codesmith-test-key\"\nprovider = \"{provider}\"\n\n\
+                     [providers.{provider}]\nbase_url = \"{base_url}\"\nmodel = \"{model}\"\n\
+                     {override_line}"
+                ),
+            )?;
+            let config = Config::load(None, None)?;
+            assert_eq!(
+                config.effective_context_window(model),
+                Some(expected_window),
+                "{model}"
+            );
+            let budget =
+                context_input_budget_for_window(expected_window, config.api_provider(), model)
+                    .expect("a resolved window always has a budget");
+            let threshold = config.compaction_threshold(model);
+            let transcript = transcript_reaching(threshold);
+            let system = SystemPrompt::Text(compose_prompt(AppMode::Agent, Personality::Calm));
+            let preflight =
+                crate::compaction::estimate_input_tokens_conservative(&transcript, Some(&system));
+            assert!(
+                preflight <= budget,
+                "{model} @ {expected_window}: the transcript sitting at the trigger \
+                 ({threshold} raw tokens in {} messages) estimates {preflight} against the \
+                 preflight budget {budget}",
+                transcript.len()
             );
         }
         Ok(())
@@ -10799,9 +10943,9 @@ model = "glm-5.3"
             context_input_budget_for_window(200_000, ApiProvider::Anthropic, "glm-5.3"),
             Some(200_000 - 8_192 - 1_024)
         );
-        // The trigger is that budget ÷ 1.5: the table formula (167,000) no
-        // longer decides.
-        assert_eq!(config.compaction_threshold("glm-5.3"), 127_189);
+        // The trigger is that budget minus the 13K buffer, ÷ 1.5: the table
+        // formula (167,000) no longer decides.
+        assert_eq!(config.compaction_threshold("glm-5.3"), 118_522);
 
         // 2. An override moves the preflight budget in lockstep: a 500K
         // window reserves the full 262K turn output, giving 236,832 tokens.
@@ -10822,12 +10966,12 @@ context_window = 500000
             context_input_budget_for_window(500_000, ApiProvider::Anthropic, "glm-5.3"),
             Some(500_000 - 262_144 - 1_024)
         );
-        assert_eq!(config.compaction_threshold("glm-5.3"), 157_888);
+        assert_eq!(config.compaction_threshold("glm-5.3"), 149_221);
 
         // 3. An unknown model on an OpenAI-compatible gateway: only the
         // override supplies the window, and the status value, the preflight
         // budget and the compaction threshold all derive from it (the
-        // gateway reserves 4,096 output tokens: 194,880 ÷ 1.5).
+        // gateway reserves 4,096 output tokens: (194,880 − 13,000) ÷ 1.5).
         fs::write(
             &config_path,
             r#"api_key = "codesmith-test-key"
@@ -10846,7 +10990,7 @@ context_window = 200000
             context_input_budget_for_window(200_000, ApiProvider::Openai, model),
             Some(200_000 - 4_096 - 1_024)
         );
-        assert_eq!(config.compaction_threshold(model), 129_920);
+        assert_eq!(config.compaction_threshold(model), 121_253);
         Ok(())
     }
 

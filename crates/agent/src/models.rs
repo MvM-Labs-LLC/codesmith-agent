@@ -578,20 +578,28 @@ fn table_request_output_cap(model: &str) -> u32 {
 ///   strategy, and it spends one of the turn's two recovery attempts. On
 ///   windows of 200K and up the table formula alone sat above that budget,
 ///   so the forced path always got there first. The trigger is therefore
-///   capped at `budget × 2/3`: the largest raw-unit value whose conservative
-///   estimate still fits.
+///   capped at `(budget − 13K) × 2/3`: the largest raw-unit value whose
+///   conservative estimate fits with 13K to spare.
 ///
 /// `request_output_cap` is what a request may ask the API to emit
 /// (`effective_max_output_tokens_for_window` in agent-runtime) — the only
 /// provider-dependent input the budget takes. Windows at or above 500K
 /// reserve [`TURN_MAX_OUTPUT_TOKENS`] instead of it.
 ///
-/// Known limitation: the cap leaves no margin under the budget. The
-/// preflight also counts the system prompt (unscaled) and the thinking
-/// blocks of tool-call messages, so at the first step of a turn — no usage
-/// anchor, the pure estimate — it can still trip first while the transcript
-/// sits within roughly `2/3 × (system + framing)` raw tokens below the
-/// trigger.
+/// The 13K is [`AUTO_COMPACT_BUFFER_TOKENS`], the buffer the table formula
+/// subtracts from the window. At the first step of a turn — no usage anchor,
+/// the pure estimate — the preflight also counts the system prompt and the
+/// per-message framing (both unscaled) and the thinking blocks of tool-call
+/// messages, none of which the trigger measures; with no margin it tripped
+/// first from a few thousand raw tokens below the trigger.
+///
+/// Known limitation: the spare 13K is fixed. It covers the base prompt and
+/// the framing of a transcript of a few hundred messages; a longer system
+/// prompt, a transcript of many short messages (12 tokens of framing each)
+/// or a thinking tail next to the kept-recent messages can still trip the
+/// preflight first. A budget smaller than the buffer caps the trigger at 0,
+/// the value the table formula already gives a window that cannot hold its
+/// summary reserve.
 #[must_use]
 pub fn compaction_threshold_for_window(window: u32, model: &str, request_output_cap: u32) -> usize {
     let effective_window = auto_compact_effective_window(window, model);
@@ -603,8 +611,13 @@ pub fn compaction_threshold_for_window(window: u32, model: &str, request_output_
         base
     };
     match context_input_budget_from_request_output(window, request_output_cap) {
-        Some(budget) => threshold
-            .min(budget * CONSERVATIVE_ESTIMATE_DENOMINATOR / CONSERVATIVE_ESTIMATE_NUMERATOR),
+        Some(budget) => {
+            let buffer = usize::try_from(AUTO_COMPACT_BUFFER_TOKENS).unwrap_or(0);
+            threshold.min(
+                budget.saturating_sub(buffer) * CONSERVATIVE_ESTIMATE_DENOMINATOR
+                    / CONSERVATIVE_ESTIMATE_NUMERATOR,
+            )
+        }
         None => threshold,
     }
 }
@@ -814,7 +827,7 @@ mod tests {
     #[test]
     fn small_window_models_tighten_compaction_threshold() {
         // (108K effective − 13K buffer) × 2/3 = 63,333, already under the
-        // preflight trip point (budget 121,600 ÷ 1.5 ≈ 81,066 raw), so the
+        // preflight bound ((121,600 − 13,000) ÷ 1.5 = 72,400 raw), so the
         // budget bound leaves it alone.
         assert_eq!(compaction_threshold_for_model("deepseek-v3.2-128k"), 63_333);
         assert_eq!(compaction_threshold_for_model("deepseek-chat"), 63_333);
@@ -825,9 +838,13 @@ mod tests {
     /// 33K) sat above what the capacity preflight lets through, so the forced
     /// emergency compaction always fired before the clean trigger. For every
     /// window and every request output cap, the trigger's conservative
-    /// estimate must still fit the preflight budget.
+    /// estimate fits the preflight budget — and wherever the budget is what
+    /// bounds the trigger, with the 13K buffer to spare, because the
+    /// preflight also counts the system prompt and framing that the trigger
+    /// does not.
     #[test]
     fn compaction_trigger_never_exceeds_the_preflight_budget() {
+        let buffer = usize::try_from(AUTO_COMPACT_BUFFER_TOKENS).unwrap_or(0);
         for window in [
             1_000_000u32,
             500_000,
@@ -851,12 +868,19 @@ mod tests {
                     let budget =
                         context_input_budget_from_request_output(window, request_output_cap)
                             .expect("a u32 window always has a budget");
+                    let estimate = threshold * CONSERVATIVE_ESTIMATE_NUMERATOR
+                        / CONSERVATIVE_ESTIMATE_DENOMINATOR;
                     assert!(
-                        threshold * CONSERVATIVE_ESTIMATE_NUMERATOR
-                            / CONSERVATIVE_ESTIMATE_DENOMINATOR
-                            <= budget,
+                        estimate <= budget,
                         "{model} @ {window} (request cap {request_output_cap}): trigger \
                          {threshold} × 3/2 exceeds the preflight budget {budget}"
+                    );
+                    assert!(
+                        budget.saturating_sub(estimate) >= budget.min(buffer),
+                        "{model} @ {window} (request cap {request_output_cap}): trigger \
+                         {threshold} leaves {} under the preflight budget {budget}, less than \
+                         the {buffer} the preflight's uncounted overhead needs",
+                        budget.saturating_sub(estimate)
                     );
                 }
             }
@@ -866,49 +890,52 @@ mod tests {
     #[test]
     fn compaction_trigger_tracks_the_preflight_budget_on_mid_and_large_windows() {
         // 500K and up reserve the full 262K turn output whatever the request
-        // asks for: (1,000,000 − 262,144 − 1,024) × 2/3 and
-        // (500,000 − 262,144 − 1,024) × 2/3.
-        assert_eq!(compaction_threshold_for_model("deepseek-v4-pro"), 491_221);
+        // asks for, and the cap keeps the 13K buffer under the budget:
+        // (1,000,000 − 262,144 − 1,024 − 13,000) × 2/3 and
+        // (500,000 − 262,144 − 1,024 − 13,000) × 2/3.
+        assert_eq!(compaction_threshold_for_model("deepseek-v4-pro"), 482_554);
         assert_eq!(
             compaction_threshold_for_window(1_000_000, "deepseek-v4-pro", 8_192),
-            491_221
+            482_554
         );
         assert_eq!(
             compaction_threshold_for_window(500_000, "claude-sonnet-4-5", 8_192),
-            157_888
+            149_221
         );
         // Below 500K the preflight reserves the request's own output cap:
-        // a 200K window gives (200,000 − 8,192 − 1,024) × 2/3 at 8,192 and
-        // 129,920 at 4,096. The table formula (167,000) no longer decides.
+        // a 200K window gives (200,000 − 8,192 − 1,024 − 13,000) × 2/3 at
+        // 8,192 and 121,253 at 4,096. The table formula (167,000) no longer
+        // decides.
         assert_eq!(
             compaction_threshold_for_window(200_000, "glm-5.3", 8_192),
-            127_189
+            118_522
         );
         assert_eq!(
             compaction_threshold_for_window(200_000, "glm-5.3", 4_096),
-            129_920
+            121_253
         );
         assert_eq!(
             compaction_threshold_for_window(400_000, "claude-sonnet-4-5", 8_192),
-            260_522
+            251_856
         );
         // The table-only entry reserves the table's own cap (4K when it has
         // none) and reads the same.
         assert_eq!(
             compaction_threshold_for_model("claude-sonnet-4-20250514"),
-            129_920
+            121_253
         );
-        assert_eq!(compaction_threshold_for_model("z-ai/glm-5.1"), 131_754);
+        assert_eq!(compaction_threshold_for_model("z-ai/glm-5.1"), 123_088);
         // 128K is not regressed: its table trigger (63,333) already sat under
-        // budget × 2/3 (81,066) and stays the binding term — until the request
-        // cap is large enough that the budget binds (60,160 × 2/3 at 65,536).
+        // the cap ((121,600 − 13,000) × 2/3 = 72,400) and stays the binding
+        // term — until the request cap is large enough that the cap binds
+        // ((60,160 − 13,000) × 2/3 = 31,440 at 65,536).
         assert_eq!(
             compaction_threshold_for_window(128_000, "deepseek-chat", 4_096),
             63_333
         );
         assert_eq!(
             compaction_threshold_for_window(128_000, "deepseek-chat", 65_536),
-            40_106
+            31_440
         );
     }
 
@@ -940,22 +967,22 @@ mod tests {
             auto_compact_effective_window_for_model("deepseek-v4-pro"),
             Some(980_000)
         );
-        assert_eq!(compaction_threshold_for_model("deepseek-v4-pro"), 491_221);
+        assert_eq!(compaction_threshold_for_model("deepseek-v4-pro"), 482_554);
     }
 
     #[test]
     fn replacement_compaction_uses_provider_neutral_threshold_for_effort() {
         assert_eq!(
             compaction_threshold_for_model_and_effort("deepseek-v4-pro", Some("off")),
-            491_221
+            482_554
         );
         assert_eq!(
             compaction_threshold_for_model_and_effort("deepseek-v4-pro", Some("high")),
-            491_221
+            482_554
         );
         assert_eq!(
             compaction_threshold_for_model_and_effort("deepseek-v4-pro", Some("max")),
-            491_221
+            482_554
         );
     }
 
@@ -967,7 +994,7 @@ mod tests {
         );
         assert_eq!(
             compaction_threshold_for_model_and_effort("claude-sonnet-4-20250514", Some("max")),
-            129_920
+            121_253
         );
         assert_eq!(
             compaction_threshold_for_model_and_effort("unknown-model", Some("max")),
@@ -979,11 +1006,11 @@ mod tests {
     fn replacement_compaction_defaults_to_effective_window_when_effort_unknown() {
         assert_eq!(
             compaction_threshold_for_model_and_effort("deepseek-v4-pro", None),
-            491_221
+            482_554
         );
         assert_eq!(
             compaction_threshold_for_model_and_effort("deepseek-v4-pro", Some("unknown")),
-            491_221
+            482_554
         );
     }
 

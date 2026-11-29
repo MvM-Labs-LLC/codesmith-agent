@@ -607,7 +607,8 @@ pub fn provider_capability(provider: ApiProvider, resolved_model: &str) -> Provi
     let max_output = if is_v4_pro || is_v4_flash {
         384_000
     } else {
-        crate::models::max_output_tokens_for_model(resolved_model).unwrap_or(4096)
+        crate::models::max_output_tokens_for_model(resolved_model)
+            .unwrap_or(crate::models::DEFAULT_MODEL_MAX_OUTPUT_TOKENS)
     };
 
     // Thinking support: V4 models support thinking on all providers, but
