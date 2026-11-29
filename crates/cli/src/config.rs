@@ -303,6 +303,9 @@ pub struct RetryConfig {
     pub initial_delay: Option<f64>,
     pub max_delay: Option<f64>,
     pub exponential_base: Option<f64>,
+    /// Wall-clock cap on one call's whole retry process (seconds). `0` or
+    /// unset means no cap; a negative or NaN value is rejected at load.
+    pub total_timeout: Option<f64>,
 }
 
 fn default_snapshot_max_age_days() -> u64 {
@@ -1951,6 +1954,17 @@ impl Config {
         {
             anyhow::bail!("api_key cannot be empty string");
         }
+        // `with_retry` arms the budget only for a finite value above zero,
+        // so a negative or NaN `[retry] total_timeout` would silently read
+        // as "no cap".
+        if let Some(total_timeout) = self.retry.as_ref().and_then(|retry| retry.total_timeout)
+            && (total_timeout.is_nan() || total_timeout < 0.0)
+        {
+            anyhow::bail!(
+                "[retry] total_timeout: must be a non-negative number of seconds \
+                 (0 = no cap), got {total_timeout}"
+            );
+        }
         if let Some(name) = self.subagent_external_provider()
             && !crate::tools::subagent::headless::is_known_external_provider(name)
         {
@@ -3522,6 +3536,7 @@ impl Config {
             initial_delay: 1.0,
             max_delay: 60.0,
             exponential_base: 2.0,
+            total_timeout: 0.0,
         };
 
         let Some(cfg) = &self.retry else {
@@ -3534,6 +3549,7 @@ impl Config {
             initial_delay: cfg.initial_delay.unwrap_or(defaults.initial_delay),
             max_delay: cfg.max_delay.unwrap_or(defaults.max_delay),
             exponential_base: cfg.exponential_base.unwrap_or(defaults.exponential_base),
+            total_timeout: cfg.total_timeout.unwrap_or(defaults.total_timeout),
         }
     }
 }
@@ -7952,6 +7968,34 @@ modle = "x"
         };
         config.validate()?;
         Ok(())
+    }
+
+    #[test]
+    fn retry_total_timeout_reaches_the_retry_config() {
+        let config: Config = toml::from_str("[retry]\ntotal_timeout = 12.5\n").expect("config");
+        let retry = codesmith_agent::llm_client::RetryConfig::from(config.retry_policy());
+        assert_eq!(retry.total_timeout, 12.5);
+
+        // Unset: no cap.
+        let retry =
+            codesmith_agent::llm_client::RetryConfig::from(Config::default().retry_policy());
+        assert_eq!(retry.total_timeout, 0.0);
+    }
+
+    #[test]
+    fn retry_total_timeout_rejects_negative_and_nan() {
+        for bad in ["-1", "nan", "-inf"] {
+            let config: Config =
+                toml::from_str(&format!("[retry]\ntotal_timeout = {bad}\n")).expect("config");
+            let err = config.validate().expect_err("must fail loud at load");
+            assert!(
+                err.to_string().contains("[retry] total_timeout"),
+                "{bad}: {err}"
+            );
+        }
+        // `inf` is the TOML spelling of "no cap".
+        let config: Config = toml::from_str("[retry]\ntotal_timeout = inf\n").expect("config");
+        config.validate().expect("+inf is no cap");
     }
 
     #[test]

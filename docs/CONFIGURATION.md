@@ -1290,6 +1290,9 @@ and the capacity controller remains disabled unless configured.
   - `[retry].initial_delay` (float seconds, default `1.0`)
   - `[retry].max_delay` (float seconds, default `60.0`)
   - `[retry].exponential_base` (float, default `2.0`)
+  - `[retry].total_timeout` (float seconds; default `0.0`, or `inf`, = no cap):
+    wall-clock cap on one call's whole retry process, in-flight request
+    included; a negative or NaN value fails at load
 - `capacity.*` (optional): runtime context-capacity controller. This is opt-in
   because its active interventions can rewrite the live transcript.
   - `[capacity].enabled` (bool, default `false`)

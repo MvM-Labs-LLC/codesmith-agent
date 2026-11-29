@@ -1142,6 +1142,8 @@ DeepSeek V4 前缀缓存使得 token 标签很重要。这些数量是分开维�
   - `[retry].initial_delay`（浮点秒数，默认 `1.0`）
   - `[retry].max_delay`（浮点秒数，默认 `60.0`）
   - `[retry].exponential_base`（浮点，默认 `2.0`）
+  - `[retry].total_timeout`（浮点秒数；默认 `0.0`，或 `inf`，= 不限制）：单次调用
+    整个重试过程的墙钟上限，含在途请求；负数或 NaN 在加载时报错
 - `capacity.*`（可选）：运行时上下文容量控制器。这是可选的，因为其
   主动干预可以改写实时会话记录。
   - `[capacity].enabled`（布尔，默认 `false`）

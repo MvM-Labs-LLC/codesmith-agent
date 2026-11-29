@@ -1187,6 +1187,14 @@
             "null"
           ],
           "format": "double"
+        },
+        "total_timeout": {
+          "description": "Wall-clock cap on one call's whole retry process (seconds). `0` or\nunset means no cap; a negative or NaN value is rejected at load.",
+          "type": [
+            "number",
+            "null"
+          ],
+          "format": "double"
         }
       }
     },

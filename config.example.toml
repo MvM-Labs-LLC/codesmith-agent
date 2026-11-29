@@ -724,6 +724,8 @@ max_retries = 3
 initial_delay = 1.0
 max_delay = 60.0
 exponential_base = 2.0
+# Wall-clock cap on one call's whole retry process, in seconds (0 = no cap).
+total_timeout = 0.0
 
 # ─────────────────────────────────────────────────────────────────────────────────
 # Result Claim Verifier (P3-8)

@@ -20,4 +20,7 @@ pub struct RetryPolicy {
     pub initial_delay: f64,
     pub max_delay: f64,
     pub exponential_base: f64,
+    /// Wall-clock cap on one call's whole retry process, in seconds.
+    /// `0.0` — the default — means no cap.
+    pub total_timeout: f64,
 }

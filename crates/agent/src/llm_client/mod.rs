@@ -566,6 +566,7 @@ impl From<RetryPolicy> for RetryConfig {
             initial_delay: policy.initial_delay,
             max_delay: policy.max_delay,
             exponential_base: policy.exponential_base,
+            total_timeout: policy.total_timeout,
             ..Default::default()
         }
     }
@@ -580,6 +581,7 @@ impl From<RetryConfig> for RetryPolicy {
             initial_delay: config.initial_delay,
             max_delay: config.max_delay,
             exponential_base: config.exponential_base,
+            total_timeout: config.total_timeout,
         }
     }
 }
@@ -1165,6 +1167,7 @@ mod tests {
             initial_delay: 2.0,
             max_delay: 30.0,
             exponential_base: 3.0,
+            total_timeout: 45.5,
         };
 
         let config: RetryConfig = policy.clone().into();
@@ -1173,11 +1176,13 @@ mod tests {
         assert_f64_eq(config.initial_delay, policy.initial_delay);
         assert_f64_eq(config.max_delay, policy.max_delay);
         assert_f64_eq(config.exponential_base, policy.exponential_base);
+        assert_f64_eq(config.total_timeout, policy.total_timeout);
 
         // Convert back
         let policy2: RetryPolicy = config.into();
         assert_eq!(policy2.enabled, policy.enabled);
         assert_eq!(policy2.max_retries, policy.max_retries);
+        assert_f64_eq(policy2.total_timeout, policy.total_timeout);
     }
 
     #[tokio::test]
