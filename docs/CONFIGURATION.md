@@ -43,6 +43,14 @@ Overrides:
 
 If both are set, `--config` wins. Environment variable overrides are applied after the file is loaded.
 
+When the file named by `CODESMITH_CONFIG_PATH` does not exist and
+`~/.codesmith/config.toml` does, that home config is loaded instead. `--config`
+never falls back like this: a missing file loads defaults. The fallback only
+changes what is read. Paths resolved independently of the load — the first-run
+template, the workspace-trust store, `codesmith auth set` — still target the
+`CODESMITH_CONFIG_PATH` file, so an interactive launch creates a file there and
+a trust decision is recorded in it, not in the home config that was read.
+
 Consolidated resolution order (highest first):
 
 1. CLI flags (`--provider`, `--model`, `--approval-policy`, …)

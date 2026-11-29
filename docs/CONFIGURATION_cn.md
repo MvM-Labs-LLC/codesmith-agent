@@ -42,6 +42,12 @@ preset = "experiment"  # 全部开启，含预览特性与侵入式机制
 
 如果两者都设置了，`--config` 优先。环境变量覆盖在文件加载之后应用。
 
+当 `CODESMITH_CONFIG_PATH` 指向的文件不存在、而 `~/.codesmith/config.toml`
+存在时，会改为加载家目录的这份配置。`--config` 不会这样回退：文件不存在就加载
+默认值。该回退只影响读取。各自独立解析路径的写入方——首次运行模板、工作区信任
+存储、`codesmith auth set`——仍然指向 `CODESMITH_CONFIG_PATH` 指定的文件：交互式
+启动会在那里创建文件，信任决定也记录在那里，而不是记录在被读取的家目录配置里。
+
 统一的解析顺序（优先级从高到低）：
 
 1. CLI 参数（`--provider`、`--model`、`--approval-policy` 等）
