@@ -3,18 +3,14 @@
 //! Any tool result whose estimated token count exceeds the configured threshold
 //! is intercepted here before it reaches the parent context. A lightweight
 //! V4-Flash synthesis sub-agent condenses the raw output; only the synthesis
-//! is returned to the parent. The raw content is kept in the in-process
-//! workshop variable `last_tool_result`, which no tool reads — nothing
-//! promotes it back. A caller that needs the full text re-runs the call
-//! with `raw=true`.
+//! is returned to the parent. The raw content is not kept: a caller that
+//! needs the full text re-runs the call with `raw=true`.
 //!
 //! Per-tool thresholds can override the global default. Individual tool calls
 //! may pass `raw=true` to bypass routing entirely.
 
 #[cfg(test)]
 use std::collections::HashMap;
-
-use serde::{Deserialize, Serialize};
 
 pub use crate::config_types::{DEFAULT_LARGE_OUTPUT_THRESHOLD_TOKENS, WorkshopConfig};
 use codesmith_tools::ToolResult;
@@ -267,9 +263,8 @@ impl LargeOutputRouter {
         // The header enters the transcript like the synthesis prompt does:
         // a server-controlled MCP tool name must not inject through it.
         let safe_name = Self::safe_tool_ident(tool_name);
-        // No `raw_stored_in=…`: the stored raw output has no reader (the
-        // `promote_to_context` tool was never registered), so naming it
-        // sent the model after a handle it could not use.
+        // No `raw_stored_in=…`: nothing keeps the raw output, so a stored-in
+        // handle would send the model after something that does not exist.
         format!(
             "[workshop-synthesis: tool={safe_name}, raw_tokens≈{estimated_tokens}, \
              threshold={threshold}]\n\n{synthesis}"
@@ -292,56 +287,6 @@ impl LargeOutputRouter {
             })
             .take(64)
             .collect()
-    }
-}
-
-// ── Workshop variable store ───────────────────────────────────────────────────
-
-/// In-process store for workshop variables that persist across tool calls
-/// within a session. The only variable today is `last_tool_result`, which
-/// holds the most recent raw large-tool output. Nothing reads it back: the
-/// `promote_to_context` tool it was kept for was never registered.
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
-pub struct WorkshopVariables {
-    /// Raw content of the most recent large tool output that was routed
-    /// through the workshop. Empty string when no routing has occurred.
-    #[serde(default)]
-    pub last_tool_result: String,
-
-    /// Name of the tool that produced `last_tool_result`.
-    #[serde(default)]
-    pub last_tool_name: String,
-}
-
-impl WorkshopVariables {
-    /// Store the raw output from a large-tool routing event.
-    pub fn store_raw(&mut self, tool_name: &str, raw: &str) {
-        self.last_tool_result = raw.to_string();
-        self.last_tool_name = tool_name.to_string();
-    }
-
-    /// Peek at the stored raw output without consuming it, so a failed
-    /// promotion can be retried.
-    ///
-    /// No caller yet — the reader tool it was written for was never
-    /// registered.
-    #[must_use]
-    #[allow(dead_code)] // consumed by promote_to_context tool in follow-up
-    pub fn peek_raw(&self) -> Option<(&str, &str)> {
-        if self.last_tool_result.is_empty() {
-            return None;
-        }
-        Some((&self.last_tool_name, &self.last_tool_result))
-    }
-
-    /// Clear the stored raw output; callers should only invoke this once
-    /// promotion has succeeded, so a failed promotion is never left
-    /// unrecoverable and a second store cannot silently overwrite a value
-    /// the caller has not yet consumed.
-    #[allow(dead_code)] // consumed by promote_to_context tool in follow-up
-    pub fn clear_raw(&mut self) {
-        self.last_tool_result.clear();
-        self.last_tool_name.clear();
     }
 }
 
@@ -445,26 +390,6 @@ mod tests {
         assert_eq!(estimate_tokens("1234567890"), 3);
         // Empty string
         assert_eq!(estimate_tokens(""), 0);
-    }
-
-    #[test]
-    fn workshop_variables_store_peek_clear() {
-        let mut vars = WorkshopVariables::default();
-        assert!(vars.peek_raw().is_none());
-
-        vars.store_raw("read_file", "raw content here");
-        let (name, content) = vars.peek_raw().expect("should have content");
-        assert_eq!(name, "read_file");
-        assert_eq!(content, "raw content here");
-
-        // Peek is non-consuming: repeated peeks see the same value until
-        // the caller clears after a successful promotion.
-        let (name, content) = vars.peek_raw().expect("peek does not consume");
-        assert_eq!(name, "read_file");
-        assert_eq!(content, "raw content here");
-
-        vars.clear_raw();
-        assert!(vars.peek_raw().is_none());
     }
 
     #[test]

@@ -191,13 +191,11 @@ pub(super) fn build_tool_context_for(
     // routing of the synthesis call itself. The utility model handle rides
     // along so routing synthesises through `[utility_model]` when configured;
     // without it routing falls back to the truncation preview.
-    if let Some(workshop_cfg) = config.workshop.as_ref()
-        && let Some(vars_arc) = host.workshop_vars.as_ref()
-    {
+    if let Some(workshop_cfg) = config.workshop.as_ref() {
         let router = codesmith_agent_runtime::tools::large_output_router::LargeOutputRouter::new(
             workshop_cfg.clone(),
         );
-        ctx = ctx.with_large_output_router(router, vars_arc.clone());
+        ctx = ctx.with_large_output_router(router);
     }
 
     // Wire the external sandbox backend (#516). exec_shell checks this

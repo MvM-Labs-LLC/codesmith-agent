@@ -174,12 +174,6 @@ impl ToolRegistry {
                     estimated_tokens,
                     threshold,
                 } => {
-                    // Store the raw output in the workshop variable store.
-                    if let Some(vars_arc) = ctx.workshop_vars.as_ref() {
-                        let mut vars = vars_arc.lock().await;
-                        vars.store_raw(name, &result.content);
-                    }
-
                     // Live synthesis through the configured utility model
                     // (`[utility_model]`). The registry never builds a client
                     // itself — the engine injects the resolved handle — and
@@ -831,7 +825,7 @@ mod tests {
     use super::*;
     use crate::llm_client::{LlmClient, StreamEventBox};
     use crate::models::{ContentBlock, MessageRequest, MessageResponse, Usage};
-    use crate::tools::large_output_router::{LargeOutputRouter, WorkshopConfig, WorkshopVariables};
+    use crate::tools::large_output_router::{LargeOutputRouter, WorkshopConfig};
     use crate::tools::spec::{ToolCapability, ToolContext, ToolResult, ToolSpec};
     use std::future::Future;
     use std::pin::Pin;
@@ -951,9 +945,8 @@ mod tests {
         utility: Option<crate::tools::large_output_router::UtilityLlm>,
     ) -> ToolRegistry {
         let workspace = std::env::temp_dir().join("codesmith-registry-test");
-        let vars = Arc::new(tokio::sync::Mutex::new(WorkshopVariables::default()));
         let context = ToolContext::new(workspace)
-            .with_large_output_router(LargeOutputRouter::new(WorkshopConfig::default()), vars);
+            .with_large_output_router(LargeOutputRouter::new(WorkshopConfig::default()));
         let context = match utility {
             Some(utility) => context.with_utility_llm(utility),
             None => context,
@@ -1014,9 +1007,8 @@ mod tests {
     #[tokio::test]
     async fn oversized_failed_result_is_routed_and_stays_failed() {
         let workspace = std::env::temp_dir().join("codesmith-registry-test-fail");
-        let vars = Arc::new(tokio::sync::Mutex::new(WorkshopVariables::default()));
         let context = ToolContext::new(workspace)
-            .with_large_output_router(LargeOutputRouter::new(WorkshopConfig::default()), vars);
+            .with_large_output_router(LargeOutputRouter::new(WorkshopConfig::default()));
         let mut registry = ToolRegistry::new(context);
         registry.register(Arc::new(FailingBigOutputTool));
 

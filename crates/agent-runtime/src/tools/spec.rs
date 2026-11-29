@@ -330,14 +330,6 @@ pub struct ToolContext {
     /// closed with a "no web service attached" error — never a silent
     /// fallback transport.
     pub web_service: Option<Arc<dyn crate::web_service::WebService>>,
-
-    /// Per-session workshop variable store (#548). Holds the raw content of
-    /// the most recent large-tool routing event; no tool reads it back (the
-    /// `promote_to_context` reader was never registered). `None` when the
-    /// router is disabled.
-    pub workshop_vars: Option<
-        std::sync::Arc<tokio::sync::Mutex<crate::tools::large_output_router::WorkshopVariables>>,
-    >,
 }
 
 impl ToolContext {
@@ -383,7 +375,6 @@ impl ToolContext {
             utility_llm: None,
             assist_llm: None,
             web_service: None,
-            workshop_vars: None,
             registered_skills: Vec::new(),
             skills_dir: None,
         }
@@ -856,17 +847,14 @@ impl ToolContext {
 
     /// Attach the large-output router (#548). When set, tool results that
     /// exceed the configured token threshold are synthesised by a V4-Flash
-    /// sub-agent before being returned to the parent context.
+    /// sub-agent before being returned to the parent context. Only the
+    /// synthesis is kept — nothing stores the raw output.
     #[must_use]
     pub fn with_large_output_router(
         mut self,
         router: crate::tools::large_output_router::LargeOutputRouter,
-        vars: std::sync::Arc<
-            tokio::sync::Mutex<crate::tools::large_output_router::WorkshopVariables>,
-        >,
     ) -> Self {
         self.large_output_router = Some(router);
-        self.workshop_vars = Some(vars);
         self
     }
 

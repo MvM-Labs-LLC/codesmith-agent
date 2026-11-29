@@ -238,15 +238,6 @@ pub struct EngineHost {
     pub bg_registry_api: Arc<dyn BgRegistryApi>,
     /// Sub-agent process manager.
     pub subagent_manager: SharedSubAgentManager,
-    /// Session-scoped workshop variable store (#548). `None` when no
-    /// `[workshop]` config is present.
-    pub workshop_vars: Option<
-        std::sync::Arc<
-            tokio::sync::Mutex<
-                codesmith_agent_runtime::tools::large_output_router::WorkshopVariables,
-            >,
-        >,
-    >,
     /// Resolved `[utility_model]` handle for background assists (workshop
     /// synthesis, auto-route classification, seams). `None` when unconfigured
     /// or when a dedicated client could not be built — assists then use the
@@ -314,7 +305,6 @@ impl std::fmt::Debug for EngineHost {
             .field("subagent_manager", &self.subagent_manager)
             .field("subagent_api", &true)
             .field("bg_registry_api", &true)
-            .field("workshop_vars", &self.workshop_vars)
             .field("utility_llm", &self.utility_llm)
             .field("sandbox_backend", &self.sandbox_backend)
             .field("extension_runner", &self.extension_runner)
@@ -360,7 +350,6 @@ impl Default for EngineHost {
                 subagent_manager: Arc::clone(&subagent_manager),
             }),
             subagent_manager,
-            workshop_vars: None,
             utility_llm: None,
             main_llm: None,
             sandbox_backend: None,
@@ -1775,21 +1764,6 @@ pub fn build_engine(
         None => crate::lsp::LspManager::disabled(),
     });
 
-    // Workshop variable store (#548).
-    let workshop_vars: Option<
-        std::sync::Arc<
-            tokio::sync::Mutex<
-                codesmith_agent_runtime::tools::large_output_router::WorkshopVariables,
-            >,
-        >,
-    > = if config.workshop.is_some() {
-        Some(std::sync::Arc::new(tokio::sync::Mutex::new(
-            codesmith_agent_runtime::tools::large_output_router::WorkshopVariables::default(),
-        )))
-    } else {
-        None
-    };
-
     // External sandbox backend (#516). Config::validate() rejects a
     // misconfigured backend at load, so an error here means the config was
     // never validated (tests, dynamic re-config). Fail construction loudly:
@@ -1870,7 +1844,6 @@ pub fn build_engine(
         store: std::sync::Arc::clone(&host.ticket_store),
         subagent_manager: Arc::clone(&host.subagent_manager),
     }));
-    host.workshop_vars = workshop_vars;
     host.utility_llm = utility_llm;
     host.main_llm = llm_client.clone();
     host.sandbox_backend = sandbox_backend;
