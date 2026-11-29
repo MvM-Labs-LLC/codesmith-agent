@@ -382,13 +382,15 @@ recompile.
     (`max_steps`, `fail_streak_limit`) ride the `goal-loop-policy` kind
     (needs
     `turn_executor = "rhai"` + `[rhai_loop] mod = "goal-loop"`).
-  - `verify-loop` — the diagnostics-on-write loop shape, as a plain
-    llm → tools cycle with **no write-time verification**: a script loop
-    does not inherit the builtin loop's LSP flush, and a script-authored
-    `run_tools` call cannot put a result in front of the model (no
-    `tool_use` precedes it, so the wire sanitizer drops the orphan
-    result). Write-time feedback lives in the builtin executor (same
-    three-key enablement as `goal-loop`).
+  - `verify-loop` — the diagnostics-on-write loop shape (omp's
+    diagnosticsOnWrite), as a plain llm → tools cycle. Write-time
+    feedback is the host's LSP flush: `run_tools` collects diagnostics
+    for a successful edit and the next `llm_request()` flushes them into
+    the transcript ahead of its request, as under the builtin executor —
+    the script authors no `diagnostics` call of its own (a script-authored
+    `run_tools` call has no `tool_use` before it, so its result is an
+    orphan the wire sanitizer drops). Needs LSP enabled (same three-key
+    enablement as `goal-loop`).
   - `elide-uneventful` — omp's per-turn elision as a compiled sweep rule:
     uneventful results in completed rounds collapse on their presence
     alone; the live round stays byte-for-byte (see "Sweep rules").
@@ -651,9 +653,9 @@ capability surface is a set of global functions the loop engine registers:
 
 | Call | Returns / does |
 |---|---|
-| `llm_request()` | `#{text, tool_uses: [#{id, name, input}], stop_reason, usage: #{input_tokens, output_tokens}, interrupted}` — one LLM round: request assembly (three-zone, prefix-cache-observed), the `before-provider-headers` / `before-provider-request` waterfalls, streaming with transparent retry, transcript persistence. Queued steers are drained into the transcript ahead of the request (the builtin loop's top-of-step behavior). |
+| `llm_request()` | `#{text, tool_uses: [#{id, name, input}], stop_reason, usage: #{input_tokens, output_tokens}, interrupted}` — one LLM round: request assembly (three-zone, prefix-cache-observed), the `before-provider-headers` / `before-provider-request` waterfalls, streaming with transparent retry, transcript persistence. Queued steers are drained into the transcript ahead of the request (the builtin loop's top-of-step behavior), and so are the LSP diagnostics the previous `run_tools` edit batch collected (the builtin loop's LSP flush). |
 | `llm_request(#{prompt})` | Same round, but pushes `prompt` as a user message first (persisted — model-visible means logged). This is how a script distinguishes rounds by purpose — expand, score, answer — over one shared transcript. |
-| `run_tools(calls)` | `#{halt, plan_approved, errors}` — one tool batch through approval, sandbox, guards, the `tool-call` / `tool-result` waterfalls and result persistence. `halt != ()` means the loop guard tripped — stop the turn. |
+| `run_tools(calls)` | `#{halt, plan_approved, errors}` — one tool batch through approval, sandbox, guards, the `tool-call` / `tool-result` waterfalls and result persistence. `halt != ()` means the loop guard tripped — stop the turn. A successful `edit_file` / `write_file` also collects LSP diagnostics, which the next `llm_request()` delivers. |
 | `spawn_child(spec)` | `handle` (int) — spawn an in-process child turn from `#{prompt, type?, allowed_tools?}` through the same child-turn seam the CLI spawn path uses (`run_child_turn`: the session's loop runs in the child, `SessionBeforeFork` veto fires, the child inherits the parent's tool surface — narrowed when `allowed_tools` names a subset, unknown names fail loud). Ceilings error loudly: `[runtime] max_spawn_depth` (fan-out is **one level** in v1 — a child's own `spawn_child` is rejected) and `max_subagents` (live children per turn). |
 | `eval_child(handle, timeout_ms)` | `#{status, final_text, steps}` — await a spawned child (`status` is `completed`/`cancelled`/`failed`; `final_text` is `()` unless completed). A timeout aborts the child and errors — an abandoned branch must not linger. |
 | `spawn_depth()` | This turn's depth (`0` = the main turn) — the role switch for mods that both search and evaluate, since children run the same script. |
@@ -666,7 +668,7 @@ Error posture is **fail loud** (the opposite of a behavior hook): a script
 error fails the turn. `[rhai_loop]` in `config.toml` pins the mod
 (`mod = "react-min"`) and bounds one turn's script execution
 (`timeout_secs`, default 3600). A script loop does not inherit the builtin
-loop's LSP flush, capacity gates or the `turn-stopping`
+loop's capacity gates or the `turn-stopping`
 steer seam — see the `rhai_executor` module's known limitations before
 porting a loop that needs them.
 

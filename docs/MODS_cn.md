@@ -338,11 +338,12 @@ register_policy("shell-output", #{
     `compact_now()`、连败熔断；预算（`max_steps`、`fail_streak_limit`）
     走 `goal-loop-policy` 种类（需 `turn_executor = "rhai"` +
     `[rhai_loop] mod = "goal-loop"`）。
-  - `verify-loop`——写时诊断的 loop 形态，实际只是 llm → tools 的朴素
-    循环，**没有写时校验**：脚本 loop 不继承内建 loop 的 LSP flush，脚本
-    自行发起的 `run_tools` 调用也无法把结果送到模型面前（前面没有对应的
-    `tool_use`，孤儿结果会被 wire sanitizer 丢弃）。写时反馈在内建
-    executor 里（与 `goal-loop` 同三键启用）。
+  - `verify-loop`——写时诊断的 loop 形态（omp diagnosticsOnWrite），就是
+    llm → tools 的朴素循环。写时反馈走宿主的 LSP flush：`run_tools` 在
+    编辑成功后收集诊断，下一次 `llm_request()` 在请求前把它排入转录，
+    与内建 executor 一致——脚本自己不发 `diagnostics` 调用（脚本自行发起
+    的 `run_tools` 调用前面没有对应的 `tool_use`，孤儿结果会被 wire
+    sanitizer 丢弃）。需启用 LSP（与 `goal-loop` 同三键启用）。
   - `elide-uneventful`——omp 逐轮淘汰的编译清扫规则形态：已完结轮次的
     无事件结果凭存在即折叠；活动轮次逐字保留（见"清扫规则"）。
 
@@ -566,9 +567,9 @@ provider、header 值不是字符串、或 `base_url` 既非 `https://` 也非
 
 | 调用 | 返回 / 行为 |
 |---|---|
-| `llm_request()` | `#{text, tool_uses: [#{id, name, input}], stop_reason, usage: #{input_tokens, output_tokens}, interrupted}`——一个 LLM 轮：请求组装（三区、prefix-cache 观测）、`before-provider-headers` / `before-provider-request` 瀑布、带透明重试的流式、转录持久化。排队的 steer 在请求前排入转录（builtin 循环的步首行为）。 |
+| `llm_request()` | `#{text, tool_uses: [#{id, name, input}], stop_reason, usage: #{input_tokens, output_tokens}, interrupted}`——一个 LLM 轮：请求组装（三区、prefix-cache 观测）、`before-provider-headers` / `before-provider-request` 瀑布、带透明重试的流式、转录持久化。排队的 steer 在请求前排入转录（builtin 循环的步首行为），上一个 `run_tools` 编辑批次收集到的 LSP 诊断也在此刻排入（builtin 循环的 LSP flush）。 |
 | `llm_request(#{prompt})` | 同一轮，但先把 `prompt` 作为 user 消息排入转录（持久化——模型可见即有记录）。脚本借此在一份共享转录上按用途区分轮次——扩展、评分、作答。 |
-| `run_tools(calls)` | `#{halt, plan_approved, errors}`——一个工具批：审批、沙箱、guard、`tool-call` / `tool-result` 瀑布与结果持久化。`halt != ()` 表示 loop guard 触发——应结束 turn。 |
+| `run_tools(calls)` | `#{halt, plan_approved, errors}`——一个工具批：审批、沙箱、guard、`tool-call` / `tool-result` 瀑布与结果持久化。`halt != ()` 表示 loop guard 触发——应结束 turn。成功的 `edit_file` / `write_file` 还会收集 LSP 诊断，由下一次 `llm_request()` 送达。 |
 | `spawn_child(spec)` | `handle`（int）——从 `#{prompt, type?, allowed_tools?}` 起一个进程内子代理 turn，走宿主 spawn 路径同一条 child-turn 接缝（`run_child_turn`：子代理运行会话的 loop、触发 `SessionBeforeFork` 否决、继承父工具面——`allowed_tools` 命名子集时收窄，未知名响亮失败）。上限越界响亮报错：`[runtime] max_spawn_depth`（v1 扇出**仅一层**——子代理自己的 `spawn_child` 会被拒绝）与 `max_subagents`（每 turn 存活子代理数）。 |
 | `eval_child(handle, timeout_ms)` | `#{status, final_text, steps}`——等待一个已 spawn 的子代理（`status` 为 `completed`/`cancelled`/`failed`；未完成时 `final_text` 为 `()`）。超时中止该子代理并报错——被放弃的分支不得滞留。 |
 | `spawn_depth()` | 本 turn 的深度（`0` = 主 turn）——子代理运行同一脚本，搜索/评估的角色切换就靠它。 |
@@ -580,7 +581,7 @@ provider、header 值不是字符串、或 `base_url` 既非 `https://` 也非
 错误姿态**响亮失败**（与行为 hook 相反）：脚本错误使 turn 失败。
 config.toml 的 `[rhai_loop]` 固定 mod（`mod = "react-min"`）并限定单个
 turn 的脚本执行时长（`timeout_secs`，默认 3600）。脚本 loop 不继承
-builtin 循环的 LSP 冲洗、容量门与 `turn-stopping`
+builtin 循环的容量门与 `turn-stopping`
 steer 接缝——移植需要这些的循环前，先看 `rhai_executor` 模块的已知限制。
 
 ### 教程：LATS——一个搜索型 loop

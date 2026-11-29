@@ -8,9 +8,9 @@
 //! [`HostAgentExecutor`] machinery the builtin loop runs
 //! ([`stream_with_transparent_retry`] for the LLM round,
 //! [`execute_tool_batches`] for tool dispatch), so streaming, transparent
-//! retry, approval, sandbox, the event waterfalls, prefix-cache
-//! discipline and "model-visible means logged" are inherited, not
-//! reimplemented. The single-loop contract holds: this is one registry
+//! retry, approval, sandbox, the post-edit LSP flush, the event waterfalls,
+//! prefix-cache discipline and "model-visible means logged" are inherited,
+//! not reimplemented. The single-loop contract holds: this is one registry
 //! entry resolved at the same chokepoint, one factory for the main turn
 //! and every in-process child alike. Known limitation: the script's own
 //! `spawn_child` children hard-code the `rhai` id (script lineage stays
@@ -45,9 +45,19 @@
 //!   compaction step service on demand, but unlike the builtin loop there
 //!   is no automatic pre-request preflight — the script calls
 //!   `compact_now()` where its shape needs one (typically before each
-//!   `llm_request`). No LSP flush, capacity gates, sub-agent hold or
-//!   `TurnStopping` steer seam inside a script loop — the builtin loop
-//!   keeps those.
+//!   `llm_request`). No capacity gates, sub-agent hold or `TurnStopping`
+//!   steer seam inside a script loop — the builtin loop keeps those.
+//! - **Write-time diagnostics are the host's LSP flush, never a script
+//!   call.** `run_tools` collects diagnostics after a successful
+//!   `edit_file` / `write_file` (inside [`execute_tool_batches`]) and the
+//!   next `llm_request()` flushes them into the transcript ahead of its
+//!   request — the builtin loop's step-top seam, so the model reads them
+//!   on the round right after the edit. A script-authored `run_tools`
+//!   call has no `tool_use` before it: its result is an orphan the wire
+//!   sanitizer drops, so a script must not poll `diagnostics` itself. The
+//!   probe's own limits ride along: LSP disabled ⇒ nothing is collected,
+//!   `apply_patch` derives no paths here (the gap documented in
+//!   `turn/postprocess.rs`), and a script-spawned child carries no probe.
 //! - Plan-mode reminders and the thinking-only status tail are builtin
 //!   behaviors a script loop does not inherit.
 //! - **Sub-agent fan-out is one level in v1** (`spawn_child`): children
@@ -633,6 +643,15 @@ impl RhaiTurnExecutor {
                 // queued user steers land in the transcript before this
                 // round's request snapshot.
                 self.host.drain_steers(history).await;
+                // run_inner's step-top LSP flush: diagnostics collected
+                // after the previous `run_tools` edit batch (inside
+                // `execute_tool_batches`) ride this round's request as one
+                // synthetic user message — the same seam the builtin loop
+                // flushes on, so the model reads write-time diagnostics
+                // without a script-authored `diagnostics` call.
+                if let Some(message) = self.host.take_pending_lsp_message().await {
+                    history.push(message);
+                }
                 match self
                     .llm_round(
                         history,
@@ -1507,7 +1526,7 @@ fn stats_like_step(_stream_retry_attempts: &u32) -> u32 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::engine::host_executor::HostAgentExecutor;
+    use crate::engine::host_executor::{HostAgentExecutor, LspProbe};
     use codesmith_agent::executor::AgentExecutorConfig;
     use codesmith_agent::llm_client::{LlmClient, StreamEventBox};
     use codesmith_agent::memory::VecChatHistory;
@@ -1521,16 +1540,23 @@ mod tests {
     use std::pin::Pin;
     use std::sync::Mutex;
 
-    /// Minimal streaming mock: one `Vec<StreamEvent>` per LLM round.
+    /// Minimal streaming mock: one `Vec<StreamEvent>` per LLM round. Every
+    /// request is kept, so a test can read what the model was sent.
     struct MockLlm {
         rounds: Mutex<VecDeque<Vec<StreamEvent>>>,
+        requests: Mutex<Vec<MessageRequest>>,
     }
 
     impl MockLlm {
         fn new(rounds: Vec<Vec<StreamEvent>>) -> Self {
             Self {
                 rounds: Mutex::new(rounds.into_iter().collect()),
+                requests: Mutex::new(Vec::new()),
             }
+        }
+
+        fn requests(&self) -> Vec<MessageRequest> {
+            self.requests.lock().unwrap().clone()
         }
     }
 
@@ -1555,8 +1581,9 @@ mod tests {
         }
         fn create_message_stream(
             &self,
-            _request: MessageRequest,
+            request: MessageRequest,
         ) -> Pin<Box<dyn Future<Output = anyhow::Result<StreamEventBox>> + Send + '_>> {
+            self.requests.lock().unwrap().push(request);
             let next = self.rounds.lock().unwrap().pop_front();
             Box::pin(async move {
                 let events = next.unwrap_or_default();
@@ -1876,7 +1903,7 @@ mod tests {
     /// the wire sanitizer drops the orphan `tool_result`) while it left the
     /// transcript unpaired and tripped the loop guard from the third batch.
     /// The `diagnostics` tool stays registered here to prove it does not
-    /// run.
+    /// run; write-time feedback is the host's LSP flush instead (next test).
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn verify_loop_leaves_an_edit_batch_paired() {
         let calls = std::sync::Arc::new(Mutex::new(Vec::<String>::new()));
@@ -1942,6 +1969,152 @@ mod tests {
             codesmith_session::transcript::tool_call_pairs_balanced(&history.messages()),
             "every tool result answers a tool call: {:?}",
             history.messages()
+        );
+    }
+
+    /// An enabled LSP manager that answers every probe with one ERROR block
+    /// and records the probed files (the `host_executor` tests' `FakeLsp`
+    /// is private to that module).
+    struct FakeLsp {
+        config: crate::lsp_config::LspConfig,
+        probed: Mutex<Vec<std::path::PathBuf>>,
+    }
+
+    #[async_trait::async_trait]
+    impl crate::host_services::LspManagerApi for FakeLsp {
+        fn config(&self) -> &crate::lsp_config::LspConfig {
+            &self.config
+        }
+        async fn diagnostics_for(
+            &self,
+            file: &std::path::Path,
+            _edit_seq: u64,
+        ) -> Option<crate::lsp_diagnostics::DiagnosticBlock> {
+            self.probed.lock().unwrap().push(file.to_path_buf());
+            Some(crate::lsp_diagnostics::DiagnosticBlock {
+                file: file.to_path_buf(),
+                items: vec![crate::lsp_diagnostics::Diagnostic {
+                    line: 12,
+                    column: 8,
+                    severity: crate::lsp_diagnostics::Severity::Error,
+                    message: "missing semicolon".to_string(),
+                }],
+            })
+        }
+        async fn navigation_request(
+            &self,
+            _file: &std::path::Path,
+            _method: crate::host_services::LspNavigationMethod,
+            _params: serde_json::Value,
+        ) -> Option<serde_json::Value> {
+            None
+        }
+    }
+
+    /// `verify-loop` under a host with an LSP probe — the write-time
+    /// verification path: `run_tools` collects diagnostics for the edit
+    /// (inside `execute_tool_batches`) and the next `llm_request()` flushes
+    /// them into the transcript ahead of its request, the builtin loop's
+    /// step-top seam. The model reads real diagnostics on the round right
+    /// after the edit; the script still authors no `diagnostics` call.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn verify_loop_feeds_post_edit_lsp_diagnostics_to_the_next_round() {
+        let calls = std::sync::Arc::new(Mutex::new(Vec::<String>::new()));
+        let rhai_mod = codesmith_extensions::script::RhaiMod::load_source(
+            "verify-loop",
+            "Verify Loop",
+            "0.1.0",
+            include_str!("../../../extensions/src/script/builtin/verify_loop.rhai").to_string(),
+            codesmith_extensions::script::kv::ModKvStore::ephemeral(),
+            std::sync::Arc::new(codesmith_agent::extension::MessageProjectionHub::new()),
+        )
+        .expect("load verify-loop");
+        let entry = rhai_mod.loop_entry().expect("declares a loop").to_string();
+
+        // Call 1: edit_file → tool_use. Call 2: text-only → NoToolCalls.
+        let mut call1 = text_block(0, "editing");
+        call1.extend(tool_use_block(1, "t1", "edit_file", r#"{"path":"a.rs"}"#));
+        call1.extend(finish("tool_use"));
+        let mut call2 = text_block(0, "fixed and done");
+        call2.extend(finish("end_turn"));
+
+        let mut tools = ToolSet::new();
+        tools.register(Arc::new(RecordingTool {
+            name: "edit_file",
+            calls: calls.clone(),
+        }));
+        let lsp = Arc::new(FakeLsp {
+            config: crate::lsp_config::LspConfig {
+                enabled: true,
+                ..crate::lsp_config::LspConfig::default()
+            },
+            probed: Mutex::new(Vec::new()),
+        });
+        let mock = Arc::new(MockLlm::new(vec![call1, call2]));
+        let host = Arc::new(HostAgentExecutor::new(
+            mock.clone(),
+            Arc::new(tools),
+            Arc::new(codesmith_agent::callback::CallbackSet::new()),
+            AgentExecutorConfig::default(),
+            None,
+            Some(LspProbe::new(
+                lsp.clone(),
+                std::path::PathBuf::from("/tmp/ws"),
+            )),
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+        ));
+        let executor = RhaiTurnExecutor {
+            host,
+            rhai_mod: Arc::new(rhai_mod),
+            entry,
+            settings: RhaiLoopSettings::default(),
+            spawn: test_spawn_deps(Arc::new(RoutedMockLlm::new(Vec::new())), None, 0),
+        };
+
+        let mut history = VecChatHistory::new();
+        let reason = executor
+            .run(&mut history, "fix the bug".to_string())
+            .await
+            .expect("the scripted turn runs");
+        assert_eq!(reason, StopReason::NoToolCalls);
+        // The script authored no diagnostics call of its own, and the LSP
+        // was probed once — for the edited file, under the workspace.
+        assert_eq!(calls.lock().unwrap().clone(), vec!["edit_file"]);
+        assert_eq!(
+            lsp.probed.lock().unwrap().clone(),
+            vec![std::path::PathBuf::from("/tmp/ws/a.rs")]
+        );
+        // [user, assistant(tool_use), user(tool_result), user(<diagnostics>), assistant]
+        let messages = history.messages();
+        assert_eq!(messages.len(), 5, "transcript shape: {messages:?}");
+        let diagnostics = match &messages[3].content[..] {
+            [ContentBlock::Text { text, .. }] if messages[3].role == "user" => text.clone(),
+            other => panic!("expected a user diagnostics message, got {other:?}"),
+        };
+        assert!(diagnostics.contains("<diagnostics"), "{diagnostics}");
+        assert!(diagnostics.contains("missing semicolon"), "{diagnostics}");
+        // The model read it on the round after the edit — not before it.
+        let requests = mock.requests();
+        assert_eq!(requests.len(), 2);
+        let carries_diagnostics = |request: &MessageRequest| {
+            request.messages.iter().any(|m| {
+                m.content.iter().any(|b| match b {
+                    ContentBlock::Text { text, .. } => text.contains("<diagnostics"),
+                    _ => false,
+                })
+            })
+        };
+        assert!(!carries_diagnostics(&requests[0]));
+        assert!(carries_diagnostics(&requests[1]));
+        assert!(
+            codesmith_session::transcript::tool_call_pairs_balanced(&messages),
+            "every tool result answers a tool call: {messages:?}"
         );
     }
 

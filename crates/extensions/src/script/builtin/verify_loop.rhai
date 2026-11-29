@@ -1,14 +1,19 @@
 // Opt-in builtin loop — the diagnostics-on-write loop shape (omp's
-// diagnosticsOnWrite), as a plain llm → tools cycle.
-// Known limitation: it carries NO write-time verification. A script loop
-// does not inherit the builtin loop's LSP flush, and a script-authored
-// `run_tools` call cannot put a result in front of the model — no
-// `tool_use` precedes it, so the wire sanitizer drops the orphan result.
-// (The first version polled the `diagnostics` tool after every edit batch:
-// an environment probe the model never saw, left unpaired in the
-// transcript, and blocked by the loop guard from the third batch.)
-// Write-time feedback lives in the builtin executor (`turn_executor =
-// "builtin"`), whose LSP hook rides the turn.
+// diagnosticsOnWrite), as a plain llm → tools cycle. The write-time
+// feedback is the host's LSP flush, the same seam the builtin loop rides:
+// `run_tools` collects diagnostics after a successful edit_file /
+// write_file, and the next `llm_request()` flushes them into the
+// transcript ahead of its request, so the model reads them on the round
+// right after the edit.
+// The script authors no `diagnostics` call of its own: a script-authored
+// `run_tools` call has no `tool_use` before it, so its result is an orphan
+// the wire sanitizer drops (the first version polled `diagnostics` after
+// every edit batch — the model never saw it, and the identical call was
+// blocked by the loop guard from the third batch).
+// Not covered, as under the builtin loop: LSP disabled (nothing is
+// collected), apply_patch edits (the executor's flush probes edit_file /
+// write_file only), and edits made by spawn_child children (a child turn
+// carries no LSP probe).
 // Enable (all three keys): [mods] builtin = ["verify-loop"],
 // turn_executor = "rhai", [rhai_loop] mod = "verify-loop".
 

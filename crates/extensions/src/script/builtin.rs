@@ -196,8 +196,9 @@ pub const BUILTIN_MODS: &[BuiltinMod] = &[
     BuiltinMod {
         id: "verify-loop",
         version: "0.1.0",
-        description: "omp diagnosticsOnWrite as a loop: an edit batch is \
-                      immediately followed by a diagnostics batch",
+        description: "omp diagnosticsOnWrite as a loop: a plain llm → tools \
+                      cycle — the host flushes post-edit LSP diagnostics \
+                      ahead of the next round",
         source: include_str!("builtin/verify_loop.rhai"),
         opt_in: true,
     },
