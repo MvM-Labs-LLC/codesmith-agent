@@ -283,7 +283,7 @@ Run `codesmith --help` for the canonical list. Common flags:
 - `--profile <NAME>`: select config profile
 - `--preset <NAME>`: select a configuration preset (simple | middle | all | experiment | plan | custom); see [Configuration Presets](#configuration-presets-preset-name). The pre-rename `--mode` spelling still works.
 - `--config <PATH>`: config file path
-- `-v, --verbose`: verbose logging
+- `-v, --verbose`: verbose logging; `--verbose` also raises this run's file log (`~/.codesmith/logs/codesmith.log`) to `debug`
 
 ## Branching and Rollback
 

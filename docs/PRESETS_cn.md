@@ -283,7 +283,7 @@ MCP 工具以 `mcp__<server>__<tool>` 的形式暴露（双下划线；旧的单
 - `--profile <NAME>`：选择配置 profile
 - `--preset <NAME>`：选择配置预设（simple | middle | all | experiment | plan | 自定义名）；见上文[配置预设](#配置预设preset-name)一节。改名前的 `--mode` 写法仍有效。
 - `--config <PATH>`：配置文件路径
-- `-v, --verbose`：详细日志
+- `-v, --verbose`：详细日志；`--verbose` 同时把本次运行的文件日志（`~/.codesmith/logs/codesmith.log`）提到 `debug` 级
 
 ## 分支与回滚
 
