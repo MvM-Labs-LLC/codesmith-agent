@@ -2402,7 +2402,7 @@ impl ToolSpec for AgentOpenTool {
                 },
                 "model": {
                     "type": "string",
-                    "description": "Optional DeepSeek model id for this child"
+                    "description": "Optional model id for this child — one the current provider serves"
                 },
                 "cwd": {
                     "type": "string",
@@ -2732,7 +2732,7 @@ impl ToolSpec for AgentSpawnTool {
                 },
                 "model": {
                     "type": "string",
-                    "description": "Optional DeepSeek model id for this child. Explicit model wins over role/type defaults; omit to inherit."
+                    "description": "Optional model id for this child — one the current provider serves. Explicit model wins over role/type defaults; omit to inherit."
                 },
                 "cwd": {
                     "type": "string",
@@ -2791,6 +2791,7 @@ impl ToolSpec for AgentSpawnTool {
         let mut spawn_request = parse_off_thread(
             input,
             &self.runtime.context.cwd,
+            self.runtime.api_provider,
             parse_spawn_request_with_workspace,
         )
         .await?;
@@ -3490,6 +3491,7 @@ struct AgentRunRequest {
 fn parse_run_request_with_workspace(
     input: &Value,
     workspace: &Path,
+    api_provider: Option<crate::config::ApiProvider>,
 ) -> Result<AgentRunRequest, ToolError> {
     let prompt = parse_text_or_items(
         input,
@@ -3522,7 +3524,7 @@ fn parse_run_request_with_workspace(
     let allowed_tools = merge_allowed_tools(input, definition.as_ref());
 
     let cwd = parse_optional_cwd(input)?;
-    let model = parse_optional_subagent_model(input, "model")?.or_else(|| {
+    let model = parse_optional_subagent_model(input, "model", api_provider)?.or_else(|| {
         definition
             .as_ref()
             .and_then(|definition| definition.model.clone())
@@ -3554,7 +3556,7 @@ fn parse_run_request_with_workspace(
 }
 
 fn parse_run_request(input: &Value) -> Result<AgentRunRequest, ToolError> {
-    parse_run_request_with_workspace(input, Path::new("."))
+    parse_run_request_with_workspace(input, Path::new("."), None)
 }
 
 /// Parse a spawn or run request off the async worker: a custom-agent
@@ -3562,10 +3564,11 @@ fn parse_run_request(input: &Value) -> Result<AgentRunRequest, ToolError> {
 async fn parse_off_thread<T: Send + 'static>(
     input: Value,
     cwd: &Path,
-    parse: fn(&Value, &Path) -> Result<T, ToolError>,
+    api_provider: Option<crate::config::ApiProvider>,
+    parse: fn(&Value, &Path, Option<crate::config::ApiProvider>) -> Result<T, ToolError>,
 ) -> Result<T, ToolError> {
     let cwd = cwd.to_path_buf();
-    tokio::task::spawn_blocking(move || parse(&input, &cwd))
+    tokio::task::spawn_blocking(move || parse(&input, &cwd, api_provider))
         .await
         .map_err(|e| ToolError::execution_failed(format!("request parse failed: {e}")))?
 }
@@ -4189,7 +4192,7 @@ impl ToolSpec for SubagentRunTool {
                 },
                 "model": {
                     "type": "string",
-                    "description": "Optional DeepSeek model id override"
+                    "description": "Optional model id override — one the current provider serves"
                 },
                 "fork_context": {
                     "type": "boolean",
@@ -4262,6 +4265,7 @@ impl ToolSpec for SubagentRunTool {
         let request = parse_off_thread(
             input,
             &self.runtime.context.cwd,
+            self.runtime.api_provider,
             parse_run_request_with_workspace,
         )
         .await?;
@@ -6689,6 +6693,7 @@ fn parse_memory_with_definition(
 fn parse_spawn_request_with_workspace(
     input: &Value,
     workspace: &Path,
+    api_provider: Option<crate::config::ApiProvider>,
 ) -> Result<SpawnRequest, ToolError> {
     let prompt = parse_text_or_items(
         input,
@@ -6724,7 +6729,7 @@ fn parse_spawn_request_with_workspace(
     let allowed_tools = merge_allowed_tools(input, definition.as_ref());
 
     let cwd = parse_optional_cwd(input)?;
-    let model = parse_optional_subagent_model(input, "model")?.or_else(|| {
+    let model = parse_optional_subagent_model(input, "model", api_provider)?.or_else(|| {
         definition
             .as_ref()
             .and_then(|definition| definition.model.clone())
@@ -6761,7 +6766,7 @@ fn parse_spawn_request_with_workspace(
 }
 
 fn parse_spawn_request(input: &Value) -> Result<SpawnRequest, ToolError> {
-    parse_spawn_request_with_workspace(input, Path::new("."))
+    parse_spawn_request_with_workspace(input, Path::new("."), None)
 }
 
 fn parse_optional_max_depth(input: &Value) -> Result<Option<u32>, ToolError> {
@@ -6942,22 +6947,32 @@ fn with_default_fork_context(mut input: Value, default: bool) -> Value {
     input
 }
 
+/// Validate a model id requested for a child — `agent_open`'s `model`
+/// input, or `[subagents.<role>] model`. Blank is always refused.
+///
+/// `api_provider` is the session's provider (`SubAgentRuntime::api_provider`).
+/// On the DeepSeek provider the id goes through the DeepSeek normalizer:
+/// the `deepseek-v4pro` aliases fold, and anything DeepSeek does not serve
+/// is refused. Every other provider takes the id as its endpoint names it,
+/// the way the main turn does; so does a host that stated no provider.
 pub(crate) fn normalize_requested_subagent_model(
     value: &str,
     field: &str,
+    api_provider: Option<crate::config::ApiProvider>,
 ) -> Result<String, ToolError> {
     let trimmed = value.trim();
     if trimmed.is_empty() {
         return Err(ToolError::invalid_input(format!("{field} cannot be blank")));
     }
-    crate::config::normalize_model_name(trimmed).ok_or_else(|| {
-        ToolError::invalid_input(format!(
-            "Invalid {field} '{trimmed}': the current normalizer only accepts \
-             DeepSeek-served ids (deepseek-v4-pro, deepseek-v4-flash, or a \
-             deepseek-prefixed id) — non-DeepSeek ids are rejected even on \
-             non-DeepSeek providers"
-        ))
-    })
+    if api_provider == Some(crate::config::ApiProvider::Deepseek) {
+        return crate::config::normalize_model_name(trimmed).ok_or_else(|| {
+            ToolError::invalid_input(format!(
+                "Invalid {field} '{trimmed}': the DeepSeek provider serves DeepSeek ids only \
+                 (deepseek-v4-pro, deepseek-v4-flash, or a deepseek-prefixed id)"
+            ))
+        });
+    }
+    Ok(trimmed.to_string())
 }
 
 pub(crate) fn configured_model_for_role_or_type(
@@ -6974,8 +6989,12 @@ pub(crate) fn configured_model_for_role_or_type(
 
     for key in keys {
         if let Some(model) = runtime.role_models.get(&key) {
-            return normalize_requested_subagent_model(model, &format!("subagents.{key}.model"))
-                .map(Some);
+            return normalize_requested_subagent_model(
+                model,
+                &format!("subagents.{key}.model"),
+                runtime.api_provider,
+            )
+            .map(Some);
         }
     }
     Ok(None)
@@ -7266,10 +7285,16 @@ fn message_response_text(blocks: &[ContentBlock]) -> String {
     out
 }
 
-fn parse_optional_subagent_model(input: &Value, key: &str) -> Result<Option<String>, ToolError> {
+fn parse_optional_subagent_model(
+    input: &Value,
+    key: &str,
+    api_provider: Option<crate::config::ApiProvider>,
+) -> Result<Option<String>, ToolError> {
     match input.get(key) {
         None | Some(Value::Null) => Ok(None),
-        Some(Value::String(value)) => normalize_requested_subagent_model(value, key).map(Some),
+        Some(Value::String(value)) => {
+            normalize_requested_subagent_model(value, key, api_provider).map(Some)
+        }
         Some(_) => Err(ToolError::invalid_input(format!("{key} must be a string"))),
     }
 }

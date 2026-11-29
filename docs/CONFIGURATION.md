@@ -1147,8 +1147,10 @@ and the capacity controller remains disabled unless configured.
   allow option, everything else selects a reject one — there is no human
   on this side to ask.
   `[subagents.models]` accepts lower-case role or type keys such as `worker`,
-  `explorer`, `general`, `explore`, `plan`, and `review`. Values must normalize
-  to a supported DeepSeek model id before an agent is spawned.
+  `explorer`, `general`, `explore`, `plan`, and `review`. On the DeepSeek
+  provider a value must normalize to a supported DeepSeek model id before an
+  agent is spawned; every other provider takes the id as its endpoint names
+  it (the same rule as `agent_open`'s `model` input).
   `[subagents.executors]` accepts agent-type keys (`general`, `explore`,
   `plan`, `review`, `implementer`, `verifier`, `tool-agent`, `custom`,
   `team`, `coordinator-worker`) with `turn_executor` registry-id values —

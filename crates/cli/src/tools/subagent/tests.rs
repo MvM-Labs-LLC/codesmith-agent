@@ -499,7 +499,8 @@ Use the project research playbook.
         "prompt": "Find parser notes",
         "agent_type": "researcher"
     });
-    let parsed = parse_spawn_request_with_workspace(&input, tmp.path()).expect("definition parses");
+    let parsed =
+        parse_spawn_request_with_workspace(&input, tmp.path(), None).expect("definition parses");
     assert_eq!(parsed.agent_type, SubAgentType::Explore);
     assert_eq!(parsed.assignment.role.as_deref(), Some("researcher"));
     assert!(
@@ -6039,25 +6040,83 @@ fn resolve_agent_memory_for_spawn_creates_workspace_scoped_dir() {
     assert!(again.dir.is_dir());
 }
 
+/// The DeepSeek id normalizer only knows DeepSeek-served ids. It stays
+/// on the DeepSeek provider (aliases fold, foreign ids are refused);
+/// every other provider — and a host that stated none — takes the id as
+/// its endpoint names it, the way the main turn does.
 #[test]
-fn normalize_requested_subagent_model_rejects_non_deepseek_ids() {
+fn subagent_model_normalizes_on_deepseek_and_passes_through_elsewhere() {
+    use crate::config::ApiProvider;
+    let deepseek = Some(ApiProvider::Deepseek);
     assert_eq!(
-        normalize_requested_subagent_model("  deepseek-v4-pro ", "model").unwrap(),
+        normalize_requested_subagent_model("  deepseek-v4-pro ", "model", deepseek).unwrap(),
         "deepseek-v4-pro"
     );
     assert_eq!(
-        normalize_requested_subagent_model("deepseek-v4-flash", "model").unwrap(),
+        normalize_requested_subagent_model("deepseek-v4flash", "model", deepseek).unwrap(),
         "deepseek-v4-flash"
     );
-
-    let blank = normalize_requested_subagent_model("   ", "model").expect_err("blank");
-    assert!(blank.to_string().contains("cannot be blank"), "{blank}");
-
-    let foreign = normalize_requested_subagent_model("gpt-4o", "model").expect_err("foreign id");
+    let foreign =
+        normalize_requested_subagent_model("gpt-4o", "model", deepseek).expect_err("foreign id");
     assert!(
         foreign.to_string().contains("Invalid model"),
-        "non-DeepSeek ids are refused everywhere: {foreign}"
+        "the DeepSeek provider refuses what it does not serve: {foreign}"
     );
+
+    for provider in [
+        ApiProvider::Moonshot,
+        ApiProvider::Ollama,
+        ApiProvider::Openai,
+        ApiProvider::Anthropic,
+    ] {
+        assert_eq!(
+            normalize_requested_subagent_model(" kimi-k2.6 ", "model", Some(provider)).unwrap(),
+            "kimi-k2.6",
+            "{provider:?} takes the id verbatim"
+        );
+    }
+    assert_eq!(
+        normalize_requested_subagent_model("llama3.1", "model", None).unwrap(),
+        "llama3.1"
+    );
+
+    for provider in [deepseek, Some(ApiProvider::Moonshot), None] {
+        let blank =
+            normalize_requested_subagent_model("   ", "model", provider).expect_err("blank");
+        assert!(blank.to_string().contains("cannot be blank"), "{blank}");
+    }
+}
+
+/// Both call sites read the provider off the session runtime: the
+/// `model` input of an `agent_open` request, and `[subagents.<role>] model`.
+#[test]
+fn subagent_model_call_sites_follow_the_session_provider() {
+    use crate::config::ApiProvider;
+    let input = json!({ "prompt": "map the repo", "model": "kimi-k2.6" });
+    let request =
+        parse_spawn_request_with_workspace(&input, Path::new("."), Some(ApiProvider::Moonshot))
+            .expect("Moonshot takes the id its endpoint serves");
+    assert_eq!(request.model.as_deref(), Some("kimi-k2.6"));
+    let err =
+        parse_spawn_request_with_workspace(&input, Path::new("."), Some(ApiProvider::Deepseek))
+            .expect_err("DeepSeek refuses a foreign id");
+    assert!(err.to_string().contains("Invalid model"), "{err}");
+
+    let mut runtime = stub_runtime().with_api_provider(Some(ApiProvider::Moonshot));
+    runtime
+        .role_models
+        .insert("default".to_string(), "kimi-k2.6".to_string());
+    assert_eq!(
+        configured_model_for_role_or_type(&runtime, None, &SubAgentType::General).unwrap(),
+        Some("kimi-k2.6".to_string())
+    );
+    let mut runtime = stub_runtime().with_api_provider(Some(ApiProvider::Deepseek));
+    runtime
+        .role_models
+        .insert("default".to_string(), "kimi-k2.6".to_string());
+    let err = configured_model_for_role_or_type(&runtime, None, &SubAgentType::General)
+        .expect_err("DeepSeek refuses a foreign role model");
+    assert!(err.to_string().contains("subagents.default.model"), "{err}");
 }
 
 #[tokio::test]

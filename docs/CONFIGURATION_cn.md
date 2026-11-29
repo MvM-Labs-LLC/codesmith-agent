@@ -1019,8 +1019,9 @@ DeepSeek V4 前缀缓存使得 token 标签很重要。这些数量是分开维�
   不可观测（按父代理模型 / 0 步上报）。当子代理为被门控的工具调用请求
   许可（`session/request_permission`）时，本 provider 按父进程姿态自动
   作答：`--auto` 选择允许类选项，其余选择拒绝——这一侧没有可问的人。`[subagents.models]` 接受小写的角色或类型键，如 `worker`、
-  `explorer`、`general`、`explore`、`plan` 和 `review`。值必须归一化
-  为受支持的 DeepSeek 模型 id，代理才能被生成。
+  `explorer`、`general`、`explore`、`plan` 和 `review`。DeepSeek provider 上，值必须
+  归一化为受支持的 DeepSeek 模型 id，代理才能被生成；其余 provider 原样接受
+  该 id，以端点自己的命名为准（与 `agent_open` 的 `model` 输入同一条规则）。
   `[subagents.executors]` 接受 agent 类型键（`general`、`explore`、
   `plan`、`review`、`implementer`、`verifier`、`tool-agent`、`custom`、
   `team`、`coordinator-worker`），值为 `turn_executor` 注册表 id——见
