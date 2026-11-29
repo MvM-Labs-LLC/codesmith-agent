@@ -18,11 +18,11 @@ use std::path::Path;
 
 use anyhow::{Result, bail};
 
+use codesmith_sandbox::runtime::SandboxPolicy;
 pub use codesmith_sandbox::runtime::{
     FsIsolation, NetworkControl, SandboxBackend, SandboxBackendCapabilities, SandboxExecRequest,
     SandboxKind, SandboxOutput,
 };
-use codesmith_sandbox::runtime::SandboxPolicy;
 
 use crate::config::Config;
 
@@ -192,7 +192,10 @@ mod tests {
             !case_variant_escapes(true, Some(false)),
             "a case-sensitive filesystem keeps the read-only mount's protection"
         );
-        assert!(!case_variant_escapes(true, None), "an inconclusive probe does not refuse");
+        assert!(
+            !case_variant_escapes(true, None),
+            "an inconclusive probe does not refuse"
+        );
         assert!(
             !case_variant_escapes(false, Some(true)),
             "no protected entry, nothing to lose"

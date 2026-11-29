@@ -708,7 +708,9 @@ mod tests {
             // the read-only mount the refusal stands in for elsewhere.
             let spec = outcome.expect("nothing to refuse on a case-sensitive filesystem");
             assert!(
-                spec.mounts.iter().any(|mount| mount.ends_with("/AGENTS.md:ro")),
+                spec.mounts
+                    .iter()
+                    .any(|mount| mount.ends_with("/AGENTS.md:ro")),
                 "{:?}",
                 spec.mounts
             );

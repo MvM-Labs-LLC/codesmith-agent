@@ -2219,9 +2219,7 @@ mod tests {
     /// The CodeSmith home a `HermeticEnv` scoped `CODESMITH_HOME` to — the
     /// guard itself exposes no path.
     fn scoped_home() -> PathBuf {
-        PathBuf::from(
-            std::env::var_os("CODESMITH_HOME").expect("HermeticEnv sets CODESMITH_HOME"),
-        )
+        PathBuf::from(std::env::var_os("CODESMITH_HOME").expect("HermeticEnv sets CODESMITH_HOME"))
     }
 
     /// v0.10–v0.12 wrote these three one level too deep. Each moves whole,
