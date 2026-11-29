@@ -280,11 +280,13 @@ pub fn apply_config_preset(
     };
 
     let catalog = PresetCatalog::load(workspace);
-    // Stderr, not `tracing`: no shipped binary installs a subscriber, so a
-    // `tracing::warn!` here was never shown — and these warnings are the
-    // only notice that a workspace preset sets security dials.
+    // Stderr stays: these warnings are the only notice that a workspace
+    // preset sets security dials, and the file log is not what the user is
+    // watching. The `tracing` twin is the copy the file log keeps
+    // (`logging::file_log`).
     for warning in &catalog.warnings {
         eprintln!("warning: {warning}");
+        tracing::warn!("{warning}");
     }
     let loaded = match catalog.get_ci(&selection).cloned() {
         Some(loaded) => loaded,

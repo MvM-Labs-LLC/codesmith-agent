@@ -713,9 +713,11 @@ fn build_stdio_state(initial_definitions: Vec<McpServerDefinition>) -> StdioMcpS
                 definition.filter.clone(),
                 default_stdio_client(&name),
             ) {
-                // No shipped binary installs a `tracing` subscriber, and the
-                // protocol is on stdout: the skip is only visible here.
+                // The protocol is on stdout, so stderr is what reaches the
+                // user watching the terminal; the `tracing` event is the copy
+                // the CLI's file log (`~/.codesmith/logs/codesmith.log`) keeps.
                 eprintln!("warning: skipping MCP server {name}: {err:#}");
+                tracing::warn!("skipping MCP server {name}: {err:#}");
                 running.insert(name.clone(), false);
                 continue;
             }
