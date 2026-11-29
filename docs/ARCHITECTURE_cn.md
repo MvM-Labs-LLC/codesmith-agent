@@ -7,7 +7,7 @@
 Subscription / Assignment / Executor / Channel，逐一钉到本仓库拥有它的代码）
 见 [AGENT_CONCEPTS_cn.md](AGENT_CONCEPTS_cn.md)。
 
-当前边界说明（v0.12.0）：
+当前边界说明（v0.13.0）：
 - **框架层 / 实现层拆分。** 工作区分为框架群 —— `protocol`、`tools`、`agent`、
   `config`、`secrets`、`extensions`、`session`（会话数据面：转写分区、日志、
   会话存储）、`sandbox`（执行策略面：命令安全、execpolicy、OS 沙箱、网络

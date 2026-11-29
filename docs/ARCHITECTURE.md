@@ -7,7 +7,7 @@ For the general-agent event-stream concept map (Source / Thread / Eval / Policy 
 Ticket / Mandate / Subscription / Assignment / Executor / Channel, each pinned to
 the code that owns it here), see [AGENT_CONCEPTS.md](AGENT_CONCEPTS.md).
 
-Current boundary note (v0.12.0):
+Current boundary note (v0.13.0):
 - **Framework / implementation layer split.** The workspace is divided into a
   framework group — `protocol`, `tools`, `agent`, `config`, `secrets`,
   `extensions`, `session` (the session data plane: transcript zones,
