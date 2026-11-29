@@ -3405,13 +3405,22 @@ mod tests {
         );
     }
 
+    // The env lock is held across the request because the client is built
+    // after the first await; every other holder takes it only briefly, so
+    // this cannot deadlock.
     #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
     async fn provider_native_connection_failure_is_a_transport_error() {
-        // Port 1 takes privilege to bind, so no test process listens on it
-        // and the connect is refused. Binding a port and dropping the
-        // listener raced under `cargo test --workspace`, which runs several
-        // crates' test binaries at once: another process rebound the freed
-        // port, and this request once came back as that server's 502.
+        // Port 1 takes privilege to bind, so nothing listens on it and the
+        // connect is refused. Loopback is opted out of proxying for the
+        // duration: hyper-util reads the macOS system proxy without its
+        // exception list, so on a machine with a local proxy configured the
+        // request to 127.0.0.1 was forwarded there and answered 502. (The
+        // proxy map itself is cached per process by reqwest; `NO_PROXY` is
+        // read on every client build, so setting it here is enough.)
+        let _env_lock = codesmith_agent_runtime::test_support::lock_test_env();
+        let _no_proxy =
+            codesmith_agent_runtime::test_support::EnvVarGuard::set("NO_PROXY", "127.0.0.1");
         let err = native_service("http://127.0.0.1:1".to_string())
             .search(SearchRequest::new("q"))
             .await
