@@ -6206,65 +6206,6 @@ fn inline_report_summary_names_the_recovery_pointer() {
     assert!(missing.contains("agent_eval id 'agent_test'"), "{missing}");
 }
 
-#[test]
-fn build_forked_messages_carves_placeholder_results_for_sibling_calls() {
-    let fork_context = SubAgentForkContext {
-        system: Some(SystemPrompt::Text("parent system".to_string())),
-        messages: vec![Message {
-            role: "user".to_string(),
-            content: vec![ContentBlock::Text {
-                text: "parent turn".to_string(),
-                cache_control: None,
-            }],
-        }],
-        structured_state_block: Some("MODE: AGENT".to_string()),
-        current_assistant_text: Some("running a tool".to_string()),
-        current_turn_tool_calls: Some(vec![ForkedToolCall {
-            id: "call_9".to_string(),
-            name: "read_file".to_string(),
-        }]),
-    };
-    let assignment = SubAgentAssignment::new("inspect parser".to_string(), Some("worker".into()));
-    let messages = build_forked_messages(
-        &fork_context,
-        "inspect parser",
-        &assignment,
-        &SubAgentType::General,
-        None,
-    );
-
-    assert_eq!(messages.len(), 5, "{messages:?}");
-    // 1. Parent prefix stays byte-identical and first.
-    assert_eq!(message_text(&messages[0]), "parent turn");
-    // 2. Preserved fork state, then the subagent context overlay.
-    assert_eq!(messages[1].role, "system");
-    assert!(message_text(&messages[1]).contains("<codesmith:fork_state>"));
-    assert!(message_text(&messages[1]).contains("MODE: AGENT"));
-    assert_eq!(messages[2].role, "system");
-    assert!(message_text(&messages[2]).contains("<codesmith:subagent_context>"));
-    // 3. The in-flight assistant turn is reconstructed with a placeholder
-    //    tool_result so the byte prefix survives to the fork point.
-    assert_eq!(messages[3].role, "assistant");
-    assert_eq!(message_text(&messages[3]), "running a tool");
-    match messages[3].content.get(1) {
-        Some(ContentBlock::ToolResult {
-            tool_use_id,
-            content,
-            ..
-        }) => {
-            assert_eq!(tool_use_id, "call_9");
-            assert_eq!(
-                content,
-                "[Result of read_file from parent context — available if needed]"
-            );
-        }
-        other => panic!("expected placeholder tool result, got {other:?}"),
-    }
-    // 4. The child directive lands last as a user message.
-    assert_eq!(messages[4].role, "user");
-    assert!(message_text(&messages[4]).contains("inspect parser"));
-}
-
 /// A journal that records the event labels it was handed.
 #[derive(Debug)]
 struct RecordingJournal(std::sync::Mutex<Vec<String>>);

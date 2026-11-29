@@ -550,18 +550,17 @@ pub struct SubAgentForkContext {
     pub system: Option<SystemPrompt>,
     pub messages: Vec<Message>,
     pub structured_state_block: Option<String>,
-    /// The parent's current (in-progress) assistant message text at the
-    /// point where the Agent tool was invoked. Used to build "forked messages"
-    /// that preserve the exact byte prefix up to the tool call for cache hits.
+    /// Read by nothing. The forked-messages builder that consumed these two
+    /// was deleted (it was never reached: both constructors leave them
+    /// `None`). They remain only because the engine host's constructor
+    /// (`core::engine::runtime_traits.rs`) names them; remove all three
+    /// together.
     pub current_assistant_text: Option<String>,
-    /// Tool call IDs and names from the parent's current turn. Used to
-    /// construct placeholder tool_results in the forked messages.
     pub current_turn_tool_calls: Option<Vec<ForkedToolCall>>,
 }
 
-/// A tool call from the parent's current turn that should be represented
-/// as a placeholder in the forked child context, preserving the byte prefix
-/// for DeepSeek prompt-cache reuse.
+/// Payload of [`SubAgentForkContext::current_turn_tool_calls`] — unread,
+/// see there.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct ForkedToolCall {
     pub id: String,
@@ -5407,16 +5406,6 @@ fn build_initial_subagent_messages(
     fork_context: Option<&SubAgentForkContext>,
     agent_memory: Option<&ResolvedAgentMemory>,
 ) -> Vec<Message> {
-    // When fork context carries a current-assistant-turn snapshot, use the
-    // enhanced forked-messages builder that clones the parent's partial
-    // assistant message and injects placeholder tool_results for maximum
-    // prefix-cache reuse (Claude Code forkSubagent pattern).
-    if let Some(context) = fork_context
-        && (context.current_assistant_text.is_some() || context.current_turn_tool_calls.is_some())
-    {
-        return build_forked_messages(context, prompt, assignment, agent_type, agent_memory);
-    }
-
     let mut messages = fork_context
         .map(|context| context.messages.clone())
         .unwrap_or_default();
@@ -5439,82 +5428,6 @@ fn build_initial_subagent_messages(
         )));
     }
 
-    messages.push(Message {
-        role: "user".to_string(),
-        content: vec![ContentBlock::Text {
-            text: build_assignment_prompt(prompt, assignment, agent_type),
-            cache_control: None,
-        }],
-    });
-
-    messages
-}
-
-/// Build forked messages that maximize prefix cache reuse.
-///
-/// Not reached in production: both constructors of `SubAgentForkContext`
-/// leave `current_assistant_text` and `current_turn_tool_calls` unset, so
-/// the gate at the call site never opens and a forked child gets the plain
-/// message copy. Only its own unit test exercises it.
-///
-/// Strategy (matching Claude Code's forkSubagent.ts):
-/// 1. Clone all parent messages (including fork_state and subagent_context)
-/// 2. If the parent has a partial assistant message with tool calls, construct
-///    placeholder tool_results for all sibling tool calls
-/// 3. Append the child directive as a user message
-fn build_forked_messages(
-    fork_context: &SubAgentForkContext,
-    prompt: &str,
-    assignment: &SubAgentAssignment,
-    agent_type: &SubAgentType,
-    agent_memory: Option<&ResolvedAgentMemory>,
-) -> Vec<Message> {
-    let mut messages = fork_context.messages.clone();
-
-    // 1. Inject fork_state and subagent_context (same as existing logic)
-    if let Some(state) = fork_context
-        .structured_state_block
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    {
-        messages.push(system_text_message(format!(
-            "<codesmith:fork_state>\n{state}\n</codesmith:fork_state>"
-        )));
-    }
-    messages.push(system_text_message(format!(
-        "<codesmith:subagent_context>\n{}\n</codesmith:subagent_context>",
-        build_subagent_system_prompt(agent_type, assignment, agent_memory)
-    )));
-
-    // 2. Clone parent assistant turn and inject placeholder tool_results
-    //    This preserves the byte prefix up to the point where the Agent
-    //    tool was invoked, maximizing DeepSeek prefix cache hits.
-    if let Some(ref assistant_text) = fork_context.current_assistant_text {
-        let mut content = vec![ContentBlock::Text {
-            text: assistant_text.clone(),
-            cache_control: None,
-        }];
-        if let Some(ref tool_calls) = fork_context.current_turn_tool_calls {
-            for tc in tool_calls {
-                content.push(ContentBlock::ToolResult {
-                    tool_use_id: tc.id.clone(),
-                    content: format!(
-                        "[Result of {} from parent context — available if needed]",
-                        tc.name
-                    ),
-                    is_error: Some(false),
-                    content_blocks: None,
-                });
-            }
-        }
-        messages.push(Message {
-            role: "assistant".to_string(),
-            content,
-        });
-    }
-
-    // 3. Child directive as user message
     messages.push(Message {
         role: "user".to_string(),
         content: vec![ContentBlock::Text {
