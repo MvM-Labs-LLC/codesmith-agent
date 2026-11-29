@@ -31,10 +31,12 @@
 
 use std::path::PathBuf;
 use std::process::Stdio;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use async_trait::async_trait;
 use serde_json::{Value, json};
+use tokio::task::JoinHandle;
 
 use codesmith_agent_runtime::tools::spec::{
     ApprovalRequirement, ToolCapability, ToolContext, ToolError, ToolResult, ToolSpec,
@@ -45,6 +47,15 @@ use codesmith_agent_runtime::tools::spec::{
 /// pathological (deeply nested markup, huge documents) and hang pandoc —
 /// without a cap the tool call (and its worker thread) wedges indefinitely.
 const PANDOC_TIMEOUT: Duration = Duration::from_secs(60);
+/// Grace the pipe readers get once pandoc has exited. A helper that leaves a
+/// background child holding a pipe's write end never EOFs, and the post-exit
+/// joins used to wait for as long as that child lived — the tool call hung.
+/// Same bound as the plugin runner's `PLUGIN_PIPE_GRACE`
+/// (`crates/cli/src/tools/plugin.rs`, its P45-1 fix); not one shared
+/// constant, because that one is private to `codesmith-cli`, which depends
+/// on this crate. Unlike the plugin runner this does not take the leftover
+/// process down: the read end is dropped and the process is left to exit.
+const PANDOC_PIPE_GRACE: Duration = Duration::from_secs(2);
 /// Per-stream capture cap: converted text is KBs–MBs in practice; a
 /// pathological input must not buffer whole into memory.
 const PANDOC_OUTPUT_CAP_BYTES: usize = 32 * 1024 * 1024;
@@ -198,16 +209,12 @@ impl ToolSpec for PandocConvertTool {
         let mut child = cmd
             .spawn()
             .map_err(|e| ToolError::execution_failed(format!("failed to launch pandoc: {e}")))?;
-        let mut stdout_pipe = child.stdout.take().expect("stdout piped above");
-        let mut stderr_pipe = child.stderr.take().expect("stderr piped above");
-        let stdout_task = tokio::spawn(async move {
-            codesmith_agent_runtime::utils::read_capped(&mut stdout_pipe, PANDOC_OUTPUT_CAP_BYTES)
-                .await
-        });
-        let stderr_task = tokio::spawn(async move {
-            codesmith_agent_runtime::utils::read_capped(&mut stderr_pipe, PANDOC_OUTPUT_CAP_BYTES)
-                .await
-        });
+        let stdout_pipe = child.stdout.take().expect("stdout piped above");
+        let stderr_pipe = child.stderr.take().expect("stderr piped above");
+        let stdout_kept: Kept = Default::default();
+        let stderr_kept: Kept = Default::default();
+        let stdout_task = tokio::spawn(read_pipe(stdout_pipe, stdout_kept.clone()));
+        let stderr_task = tokio::spawn(read_pipe(stderr_pipe, stderr_kept.clone()));
         let status = match tokio::time::timeout(PANDOC_TIMEOUT, child.wait()).await {
             Ok(result) => result
                 .map_err(|e| ToolError::execution_failed(format!("pandoc wait failed: {e}")))?,
@@ -226,8 +233,12 @@ impl ToolSpec for PandocConvertTool {
                 });
             }
         };
-        let (stdout, _dropped_out) = stdout_task.await.unwrap_or_default();
-        let (stderr, _dropped_err) = stderr_task.await.unwrap_or_default();
+        // pandoc has exited, but a pipe a leftover helper still holds does
+        // not EOF: bound both joins alike, keep what was read, drop the rest.
+        let ((stdout, _), (stderr, _)) = tokio::join!(
+            join_reader("stdout", stdout_task, &stdout_kept, PANDOC_PIPE_GRACE),
+            join_reader("stderr", stderr_task, &stderr_kept, PANDOC_PIPE_GRACE),
+        );
 
         if !status.success() {
             if let Some(tmp) = tmp_out.as_ref() {
@@ -275,6 +286,51 @@ impl ToolSpec for PandocConvertTool {
     }
 }
 
+/// What a pipe reader has taken so far, shared with its task: a reader cut
+/// off at [`PANDOC_PIPE_GRACE`] must still hand over what it read.
+type Kept = Arc<Mutex<Vec<u8>>>;
+
+/// `utils::read_capped`'s read, capped the same way, into a [`Kept`]
+/// buffer. `read_capped` itself returns its bytes only at EOF, so a reader
+/// stopped early would take them with it.
+async fn read_pipe<R: tokio::io::AsyncRead + Unpin>(mut pipe: R, kept: Kept) {
+    use tokio::io::AsyncReadExt;
+    let mut buf = [0u8; 8192];
+    loop {
+        match pipe.read(&mut buf).await {
+            Ok(0) | Err(_) => return,
+            Ok(n) => {
+                let mut kept = kept.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+                let room = PANDOC_OUTPUT_CAP_BYTES.saturating_sub(kept.len());
+                kept.extend_from_slice(&buf[..n.min(room)]);
+            }
+        }
+    }
+}
+
+/// Await a pipe reader for at most `grace` once pandoc has exited and hand
+/// back what it read. `true` when the reader reached EOF. On elapse the
+/// reader is stopped — that drops the read end — and whatever comes after
+/// is dropped.
+async fn join_reader(
+    pipe: &'static str,
+    mut reader: JoinHandle<()>,
+    kept: &Kept,
+    grace: Duration,
+) -> (Vec<u8>, bool) {
+    let reached_eof = matches!(tokio::time::timeout(grace, &mut reader).await, Ok(Ok(())));
+    if !reached_eof {
+        reader.abort();
+        tracing::warn!(
+            pipe,
+            grace_secs = grace.as_secs(),
+            "pandoc exited but its pipe never closed; a leftover helper holds the write end. Keeping what was read and dropping the rest"
+        );
+    }
+    let mut kept = kept.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    (std::mem::take(&mut *kept), reached_eof)
+}
+
 /// Append pandoc's (already bounded) stderr to a successful result.
 fn with_warnings(text: String, warnings: &str) -> String {
     if warnings.is_empty() {
@@ -308,6 +364,7 @@ mod tests {
     use super::*;
     use std::fs;
     use tempfile::tempdir;
+    use tokio::io::AsyncWriteExt;
 
     /// pandoc is an optional install and no CI lane installs it: a test that
     /// needs it is `#[ignore]`d with the reason and, run `--ignored` where
@@ -535,5 +592,58 @@ mod tests {
             err.to_string().contains("source_path") && err.to_string().contains("does not exist"),
             "error must call out missing source; got {err}"
         );
+    }
+
+    /// Let the reader task take the bytes already waiting in the pipe, so
+    /// the grace under test starts with them in the buffer.
+    async fn wait_until_taken(kept: &Kept, len: usize) {
+        tokio::time::timeout(Duration::from_secs(30), async {
+            while kept.lock().unwrap().len() < len {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("the reader task must take what the pipe holds");
+    }
+
+    /// A helper that leaves a background child holding the pipe
+    /// (`sleep 30 &`): the write end never closes, and the post-exit join
+    /// used to wait for as long as that child lived — the tool call hung.
+    #[tokio::test]
+    async fn a_pipe_that_never_closes_is_cut_off_at_the_grace_and_keeps_what_was_read() {
+        const GRACE: Duration = Duration::from_millis(100);
+        let (mut writer, pipe) = tokio::io::duplex(64);
+        writer.write_all(b"<h1>hi</h1>").await.unwrap();
+        let kept: Kept = Default::default();
+        let reader = tokio::spawn(read_pipe(pipe, kept.clone()));
+        wait_until_taken(&kept, b"<h1>hi</h1>".len()).await;
+
+        // `writer` is still open: this pipe never EOFs.
+        let (bytes, reached_eof) = tokio::time::timeout(
+            Duration::from_secs(30),
+            join_reader("stdout", reader, &kept, GRACE),
+        )
+        .await
+        .expect("the join must end at the grace although the pipe never closes");
+
+        assert!(!reached_eof, "a held pipe never reaches EOF");
+        assert_eq!(bytes, b"<h1>hi</h1>");
+    }
+
+    /// The ordinary case: the last writer closes the pipe, and the join
+    /// hands back everything that was read.
+    #[tokio::test]
+    async fn a_pipe_that_closes_hands_back_everything_it_read() {
+        let (mut writer, pipe) = tokio::io::duplex(64);
+        writer.write_all(b"<h1>hi</h1>").await.unwrap();
+        drop(writer);
+        let kept: Kept = Default::default();
+        let reader = tokio::spawn(read_pipe(pipe, kept.clone()));
+
+        let (bytes, reached_eof) =
+            join_reader("stderr", reader, &kept, Duration::from_secs(5)).await;
+
+        assert!(reached_eof, "a closed pipe reaches EOF");
+        assert_eq!(bytes, b"<h1>hi</h1>");
     }
 }
