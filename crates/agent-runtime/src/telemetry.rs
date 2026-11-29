@@ -43,10 +43,11 @@
 //!   (capacity events still capture those failures).
 //! - No batching, retry, or backoff: a failed OTLP export is dropped, not
 //!   retried — telemetry must never block or break the engine.
-//! - [`LocalJsonlSink`] appends inline: each post-`attach` emit does its
-//!   open / append / close on the caller's thread, a runtime worker in the
-//!   REPL. It is opt-in (`telemetry = true`) and one small line per event;
-//!   move it to the blocking pool if `~/.codesmith` sits on a slow mount.
+//! - On a runtime [`LocalJsonlSink`] appends through a writer task, so a
+//!   line is on disk only once that task has run: nothing flushes at
+//!   shutdown, and a process that exits without yielding its runtime loses
+//!   the lines still in the channel — the exporter's fire-and-forget
+//!   posture. `JsonlWriter` (private, this module) owns the write path.
 
 use std::collections::VecDeque;
 use std::fs::OpenOptions;
@@ -65,9 +66,10 @@ pub const SESSION_LOG_BYTE_BUDGET: u64 = 256 * 1024;
 /// [`LocalJsonlSink`] (local jsonl) and the CLI's OTLP/HTTP exporter;
 /// consumers are the engine's event-emission mirror sites. All methods must
 /// never fail loudly — telemetry must not break the engine (providers
-/// swallow IO/export errors internally). Exporters answer off the caller's
-/// thread; [`LocalJsonlSink`] is the documented inline exception (see the
-/// module's known limitations).
+/// swallow IO/export errors internally). The methods are synchronous and
+/// return before anything reaches disk or the network: called on a runtime,
+/// a provider hands the record to its own task and does no IO on the
+/// caller.
 pub trait TelemetrySink: Send + Sync + std::fmt::Debug {
     /// One product event (low volume): capacity decisions and kin. `Value`
     /// is the mirrored form of an existing event — no new vocabulary.
@@ -121,17 +123,20 @@ impl TelemetrySink for TelemetryFanout {
 /// channel writes `~/.codesmith/telemetry/events.jsonl`; the session-log
 /// channel writes a sibling `session-log.jsonl`, byte-capped to
 /// [`SESSION_LOG_BYTE_BUDGET`] per process; the file itself is append-only
-/// across runs and is not rotated. Pre-`attach`, emissions enqueue in memory;
-/// after `attach`, the queue drains to the files and new events are written
-/// directly. IO errors are swallowed — the sink must never break the engine.
+/// across runs and is not rotated. Pre-`attach`, events enqueue in memory;
+/// after `attach`, the queue drains to the files and new records are
+/// appended through each file's writer task (`JsonlWriter`, private). IO
+/// errors are swallowed — the sink must never break the engine.
 ///
 /// All fields are `Arc`-shared so cheap clones can be handed to long-lived
 /// tasks (the engine, sub-agent runtimes).
 #[derive(Clone, Debug)]
 pub struct LocalJsonlSink {
     enabled: Arc<AtomicBool>,
-    sink_path: Option<PathBuf>,
-    session_log_path: Option<PathBuf>,
+    /// The events jsonl file; `None` keeps the channel queue-only.
+    events: Option<Arc<JsonlWriter>>,
+    /// The session-log jsonl file; `None` disables that channel.
+    session_log: Option<Arc<JsonlWriter>>,
     session_log_bytes: Arc<AtomicU64>,
     queue: Arc<Mutex<VecDeque<serde_json::Value>>>,
     attached: Arc<AtomicBool>,
@@ -151,8 +156,8 @@ impl LocalJsonlSink {
             .map(|path| path.with_file_name("session-log.jsonl"));
         Self {
             enabled: Arc::new(AtomicBool::new(enabled)),
-            sink_path,
-            session_log_path,
+            events: sink_path.map(|path| Arc::new(JsonlWriter::new(path))),
+            session_log: session_log_path.map(|path| Arc::new(JsonlWriter::new(path))),
             session_log_bytes: Arc::new(AtomicU64::new(0)),
             queue: Arc::new(Mutex::new(VecDeque::new())),
             attached: Arc::new(AtomicBool::new(false)),
@@ -180,17 +185,30 @@ impl LocalJsonlSink {
     pub fn is_attached(&self) -> bool {
         self.attached.load(Ordering::Relaxed)
     }
+
+    /// Append `events` to the events file in order; a record that fails to
+    /// serialize is dropped.
+    fn write_events(&self, events: impl IntoIterator<Item = serde_json::Value>) {
+        let Some(writer) = self.events.as_ref() else {
+            return;
+        };
+        for event in events {
+            if let Some(line) = json_line(&event) {
+                writer.append(line);
+            }
+        }
+    }
 }
 
 impl TelemetrySink for LocalJsonlSink {
     fn events_enabled(&self) -> bool {
-        self.is_enabled() && self.sink_path.is_some()
+        self.is_enabled() && self.events.is_some()
     }
 
     fn session_log_enabled(&self) -> bool {
         // Same local flag gates both channels: the local sink is one config
         // (`telemetry = true`), not two.
-        self.is_enabled() && self.session_log_path.is_some()
+        self.is_enabled() && self.session_log.is_some()
     }
 
     fn attach(&self) {
@@ -207,12 +225,7 @@ impl TelemetrySink for LocalJsonlSink {
         if !self.is_enabled() {
             return;
         }
-        let Some(path) = self.sink_path.as_ref() else {
-            return;
-        };
-        for event in drained {
-            let _ = write_event(path, &event);
-        }
+        self.write_events(drained);
     }
 
     fn emit_event(&self, event: serde_json::Value) {
@@ -230,25 +243,19 @@ impl TelemetrySink for LocalJsonlSink {
             Ok(mut q) => q.drain(..).collect(),
             Err(_) => Vec::new(),
         };
-        let Some(path) = self.sink_path.as_ref() else {
-            return;
-        };
-        for e in queued {
-            let _ = write_event(path, &e);
-        }
-        let _ = write_event(path, &event);
+        self.write_events(queued.into_iter().chain(std::iter::once(event)));
     }
 
     fn emit_session_log(&self, record: serde_json::Value) {
         if !self.session_log_enabled() || !self.is_attached() {
             return;
         }
-        let Some(path) = self.session_log_path.as_ref() else {
+        let Some(writer) = self.session_log.as_ref() else {
             return;
         };
         // Byte-cap the channel: estimate the serialized size, claim it
         // atomically, drop whole records once the budget is spent.
-        let Ok(line) = serde_json::to_string(&record) else {
+        let Ok(mut line) = serde_json::to_string(&record) else {
             return;
         };
         let cost = line.len() as u64 + 1;
@@ -267,7 +274,8 @@ impl TelemetrySink for LocalJsonlSink {
                 Err(actual) => current = actual,
             }
         }
-        let _ = write_event(path, &record);
+        line.push('\n');
+        writer.append(line);
     }
 }
 
@@ -398,20 +406,108 @@ impl std::fmt::Display for RedactedAnalyticsMetadata {
     }
 }
 
-/// Append one event as a JSON line to the jsonl sink. Creates the parent
-/// directory if needed. Returns early on any IO/serialization error — the sink
-/// must never break the engine.
-fn write_event(path: &Path, event: &serde_json::Value) -> std::io::Result<()> {
+/// The append path of one jsonl file.
+///
+/// On a Tokio runtime `append` hands the line to a single writer task and
+/// returns at once; that task appends one line at a time on the blocking
+/// pool, each awaited before the next. The unbounded channel in between is
+/// the FIFO — callers publish under the sender lock in call order — so
+/// consecutive emits, from one clone of the sink or from several, land in
+/// that order, each as one whole `write_all` on an `O_APPEND` handle.
+///
+/// Off a runtime (a synchronous host, a plain test) the line is appended
+/// inline: there is no worker to keep free, and dropping it would lose the
+/// events such a caller always got.
+///
+/// The file is opened per line; no handle is cached. A cached descriptor
+/// would keep writing into an unlinked inode once the file is removed or
+/// replaced between lines, and would need its own recovery after a failed
+/// write. An open / write / close per line on the blocking pool costs
+/// nothing at this channel's volume.
+///
+/// Known limitation: nothing flushes on drop or at shutdown. A line is on
+/// disk only once the writer task has run, so a process that exits without
+/// yielding its runtime loses the lines still in the channel.
+#[derive(Debug)]
+struct JsonlWriter {
+    path: PathBuf,
+    /// The writer task's sending end: `None` until the first append on a
+    /// runtime, replaced when the runtime hosting the previous task has shut
+    /// down (its channel then refuses every send).
+    sender: Mutex<Option<tokio::sync::mpsc::UnboundedSender<String>>>,
+}
+
+impl JsonlWriter {
+    fn new(path: PathBuf) -> Self {
+        Self {
+            path,
+            sender: Mutex::new(None),
+        }
+    }
+
+    /// Append one serialized line, newline included.
+    fn append(&self, line: String) {
+        let Ok(runtime) = tokio::runtime::Handle::try_current() else {
+            let _ = append_line(&self.path, &line);
+            return;
+        };
+        // Held only to publish into the channel, never across IO. Taking it
+        // is what fixes the order between concurrent callers.
+        let mut sender = self
+            .sender
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        // A live writer takes the line. Otherwise — none yet, or the runtime
+        // hosting the previous one is gone — one starts on the caller's
+        // runtime. A runtime that is itself shutting down takes the line
+        // down with the task: telemetry is best-effort.
+        if sender
+            .as_ref()
+            .is_none_or(|tx| tx.send(line.clone()).is_err())
+        {
+            let tx = spawn_jsonl_writer(runtime, self.path.clone());
+            let _ = tx.send(line);
+            *sender = Some(tx);
+        }
+    }
+}
+
+/// Start the one writer task draining into `path` on `runtime` and return
+/// the channel's sending end. The task ends once every sender is dropped.
+fn spawn_jsonl_writer(
+    runtime: tokio::runtime::Handle,
+    path: PathBuf,
+) -> tokio::sync::mpsc::UnboundedSender<String> {
+    let (sender, mut lines) = tokio::sync::mpsc::unbounded_channel::<String>();
+    runtime.spawn(async move {
+        while let Some(line) = lines.recv().await {
+            let path = path.clone();
+            let _ = tokio::task::spawn_blocking(move || append_line(&path, &line)).await;
+        }
+    });
+    sender
+}
+
+/// Serialize `value` as one jsonl line, newline included; `None` when it
+/// cannot be serialized.
+fn json_line(value: &serde_json::Value) -> Option<String> {
+    let mut line = serde_json::to_string(value).ok()?;
+    line.push('\n');
+    Some(line)
+}
+
+/// Append one serialized line (newline included) to `path`, creating the
+/// parent directory if needed. Blocking: it runs on the blocking pool, or
+/// inline for a caller that has no runtime. Returns early on any IO error —
+/// the sink must never break the engine.
+fn append_line(path: &Path, line: &str) -> std::io::Result<()> {
     if let Some(parent) = path.parent()
         && !parent.as_os_str().is_empty()
     {
         std::fs::create_dir_all(parent)?;
     }
-    let mut line = serde_json::to_string(event).map_err(std::io::Error::other)?;
-    line.push('\n');
     let mut file = OpenOptions::new().append(true).create(true).open(path)?;
-    file.write_all(line.as_bytes())?;
-    Ok(())
+    file.write_all(line.as_bytes())
 }
 
 #[cfg(test)]
@@ -425,6 +521,30 @@ mod tests {
         let dir = tempfile::tempdir().expect("tempdir");
         let path = dir.path().join("events.jsonl");
         (dir, path)
+    }
+
+    /// `path`'s lines once at least `expected` of them have landed, or a
+    /// panic after a bounded wait. On a runtime the append is the writer
+    /// task's, so a test yields until the lines show up.
+    async fn lines_once_written(path: &Path, expected: usize) -> Vec<String> {
+        tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            loop {
+                let lines: Vec<String> = std::fs::read_to_string(path)
+                    .map(|contents| contents.lines().map(str::to_owned).collect())
+                    .unwrap_or_default();
+                if lines.len() >= expected {
+                    break lines;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(2)).await;
+            }
+        })
+        .await
+        .unwrap_or_else(|_| {
+            panic!(
+                "the writer did not land {expected} lines in 10 s; file: {:?}",
+                std::fs::read_to_string(path).ok()
+            )
+        })
     }
 
     #[test]
@@ -441,20 +561,15 @@ mod tests {
         assert_eq!(q.len(), 2);
     }
 
-    #[test]
-    fn attach_drains_queue_to_jsonl() {
+    #[tokio::test]
+    async fn attach_drains_queue_to_jsonl() {
         let (_tmp, path) = tmp_sink();
         let sink = LocalJsonlSink::new_skeleton(true, Some(path.clone()));
         sink.emit_event(json!({"i": 1}));
         sink.emit_event(json!({"i": 2}));
         sink.attach();
         assert!(sink.is_attached());
-        assert!(path.exists());
-        let lines: Vec<String> = std::fs::read_to_string(path)
-            .unwrap()
-            .lines()
-            .map(str::to_owned)
-            .collect();
+        let lines = lines_once_written(&path, 2).await;
         assert_eq!(lines.len(), 2);
         assert!(lines[0].contains("\"i\":1"));
         assert!(lines[1].contains("\"i\":2"));
@@ -462,21 +577,38 @@ mod tests {
         assert!(sink.queue.lock().unwrap().is_empty());
     }
 
+    #[tokio::test]
+    async fn emit_on_a_runtime_appends_off_the_caller_in_order() {
+        let (_tmp, path) = tmp_sink();
+        let sink = LocalJsonlSink::new_skeleton(true, Some(path.clone()));
+        sink.attach();
+        sink.emit_event(json!({"i": 0}));
+        // A current-thread runtime, and this task has not yielded since the
+        // emit: the writer task cannot have been polled, so the only way the
+        // line could be on disk already is a blocking append on this worker.
+        assert!(
+            !path.exists(),
+            "emit appended inline on a runtime worker: {:?}",
+            std::fs::read_to_string(&path).ok()
+        );
+        for i in 1..64 {
+            sink.emit_event(json!({"i": i}));
+        }
+        let lines = lines_once_written(&path, 64).await;
+        let expected: Vec<String> = (0..64).map(|i| format!(r#"{{"i":{i}}}"#)).collect();
+        assert_eq!(lines, expected, "emits land whole, in call order");
+    }
+
     #[test]
-    fn emit_after_attach_writes_directly() {
+    fn emit_off_a_runtime_appends_inline() {
+        // A synchronous host has no worker to keep free: the line is on disk
+        // when emit returns.
         let (_tmp, path) = tmp_sink();
         let sink = LocalJsonlSink::new_skeleton(true, Some(path.clone()));
         sink.attach();
         sink.emit_event(json!({"i": 10}));
-        sink.emit_event(json!({"i": 11}));
-        let lines: Vec<String> = std::fs::read_to_string(path)
-            .unwrap()
-            .lines()
-            .map(str::to_owned)
-            .collect();
-        assert_eq!(lines.len(), 2);
-        assert!(lines[0].contains("\"i\":10"));
-        assert!(lines[1].contains("\"i\":11"));
+        let contents = std::fs::read_to_string(&path).expect("written inline");
+        assert!(contents.contains("\"i\":10"), "got: {contents}");
     }
 
     #[test]
@@ -512,8 +644,8 @@ mod tests {
         assert_eq!(v.0, "aggregate-count");
     }
 
-    #[test]
-    fn set_enabled_toggles_emission_post_attach() {
+    #[tokio::test]
+    async fn set_enabled_toggles_emission_post_attach() {
         // Plan 06 / 6.2: the host re-applies the merged `telemetry` flag via
         // `set_enabled`; the Arc-shared flag is what the engine clone reads.
         let (_tmp, path) = tmp_sink();
@@ -525,12 +657,12 @@ mod tests {
         // Flip on: subsequent emit writes through.
         sink.set_enabled(true);
         sink.emit_event(json!({"e": "written"}));
-        let contents = std::fs::read_to_string(&path).expect("file written after set_enabled");
-        assert!(contents.contains("\"written\""), "got: {contents}");
+        let lines = lines_once_written(&path, 1).await;
+        assert!(lines[0].contains("\"written\""), "got: {}", lines[0]);
     }
 
-    #[test]
-    fn session_log_channel_writes_a_capped_side_file() {
+    #[tokio::test]
+    async fn session_log_channel_writes_a_capped_side_file() {
         let (_tmp, path) = tmp_sink();
         let session_log = path.with_file_name("session-log.jsonl");
         let sink = LocalJsonlSink::new_skeleton(true, Some(path));
@@ -538,9 +670,8 @@ mod tests {
         assert!(sink.session_log_enabled());
         sink.emit_session_log(json!({"turn": 1, "n": "aaaa"}));
         sink.emit_session_log(json!({"turn": 2, "n": "bbbb"}));
-        let contents = std::fs::read_to_string(&session_log).expect("side file written");
-        assert_eq!(contents.lines().count(), 2);
-        assert!(contents.contains("\"turn\":1"));
+        let first = lines_once_written(&session_log, 2).await;
+        assert!(first[0].contains("\"turn\":1"), "got: {first:?}");
 
         // Byte budget: records past SESSION_LOG_BYTE_BUDGET are dropped
         // whole — the file never exceeds the budget by more than one record
@@ -554,16 +685,17 @@ mod tests {
                 written += 1;
             }
         }
-        let final_lines = std::fs::read_to_string(&session_log)
-            .unwrap()
-            .lines()
-            .count();
-        assert_eq!(final_lines, written, "claimed budget == written records");
+        let final_lines = lines_once_written(&session_log, written).await;
+        assert_eq!(
+            final_lines.len(),
+            written,
+            "claimed budget == written records"
+        );
         assert!(
             sink.session_log_bytes.load(Ordering::Relaxed) <= SESSION_LOG_BYTE_BUDGET,
             "budget is never exceeded"
         );
-        assert!(final_lines < (SESSION_LOG_BYTE_BUDGET / 1024 + 16) as usize);
+        assert!(final_lines.len() < (SESSION_LOG_BYTE_BUDGET / 1024 + 16) as usize);
     }
 
     #[test]
@@ -583,8 +715,8 @@ mod tests {
         assert!(!session_log.exists());
     }
 
-    #[test]
-    fn fanout_routes_both_channels_to_every_sink() {
+    #[tokio::test]
+    async fn fanout_routes_both_channels_to_every_sink() {
         let (_tmp_a, a) = tmp_sink();
         let (_tmp_b, b) = tmp_sink();
         let sink_a = Arc::new(LocalJsonlSink::new_skeleton(true, Some(a.clone())));
@@ -598,10 +730,10 @@ mod tests {
         fanout.emit_event(json!({"e": 1}));
         fanout.emit_session_log(json!({"turn": 1}));
         for (sink, path) in [(sink_a, a), (sink_b, b)] {
-            let events = std::fs::read_to_string(&path).unwrap();
-            assert!(events.contains("\"e\":1"));
-            let logs = std::fs::read_to_string(path.with_file_name("session-log.jsonl")).unwrap();
-            assert!(logs.contains("\"turn\":1"));
+            let events = lines_once_written(&path, 1).await;
+            assert!(events[0].contains("\"e\":1"));
+            let logs = lines_once_written(&path.with_file_name("session-log.jsonl"), 1).await;
+            assert!(logs[0].contains("\"turn\":1"));
             assert!(sink.is_attached(), "fanout attach reaches every sink");
         }
     }

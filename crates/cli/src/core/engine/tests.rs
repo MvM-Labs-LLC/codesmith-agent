@@ -174,7 +174,7 @@ async fn capacity_decision_routes_to_telemetry_sink() {
     let tmp = tempdir().expect("tempdir");
     let sink_path = tmp.path().join("events.jsonl");
     let sink = LocalJsonlSink::new_skeleton(true, Some(sink_path.clone()));
-    // Post-trust: writes go straight to disk (no queueing).
+    // Post-trust: no queueing — the sink hands each event to its writer task.
     sink.attach();
 
     let engine_config = EngineConfig {
@@ -208,7 +208,22 @@ async fn capacity_decision_routes_to_telemetry_sink() {
         .emit_capacity_decision(&turn, Some(&snapshot), &decision)
         .await;
 
-    let contents = fs::read_to_string(&sink_path).expect("jsonl should be written");
+    // The sink appends through a writer task on this runtime, so the line
+    // lands once this task yields: wait for it, bounded.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    let contents = loop {
+        if let Ok(contents) = fs::read_to_string(&sink_path)
+            && contents.contains("\"type\":\"capacity_decision\"")
+        {
+            break contents;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "capacity_decision line not written in 5 s; file: {:?}",
+            fs::read_to_string(&sink_path).ok()
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    };
     assert!(
         contents.contains("\"type\":\"capacity_decision\""),
         "expected capacity_decision line, got: {contents}"
@@ -6302,7 +6317,7 @@ async fn sync_session_resume_keeps_the_telemetry_session_id() {
     let _env = HermeticEnv::new();
     let tmp = tempdir().expect("tempdir");
     let sink = LocalJsonlSink::new_skeleton(true, Some(tmp.path().join("events.jsonl")));
-    // Post-trust: the turn summary is written straight to disk.
+    // Post-trust: the turn summary is appended through the sink's writer task.
     sink.attach();
     let mut config = test_engine_config(tmp.path());
     config.telemetry_sink = Some(Arc::new(sink));
@@ -6338,8 +6353,23 @@ async fn sync_session_resume_keeps_the_telemetry_session_id() {
         "the resume restores the durable thread id"
     );
 
-    let session_log =
-        fs::read_to_string(tmp.path().join("session-log.jsonl")).expect("turn summary written");
+    // The sink appends through a writer task, so the summary lands once this
+    // task yields: wait for it, bounded.
+    let session_log_path = tmp.path().join("session-log.jsonl");
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    let session_log = loop {
+        if let Ok(contents) = fs::read_to_string(&session_log_path)
+            && contents.contains("\"turn_summary\"")
+        {
+            break contents;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "turn summary not written in 5 s; file: {:?}",
+            fs::read_to_string(&session_log_path).ok()
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    };
     let telemetry_ids: Vec<String> = session_log
         .lines()
         .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
