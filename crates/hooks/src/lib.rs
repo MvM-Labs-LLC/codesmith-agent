@@ -1,4 +1,4 @@
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use anyhow::{Context, Result};
@@ -270,8 +270,9 @@ impl HookSink for WebhookHookSink {
 ///
 /// Each event is serialized as a single JSON line (`{"at": "...", "event": {...}}\n`)
 /// and written to the socket. If the socket is not available (listener not running),
-/// the event is silently dropped - hook sinks are best-effort observability, not
-/// control flow.
+/// the event is dropped - hook sinks are best-effort observability, not control
+/// flow - and the first failed connect per socket path in the process prints a
+/// warning to stderr, so a mistyped path is visible without per-event noise.
 ///
 /// On non-Unix platforms this struct exists but its [`HookSink::emit`] is a no-op.
 #[derive(Debug, Clone)]
@@ -301,7 +302,17 @@ impl HookSink for UnixSocketHookSink {
     async fn emit(&self, event: &HookEvent) -> Result<()> {
         let mut stream = match tokio::net::UnixStream::connect(&self.path).await {
             Ok(s) => s,
-            Err(_) => return Ok(()), // listener not running, skip silently
+            Err(_) => {
+                let path = &self.path;
+                report_unreachable_once(path, || {
+                    eprintln!(
+                        "warning: hook unix socket {} has no listener; hook events are dropped \
+                         until it is listening (reported once per process)",
+                        path.display()
+                    )
+                });
+                return Ok(());
+            }
         };
         let payload = json!({
             "at": Utc::now().to_rfc3339(),
@@ -326,6 +337,28 @@ impl HookSink for UnixSocketHookSink {
     async fn emit(&self, _event: &HookEvent) -> Result<()> {
         // Unix sockets are not available on this platform.
         Ok(())
+    }
+}
+
+/// Run `report` the first time `path` is found unreachable in this process;
+/// every later failure for the same path stays silent.
+///
+/// Stderr, not `tracing::warn!`: this crate deliberately carries no tracing
+/// dependency, and a sink's `Err` never surfaces — [`HookDispatcher::emit`]
+/// discards it — so a bare `eprintln!` is the one report an operator sees
+/// (the channel the serialization failure in [`HookEvent::to_json`] uses).
+#[cfg(unix)]
+fn report_unreachable_once(path: &Path, report: impl FnOnce()) {
+    use std::collections::HashSet;
+    use std::sync::{Mutex, OnceLock};
+    static REPORTED: OnceLock<Mutex<HashSet<PathBuf>>> = OnceLock::new();
+    let reported = REPORTED.get_or_init(|| Mutex::new(HashSet::new()));
+    let first = reported
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .insert(path.to_path_buf());
+    if first {
+        report();
     }
 }
 
@@ -471,6 +504,46 @@ mod tests {
             .await;
         assert!(result.is_ok());
         let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn unix_socket_sink_reports_absent_listener_once() {
+        let (root, socket_path) = unique_short_socket_path("absent");
+        let sink = UnixSocketHookSink::new(socket_path.clone());
+        for _ in 0..3 {
+            sink.emit(&HookEvent::ResponseStart {
+                response_id: "resp-1".to_string(),
+            })
+            .await
+            .expect("an absent listener is not an error");
+        }
+        // A path never seen in this process is reported exactly once, however
+        // often it fails.
+        let fresh = root.join("fresh.sock");
+        assert_eq!(
+            reports_for(&fresh),
+            1,
+            "a missing listener must be reported once, not per event"
+        );
+        // The emits above already reported this path: a further report for it
+        // stays silent.
+        assert_eq!(
+            reports_for(&socket_path),
+            0,
+            "emit did not report the missing listener"
+        );
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    /// How many times three failed connects to `path` report it.
+    #[cfg(unix)]
+    fn reports_for(path: &Path) -> usize {
+        let mut reports = 0;
+        for _ in 0..3 {
+            report_unreachable_once(path, || reports += 1);
+        }
+        reports
     }
 
     #[cfg(unix)]
