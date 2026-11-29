@@ -12,9 +12,11 @@
 //! queries, and projections fold from it at load.
 
 // Background-task runtime — runs alongside the REPL. Raw stdio prints
-// here would still land in the alt-screen on whichever terminal the
-// foreground REPL happens to own. Route everything through `tracing::*`
-// instead — see `runtime_log` for the rationale.
+// here would land on whichever terminal the foreground REPL happens to
+// own, around its own output (the scroll-demon regression, #1085, was
+// first seen against the ratatui TUI this binary no longer ships). Route
+// everything through `tracing::*` instead — the binary's file log
+// (`logging::file_log`) records it in `~/.codesmith/logs/`.
 #![deny(clippy::print_stdout)]
 #![deny(clippy::print_stderr)]
 

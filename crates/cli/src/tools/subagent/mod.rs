@@ -1382,10 +1382,11 @@ impl SubAgentManager {
     /// (the callers hold the lock and are synchronous).
     fn persist_state_best_effort(&self) {
         if let Err(err) = self.persist_state() {
-            // Must not be `eprintln!` — raw stderr inside the alt-screen
-            // leaks into the buffer and produces the scroll-demon
-            // regression (#1085). Routed through tracing so the
-            // file-backed subscriber in `runtime_log` captures it.
+            // Must not be `eprintln!` — raw stderr bypasses the REPL's own
+            // output and produced the scroll-demon regression (#1085, first
+            // seen against the ratatui TUI this binary no longer ships).
+            // Routed through tracing so the binary's file log
+            // (`logging::file_log`) captures it.
             tracing::warn!(target: "subagent", ?err, "failed to persist sub-agent state");
         }
     }
