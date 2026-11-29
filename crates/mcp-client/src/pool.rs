@@ -482,29 +482,155 @@ fn redact_proxy_userinfo(proxy_url: &str) -> String {
     }
 }
 
-/// Mask any obvious token-like substrings in a body excerpt before surfacing
-/// it. Conservative: replaces `Bearer <token>` and `api_key=...` shapes.
+/// Auth schemes whose credentials follow them after a space
+/// (`Authorization: Bearer <token>`, `Authorization: Basic <credentials>`).
+const AUTH_SCHEMES: [&str; 2] = ["bearer", "basic"];
+
+/// Key suffixes whose value is a credential — `access_token`, `api_key`,
+/// `client_secret`, `password`, `Authorization`. Read at the end of a key, so
+/// a vendor prefix (`x-api-key`, `GITHUB_TOKEN`, `apiKey`) matches too.
+const SECRET_KEY_SUFFIXES: [&str; 6] = [
+    "token",
+    "key",
+    "password",
+    "passwd",
+    "secret",
+    "authorization",
+];
+
+/// Ends a credential value in a body excerpt: a token holds none of these,
+/// and each one closes a query, form, header or JSON string value.
+fn ends_credential(c: char) -> bool {
+    c.is_whitespace()
+        || matches!(
+            c,
+            '"' | '\'' | ',' | ';' | '&' | '(' | ')' | '[' | ']' | '{' | '}'
+        )
+}
+
+/// Mask every credential a non-2xx body excerpt may echo back, wherever each
+/// one occurs: keyed values in query, form, header and JSON shapes
+/// (`access_token=…`, `"api_key":"…"`, `Authorization: …`) under any
+/// case-insensitive key ending in a [`SECRET_KEY_SUFFIXES`] entry, and
+/// `Bearer <token>` / `Basic <credentials>` on their own. Key names,
+/// separators and the text around a value stay legible.
+///
+/// Known limitations: prose without a separator (`Invalid API key provided:
+/// sk-…`), XML tags (`<password>…`), a value broken by an escaped quote, and
+/// credentials after an auth scheme other than Bearer or Basic pass through.
 fn redact_body_preview(body: &str) -> String {
-    let mut out = body.to_string();
-    if let Some(idx) = out.to_lowercase().find("bearer ") {
-        let tail_start = idx + "bearer ".len();
-        if tail_start < out.len() {
-            let end = out[tail_start..]
-                .find(|c: char| c.is_whitespace() || c == '"' || c == ',')
-                .map_or(out.len(), |off| tail_start + off);
-            out.replace_range(tail_start..end, "***");
+    mask_scheme_credentials(&mask_keyed_values(body))
+}
+
+/// Mask the value of every `<secret key> = | : <value>` pair in `text`.
+fn mask_keyed_values(text: &str) -> String {
+    let lower = text.to_ascii_lowercase();
+    let mut out = String::with_capacity(text.len());
+    let mut copied = 0;
+    let mut at = 0;
+    while let Some((resume, value)) = keyed_value_at(&lower, at) {
+        at = resume;
+        let Some(value_start) = value else { continue };
+        let value_end = value_end_at(&lower, value_start);
+        if value_end > value_start {
+            out.push_str(&text[copied..value_start]);
+            out.push_str("***");
+            copied = value_end;
+            at = value_end;
         }
     }
-    for needle in ["api_key=", "apikey=", "api-key=", "token="] {
-        if let Some(idx) = out.to_lowercase().find(needle) {
-            let tail_start = idx + needle.len();
-            let end = out[tail_start..]
-                .find(|c: char| c.is_whitespace() || c == '&' || c == '"' || c == ',')
-                .map_or(out.len(), |off| tail_start + off);
-            out.replace_range(tail_start..end, "***");
-        }
-    }
+    out.push_str(&text[copied..]);
     out
+}
+
+/// The next secret key at or after `from` in `lower`, with the start of its
+/// value when one follows; `resume` is where the search continues — the value
+/// start, or right after a key that has no value.
+fn keyed_value_at(lower: &str, from: usize) -> Option<(usize, Option<usize>)> {
+    let bytes = lower.as_bytes();
+    (from..bytes.len()).find_map(|start| {
+        let key_len = SECRET_KEY_SUFFIXES.iter().find_map(|suffix| {
+            let key_ends = bytes[start..].starts_with(suffix.as_bytes())
+                && !bytes
+                    .get(start + suffix.len())
+                    .is_some_and(|b| b.is_ascii_alphanumeric() || b"_-".contains(b));
+            key_ends.then_some(suffix.len())
+        })?;
+        let mut rest = start + key_len;
+        // A JSON key closes with a quote; spaces may separate it all.
+        if bytes.get(rest) == Some(&b'"') {
+            rest += 1;
+        }
+        rest = skip_ascii_whitespace(bytes, rest);
+        if !matches!(bytes.get(rest), Some(b'=' | b':')) {
+            return Some((rest, None));
+        }
+        rest = skip_ascii_whitespace(bytes, rest + 1);
+        // A JSON string value opens with a quote, one step further back when
+        // the JSON itself is escaped inside a string.
+        if bytes.get(rest) == Some(&b'\\') {
+            rest += 1;
+        }
+        if matches!(bytes.get(rest), Some(b'"' | b'\'')) {
+            rest += 1;
+        }
+        // `Authorization: Bearer <token>`: the scheme stays legible, the
+        // credentials after it go.
+        if let Some(scheme_len) = scheme_at(bytes, rest) {
+            rest = skip_ascii_whitespace(bytes, rest + scheme_len);
+        }
+        Some((rest, Some(rest)))
+    })
+}
+
+/// Mask the credentials after every `Bearer <token>` / `Basic <credentials>`
+/// in `text`.
+fn mask_scheme_credentials(text: &str) -> String {
+    let lower = text.to_ascii_lowercase();
+    let bytes = lower.as_bytes();
+    let mut out = String::with_capacity(text.len());
+    let mut copied = 0;
+    let mut at = 0;
+    while let Some((start, scheme_len)) =
+        (at..bytes.len()).find_map(|i| Some((i, scheme_at(bytes, i)?)))
+    {
+        let value_start = skip_ascii_whitespace(bytes, start + scheme_len);
+        let value_end = value_end_at(&lower, value_start);
+        if value_end > value_start {
+            out.push_str(&text[copied..value_start]);
+            out.push_str("***");
+            copied = value_end;
+        }
+        at = value_end;
+    }
+    out.push_str(&text[copied..]);
+    out
+}
+
+/// The first index at or after `at` that is not ASCII whitespace.
+fn skip_ascii_whitespace(bytes: &[u8], mut at: usize) -> usize {
+    while bytes.get(at).is_some_and(|b| b.is_ascii_whitespace()) {
+        at += 1;
+    }
+    at
+}
+
+/// The length of the auth scheme at `at` when one is followed by whitespace.
+fn scheme_at(bytes: &[u8], at: usize) -> Option<usize> {
+    let len = AUTH_SCHEMES.iter().find_map(|scheme| {
+        bytes[at..]
+            .starts_with(scheme.as_bytes())
+            .then_some(scheme.len())
+    })?;
+    bytes.get(at + len)?.is_ascii_whitespace().then_some(len)
+}
+
+/// Where the credential that starts at `value_start` in `lower` ends.
+fn value_end_at(lower: &str, value_start: usize) -> usize {
+    lower[value_start..]
+        .char_indices()
+        .find_map(|(offset, c)| ends_credential(c).then_some(value_start + offset))
+        .unwrap_or(lower.len())
 }
 
 /// Read up to `max_bytes` of a reqwest Response body and produce a single-line
@@ -6461,9 +6587,11 @@ mod tests {
 
     #[test]
     fn redact_body_preview_masks_bearer_token() {
-        let redacted = redact_body_preview("Authorization: Bearer abc.def.ghi end");
-        assert!(redacted.contains("Bearer ***"), "redacted: {redacted}");
-        assert!(!redacted.contains("abc.def.ghi"), "leaked: {redacted}");
+        // The header name and the scheme stay legible; the token does not.
+        assert_eq!(
+            redact_body_preview("Authorization: Bearer abc.def.ghi end"),
+            "Authorization: Bearer *** end"
+        );
     }
 
     #[test]
@@ -6504,12 +6632,54 @@ mod tests {
 
     #[test]
     fn redact_body_preview_masks_api_key_param() {
-        let redacted = redact_body_preview("error message api_key=sk-12345&other=val");
-        assert!(redacted.contains("api_key=***"), "redacted: {redacted}");
-        assert!(!redacted.contains("sk-12345"), "leaked: {redacted}");
-        assert!(
-            redacted.contains("other=val"),
-            "non-secret preserved: {redacted}"
+        assert_eq!(
+            redact_body_preview("error message api_key=sk-12345&other=val"),
+            "error message api_key=***&other=val"
+        );
+    }
+
+    #[test]
+    fn redact_body_preview_masks_every_occurrence() {
+        assert_eq!(
+            redact_body_preview("api_key=sk-1&api_key=sk-2 token=t-1&token=t-2"),
+            "api_key=***&api_key=*** token=***&token=***"
+        );
+    }
+
+    #[test]
+    fn redact_body_preview_masks_json_secret_values() {
+        // Values only: the key names and the non-secret neighbours survive.
+        let body = r#"{"access_token":"at-1","refresh_token":"rt-2","token":"tk-3","authorization":"Bearer au-4","password":"pw-5","api_key":"ak-6","token_type":"Bearer","expires_in":3600}"#;
+        assert_eq!(
+            redact_body_preview(body),
+            r#"{"access_token":"***","refresh_token":"***","token":"***","authorization":"Bearer ***","password":"***","api_key":"***","token_type":"Bearer","expires_in":3600}"#
+        );
+    }
+
+    #[test]
+    fn redact_body_preview_masks_authorization_header_shapes() {
+        // Case-insensitive header name; a raw token, and a Bearer or Basic
+        // scheme whose name stays while its credentials go.
+        assert_eq!(
+            redact_body_preview("authorization: abc.def.ghi"),
+            "authorization: ***"
+        );
+        assert_eq!(
+            redact_body_preview("AUTHORIZATION:Bearer tok-1"),
+            "AUTHORIZATION:Bearer ***"
+        );
+        assert_eq!(
+            redact_body_preview("Authorization: Basic dXNlcjpwYXNz"),
+            "Authorization: Basic ***"
+        );
+        assert_eq!(
+            redact_body_preview(r#""Authorization":"Basic dXNlcjpwYXNz""#),
+            r#""Authorization":"Basic ***""#
+        );
+        // A scheme with no header name in front of it.
+        assert_eq!(
+            redact_body_preview("upstream said Bearer tok-9, retry"),
+            "upstream said Bearer ***, retry"
         );
     }
 
