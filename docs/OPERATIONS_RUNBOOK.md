@@ -79,6 +79,41 @@ Actions:
    - run with a newer compatible binary, or
    - archive incompatible records and regenerate state
 
+## Incident: app-server Threads or Hook Log Look Empty After an Upgrade
+
+`codesmith app-server` (and the `codesmith-app-server` binary) keeps both of
+its state files under `$CODESMITH_HOME` (default `~/.codesmith/`). `--config`
+selects the config file only — it does not move the state:
+
+- `~/.codesmith/state.db` — the thread and job store
+- `~/.codesmith/events.jsonl` — the hook event log
+
+Earlier versions placed them by launch shape: next to the `--config` file
+(`state.db`, `events.jsonl`), or without `--config` in the launch directory
+(`./.codesmith/events.jsonl`; the database already used the location above).
+
+Symptoms:
+- Threads listed before the upgrade are gone, or `events.jsonl` stopped growing
+- A `warning: app-server ...` line at startup names a file that was not moved
+
+Checks:
+1. `ls -la ~/.codesmith/state.db* ~/.codesmith/events.jsonl`
+2. Look for the old copies: next to the `--config` file, or in `.codesmith/`
+   under the directory the app server was launched from
+
+Actions:
+1. At startup the app server moves each old file to `~/.codesmith/` once, when
+   no file is there yet (a `state.db` takes its `-wal` and `-shm` sidecars
+   along). Stop and restart it once after upgrading; do not copy files while
+   it runs.
+2. It never overwrites: an old file whose place is already taken, or that
+   cannot move (another filesystem, permissions), stays where it is and is
+   reported on stderr. To keep that data, stop the app server, back up both
+   locations, move the file by hand, and restart.
+3. If both locations hold data you need, the newer `~/.codesmith/` copy is
+   the one in use; the old one is untouched — merge by hand before removing
+   it.
+
 ## Incident: MCP/Tool Execution Failures
 
 Checks:

@@ -78,6 +78,32 @@
    - 使用更新的兼容二进制运行，或
    - 归档不兼容记录并重建状态
 
+## 事件：升级后 app-server 的线程或钩子日志看起来是空的
+
+`codesmith app-server`（以及 `codesmith-app-server` 二进制）把两个状态文件都放在
+`$CODESMITH_HOME`（默认 `~/.codesmith/`）下。`--config` 只选择配置文件——它不改变状态的位置：
+
+- `~/.codesmith/state.db` —— 线程与任务存储
+- `~/.codesmith/events.jsonl` —— 钩子事件日志
+
+早期版本按启动方式放置它们：带 `--config` 时放在配置文件旁边（`state.db`、`events.jsonl`），
+不带时放在启动目录下（`./.codesmith/events.jsonl`；数据库本来就在上面的位置）。
+
+症状：
+- 升级前列出的线程不见了，或者 `events.jsonl` 不再增长
+- 启动时有一行 `warning: app-server ...`，点名一个没有被移动的文件
+
+检查：
+1. `ls -la ~/.codesmith/state.db* ~/.codesmith/events.jsonl`
+2. 找旧副本：`--config` 文件旁边，或 app-server 启动目录下的 `.codesmith/`
+
+处置：
+1. 启动时 app-server 会把每个旧文件移动到 `~/.codesmith/`，且只做一次，前提是那里还没有文件
+   （`state.db` 会带上它的 `-wal` 和 `-shm` 伴生文件）。升级后停止并重启一次；不要在它运行时复制文件。
+2. 它从不覆盖：旧文件的位置已被占用，或者搬不动（另一个文件系统、权限问题）时，它留在原地并在
+   stderr 上报告。要保留那份数据，先停止 app-server，备份两个位置，手动移动文件，再重启。
+3. 如果两个位置都有你需要的数据，以较新的 `~/.codesmith/` 副本为准；旧副本原样保留——先手动合并再删除。
+
 ## 事件：MCP/工具执行失败
 
 检查：
