@@ -57,13 +57,13 @@
 //!   enters the transcript and the session journal, per "model-visible
 //!   means logged"); it is NOT prefix-cache-frozen content.
 //! - Only a host that sends `Op::ChangeMode` gets a between-turns switch:
-//!   the REPL's mode / permission / preset / approval / trust commands and
-//!   the runtime API's posture `PATCH` do. A REPL mode change made by a key
-//!   binding (`Shift+Tab`, i.e. `ReplState::set_mode` straight from the key
-//!   handler) and settings outside [`TurnPosture`] (reasoning effort,
-//!   `show_thinking`, `is_simple`, translation) still reach the engine with
-//!   the next real turn. ACP has no switch to send: every turn is `Agent`,
-//!   untrusted and not auto-approved.
+//!   the REPL's mode / permission / preset / approval / trust commands, its
+//!   key bindings (`Shift+Tab` and the approval gate's `[o]` go through
+//!   `ReplState::set_mode` / `set_approval_mode`, which state it) and the
+//!   runtime API's posture `PATCH` do. Settings outside [`TurnPosture`]
+//!   (reasoning effort, `show_thinking`, `is_simple`, translation) still
+//!   reach the engine with the next real turn. ACP has no switch to send:
+//!   every turn is `Agent`, untrusted and not auto-approved.
 
 use super::inbox::followup_wake_pending;
 use super::runtime_event::{RuntimeEventKind, runtime_event_frame};
