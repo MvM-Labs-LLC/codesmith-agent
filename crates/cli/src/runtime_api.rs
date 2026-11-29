@@ -4453,7 +4453,10 @@ mod tests {
         let turns = format!("http://{addr}/v1/threads/{}/turns", Uuid::new_v4());
 
         // Two files, each under the store's per-file cap.
-        let (big, rest) = (10 * MIB, crate::media::MAX_MESSAGE_ATTACHMENT_BYTES - 10 * MIB);
+        let (big, rest) = (
+            10 * MIB,
+            crate::media::MAX_MESSAGE_ATTACHMENT_BYTES - 10 * MIB,
+        );
         let encode = |len: usize| base64::engine::general_purpose::STANDARD.encode(vec![0u8; len]);
         let message = |second: usize| {
             json!({"prompt": "see attached", "attachments": [
@@ -4469,15 +4472,14 @@ mod tests {
             "a message at the budget must pass the body ceiling"
         );
 
-        let over_budget = client
-            .post(&turns)
-            .json(&message(rest + 1))
-            .send()
-            .await?;
+        let over_budget = client.post(&turns).json(&message(rest + 1)).send().await?;
         let status = over_budget.status();
         let text = over_budget.text().await?;
         assert_eq!(status, StatusCode::BAD_REQUEST, "{text}");
-        assert!(text.contains("16 MiB"), "the refusal names the budget: {text}");
+        assert!(
+            text.contains("16 MiB"),
+            "the refusal names the budget: {text}"
+        );
 
         let over_ceiling = client
             .post(&turns)
