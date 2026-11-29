@@ -1069,6 +1069,9 @@ pub(crate) async fn real_main() -> Result<()> {
     // so argv parsing is all it has to wait for.
     let _file_log = logging::file_log::init(cli.verbose)?;
     logging::set_verbose(cli.verbose || logging::env_requests_verbose_logging());
+    // Before anything opens snapshots, tasks or pasted images: the state
+    // v0.10–v0.12 left under ~/.codesmith/.codesmith moves up to ~/.codesmith.
+    crate::task_manager::migrate_legacy_nested_home().await;
 
     // Handle subcommands first
     if let Some(command) = cli.command.clone() {

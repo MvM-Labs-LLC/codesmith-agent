@@ -473,4 +473,6 @@ command = "echo 'Running tool: $TOOL_NAME'"
 - `~/.codesmith/sessions/checkpoints/` - 崩溃检查点 + 离线队列持久化
 - `~/.codesmith/snapshots/` - 用于 `/rewind` 和 `revert_turn` 的 turn 前/后 side-git 工作区快照
 - `~/.codesmith/tasks/` - 后台任务记录、队列、时间线、工件
+- `~/.codesmith/clipboard-images/` - 粘贴的图片（REPL 的 `Ctrl+V`）
 - `~/.codesmith/audit.log` - 用于凭据 + 审批/提权操作的只追加审计事件
+- v0.10–v0.12 把 `snapshots/`、`tasks/` 和 `clipboard-images/` 写深了一层，落在 `~/.codesmith/.codesmith/` 下。下一次启动时它们各自一次性上移到 `~/.codesmith/`：新位置已有的条目保持不动，其旧副本留在原地；不删除、不覆盖。

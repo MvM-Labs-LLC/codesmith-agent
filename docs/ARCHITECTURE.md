@@ -533,4 +533,6 @@ command = "echo 'Running tool: $TOOL_NAME'"
 - `~/.codesmith/sessions/checkpoints/` - Crash checkpoint + offline queue persistence
 - `~/.codesmith/snapshots/` - Side-git pre/post-turn workspace snapshots for `/rewind` and `revert_turn`
 - `~/.codesmith/tasks/` - Background task records, queue, timelines, artifacts
+- `~/.codesmith/clipboard-images/` - Pasted images (the REPL's `Ctrl+V`)
 - `~/.codesmith/audit.log` - Append-only audit events for credential + approval/elevation actions
+- v0.10–v0.12 wrote `snapshots/`, `tasks/` and `clipboard-images/` one level too deep, under `~/.codesmith/.codesmith/`. At the next start each moves up to `~/.codesmith/`, once: an entry the new location already has stays, and its legacy copy is left in place; nothing is deleted or overwritten.

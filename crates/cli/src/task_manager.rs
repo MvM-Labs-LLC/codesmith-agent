@@ -1681,6 +1681,149 @@ pub fn default_tasks_dir() -> PathBuf {
         .unwrap_or_else(|_| PathBuf::from(".codesmith").join("tasks"))
 }
 
+/// The state directories v0.10–v0.12 wrote one level too deep: the three
+/// location helpers appended `.codesmith` to a `codesmith_home()` that
+/// already ended in it, so snapshots, tasks and pasted images landed under
+/// `<home>/.codesmith/` until `e5585a29` fixed the helpers. Each name is
+/// the segment its helper joins today — `snapshot_dir_for`,
+/// [`default_tasks_dir`], `crate::media::clipboard_images_dir` — and
+/// `legacy_subdirs_are_the_location_helpers_segments` pins that.
+const LEGACY_NESTED_SUBDIRS: [&str; 3] = ["snapshots", "tasks", "clipboard-images"];
+
+/// Move the state v0.10–v0.12 left under `<home>/.codesmith/` up to
+/// `<home>/`, where the location helpers read it since `e5585a29`.
+///
+/// Called once per process start, before anything opens those directories:
+/// a reader that starts first sees an empty store, and a writer that starts
+/// first turns every legacy entry into a name conflict. Blocking filesystem
+/// work, so the body runs under `spawn_blocking`. Nothing here can fail
+/// startup.
+///
+/// Per entry: a name the new location lacks is moved (a directory whole);
+/// a name both hold as directories is merged one level down; anything else
+/// keeps the new entry and leaves the legacy one in place. Nothing is
+/// deleted but a directory left empty, and nothing is overwritten. A later
+/// start finds no legacy directory and does nothing.
+///
+/// Known limitations:
+/// - `CODESMITH_TASKS_DIR` is not consulted: legacy tasks move to
+///   `<home>/tasks`, the default location;
+/// - only [`LEGACY_NESTED_SUBDIRS`] move — anything else under
+///   `<home>/.codesmith/` stays, and keeps the directory;
+/// - two processes making their first start at the same moment are not
+///   serialized: a move that loses the race fails, is warned, and leaves
+///   its entry in place;
+/// - a legacy directory on another filesystem (`rename` fails) stays whole.
+pub(crate) async fn migrate_legacy_nested_home() {
+    let Ok(home) = codesmith_config::codesmith_home() else {
+        // An unresolvable home fails loud wherever state is first needed.
+        return;
+    };
+    if let Err(err) = tokio::task::spawn_blocking(move || migrate_nested_home(&home)).await {
+        tracing::warn!(
+            %err,
+            "legacy nested-home migration did not finish; its data stays where it is"
+        );
+    }
+}
+
+/// Blocking body of [`migrate_legacy_nested_home`], over an explicit CodeSmith
+/// home.
+fn migrate_nested_home(home: &Path) {
+    let legacy = home.join(codesmith_config::CODESMITH_APP_DIR);
+    // `$HOME/.codesmith` is the default home, never a legacy nesting: with
+    // `CODESMITH_HOME=$HOME` it is `<home>/.codesmith` as well, and its
+    // directories are live state.
+    if dirs::home_dir()
+        .is_some_and(|user_home| legacy == user_home.join(codesmith_config::CODESMITH_APP_DIR))
+    {
+        return;
+    }
+    match std::fs::symlink_metadata(&legacy) {
+        Ok(meta) if meta.is_dir() => {}
+        // Absent on every start after the migration; a symlink is not ours to
+        // walk into.
+        Ok(_) => return,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return,
+        Err(err) => {
+            tracing::warn!(
+                %err,
+                legacy = %legacy.display(),
+                "legacy nested-home migration could not read the legacy directory; its data stays where it is"
+            );
+            return;
+        }
+    }
+    for sub in LEGACY_NESTED_SUBDIRS {
+        merge_tree(&legacy.join(sub), &home.join(sub));
+    }
+    // Succeeds only while nothing is left: unknown entries keep the directory.
+    let _ = std::fs::remove_dir(&legacy);
+}
+
+/// Move every entry of `from` that `to` lacks; where both hold a directory of
+/// the same name, merge one level down; anything else keeps the new entry and
+/// leaves the legacy one in place. A `from` left empty is removed.
+fn merge_tree(from: &Path, to: &Path) {
+    let entries = match std::fs::read_dir(from) {
+        Ok(entries) => entries,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return,
+        Err(err) => {
+            tracing::warn!(
+                %err,
+                dir = %from.display(),
+                "legacy entry left in place: its directory could not be read"
+            );
+            return;
+        }
+    };
+    for entry in entries {
+        let entry = match entry {
+            Ok(entry) => entry,
+            Err(err) => {
+                tracing::warn!(
+                    %err,
+                    dir = %from.display(),
+                    "legacy entry left in place: it could not be read"
+                );
+                continue;
+            }
+        };
+        let name = entry.file_name();
+        let (old, new) = (from.join(&name), to.join(&name));
+        // `read_dir` reports a symlink itself: one moves as a single entry and
+        // is never walked into.
+        let old_is_dir = entry.file_type().is_ok_and(|kind| kind.is_dir());
+        let target = std::fs::symlink_metadata(&new);
+        if matches!(&target, Ok(meta) if meta.is_dir()) && old_is_dir {
+            merge_tree(&old, &new);
+        } else if matches!(&target, Err(err) if err.kind() == std::io::ErrorKind::NotFound) {
+            if let Err(err) = std::fs::create_dir_all(to).and_then(|()| std::fs::rename(&old, &new))
+            {
+                tracing::warn!(
+                    %err,
+                    legacy = %old.display(),
+                    target = %new.display(),
+                    "legacy entry could not be moved and stays where it is"
+                );
+            }
+        } else if target.is_ok() {
+            tracing::info!(
+                legacy = %old.display(),
+                kept = %new.display(),
+                "both locations hold this entry: the newer one stays in use, the legacy copy is left in place"
+            );
+        } else {
+            tracing::warn!(
+                error = %target.unwrap_err(),
+                target = %new.display(),
+                "legacy entry left in place: the new location could not be inspected"
+            );
+        }
+    }
+    let _ = std::fs::remove_dir(from);
+}
+
 /// Wait for a task to reach a terminal status (tests and API helpers).
 #[cfg(test)]
 pub async fn wait_for_terminal_state(
@@ -2036,6 +2179,221 @@ mod tests {
         );
 
         assert_eq!(default_tasks_dir(), temp_home.path().join("tasks"));
+    }
+
+    fn write_fixture(path: &Path, contents: &str) {
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, contents).unwrap();
+    }
+
+    fn read_fixture(path: &Path) -> String {
+        std::fs::read_to_string(path).unwrap_or_else(|err| panic!("read {}: {err}", path.display()))
+    }
+
+    /// Every file under `root`, as a sorted list of `/`-separated relative
+    /// paths.
+    fn files_under(root: &Path) -> Vec<String> {
+        fn walk(dir: &Path, root: &Path, out: &mut Vec<String>) {
+            for entry in std::fs::read_dir(dir).unwrap().flatten() {
+                let path = entry.path();
+                if entry.file_type().unwrap().is_dir() {
+                    walk(&path, root, out);
+                } else {
+                    out.push(
+                        path.strip_prefix(root)
+                            .unwrap()
+                            .to_string_lossy()
+                            .replace(std::path::MAIN_SEPARATOR, "/"),
+                    );
+                }
+            }
+        }
+        let mut files = Vec::new();
+        if root.exists() {
+            walk(root, root, &mut files);
+        }
+        files.sort();
+        files
+    }
+
+    /// The CodeSmith home a `HermeticEnv` scoped `CODESMITH_HOME` to — the
+    /// guard itself exposes no path.
+    fn scoped_home() -> PathBuf {
+        PathBuf::from(
+            std::env::var_os("CODESMITH_HOME").expect("HermeticEnv sets CODESMITH_HOME"),
+        )
+    }
+
+    /// v0.10–v0.12 wrote these three one level too deep. Each moves whole,
+    /// keeping its layout, and the legacy directory left empty goes.
+    #[test]
+    fn legacy_nested_home_moves_snapshots_tasks_and_clipboard_images() {
+        let home = tempfile::tempdir().unwrap();
+        let legacy = home.path().join(".codesmith");
+        write_fixture(
+            &legacy.join("snapshots/aaaa/bbbb/.git/HEAD"),
+            "ref: refs/heads/main",
+        );
+        write_fixture(
+            &legacy.join("tasks/tasks/task-1.json"),
+            "{\"id\":\"task-1\"}",
+        );
+        write_fixture(&legacy.join("tasks/queue.json"), "[]");
+        write_fixture(&legacy.join("clipboard-images/paste-1.png"), "png-bytes");
+        migrate_nested_home(home.path());
+        for (moved, contents) in [
+            ("snapshots/aaaa/bbbb/.git/HEAD", "ref: refs/heads/main"),
+            ("tasks/tasks/task-1.json", "{\"id\":\"task-1\"}"),
+            ("tasks/queue.json", "[]"),
+            ("clipboard-images/paste-1.png", "png-bytes"),
+        ] {
+            assert_eq!(read_fixture(&home.path().join(moved)), contents, "{moved}");
+        }
+        assert!(!legacy.exists(), "a legacy directory left empty is removed");
+    }
+
+    #[test]
+    fn a_second_start_changes_nothing() {
+        let home = tempfile::tempdir().unwrap();
+        write_fixture(&home.path().join(".codesmith/tasks/queue.json"), "[]");
+        migrate_nested_home(home.path());
+        // State the product wrote since.
+        write_fixture(&home.path().join("tasks/tasks/new.json"), "{}");
+        let before = files_under(home.path());
+        migrate_nested_home(home.path());
+        assert_eq!(files_under(home.path()), before);
+    }
+
+    /// A run of the fixed release may already have written at the new
+    /// location before the migration: the newer entry stays in use, its
+    /// legacy copy stays where it is, and what only the legacy location held
+    /// still moves.
+    #[test]
+    fn a_newer_entry_wins_and_its_legacy_copy_stays() {
+        let home = tempfile::tempdir().unwrap();
+        let legacy = home.path().join(".codesmith");
+        write_fixture(&home.path().join("tasks/queue.json"), "new queue");
+        write_fixture(&home.path().join("snapshots/aaaa/bbbb/keep"), "new");
+        write_fixture(&legacy.join("tasks/queue.json"), "legacy queue");
+        write_fixture(&legacy.join("tasks/tasks/task-2.json"), "{}");
+        write_fixture(&legacy.join("snapshots/aaaa/bbbb/keep"), "legacy");
+        write_fixture(&legacy.join("snapshots/aaaa/bbbb/moved"), "legacy only");
+        // Not one of the three: never touched, and it keeps the directory.
+        write_fixture(&legacy.join("notes.txt"), "not ours to move");
+        migrate_nested_home(home.path());
+        assert_eq!(
+            read_fixture(&home.path().join("tasks/queue.json")),
+            "new queue"
+        );
+        assert_eq!(
+            read_fixture(&legacy.join("tasks/queue.json")),
+            "legacy queue"
+        );
+        assert_eq!(
+            read_fixture(&home.path().join("snapshots/aaaa/bbbb/keep")),
+            "new"
+        );
+        assert_eq!(
+            read_fixture(&legacy.join("snapshots/aaaa/bbbb/keep")),
+            "legacy"
+        );
+        assert_eq!(
+            read_fixture(&home.path().join("tasks/tasks/task-2.json")),
+            "{}"
+        );
+        assert_eq!(
+            read_fixture(&home.path().join("snapshots/aaaa/bbbb/moved")),
+            "legacy only"
+        );
+        assert_eq!(
+            files_under(&legacy),
+            ["notes.txt", "snapshots/aaaa/bbbb/keep", "tasks/queue.json"].map(String::from)
+        );
+    }
+
+    /// What cannot move is left where it is, with its data intact.
+    #[test]
+    fn an_entry_that_cannot_move_stays_in_place() {
+        let home = tempfile::tempdir().unwrap();
+        // A file where the new `tasks` directory belongs.
+        write_fixture(&home.path().join("tasks"), "in the way");
+        write_fixture(
+            &home.path().join(".codesmith/tasks/tasks/task-3.json"),
+            "{}",
+        );
+        migrate_nested_home(home.path());
+        assert_eq!(
+            read_fixture(&home.path().join(".codesmith/tasks/tasks/task-3.json")),
+            "{}"
+        );
+        assert_eq!(read_fixture(&home.path().join("tasks")), "in the way");
+    }
+
+    /// The entry point resolves the home the way the location helpers do.
+    #[tokio::test]
+    async fn the_migration_runs_against_the_codesmith_home() {
+        let _env = codesmith_agent_runtime::test_support::HermeticEnv::new();
+        let home = scoped_home();
+        write_fixture(
+            &home.join(".codesmith/clipboard-images/paste-2.png"),
+            "png-bytes",
+        );
+        migrate_legacy_nested_home().await;
+        assert_eq!(
+            read_fixture(&home.join("clipboard-images/paste-2.png")),
+            "png-bytes"
+        );
+        assert!(!home.join(".codesmith").exists());
+    }
+
+    /// The list is only right while each name is the segment its helper joins
+    /// today: a helper that moves leaves its legacy data behind.
+    #[test]
+    fn legacy_subdirs_are_the_location_helpers_segments() {
+        let _env = codesmith_agent_runtime::test_support::HermeticEnv::new();
+        let home = scoped_home();
+        let _tasks_dir =
+            codesmith_agent_runtime::test_support::EnvVarGuard::set("CODESMITH_TASKS_DIR", "");
+        // A fourth directory stops this — and the test — from compiling.
+        let [snapshots, tasks, clipboard_images] = LEGACY_NESTED_SUBDIRS;
+        let workspace = home.join("ws");
+        let snapshots_dir = home.join(snapshots);
+        assert_eq!(
+            codesmith_agent_runtime::snapshot::paths::snapshot_dir_for(&workspace)
+                .ancestors()
+                .nth(2),
+            Some(snapshots_dir.as_path())
+        );
+        assert_eq!(default_tasks_dir(), home.join(tasks));
+        assert_eq!(
+            crate::media::clipboard_images_dir(&workspace),
+            home.join(clipboard_images)
+        );
+    }
+
+    /// `CODESMITH_HOME=$HOME` makes `<home>/.codesmith` the default home
+    /// itself: its directories are live state, never a legacy nesting.
+    #[cfg(unix)]
+    #[test]
+    fn the_default_home_is_never_a_legacy_nesting() {
+        let _guard = codesmith_agent_runtime::test_support::lock_test_env();
+        let user_home = tempfile::tempdir().unwrap();
+        let _home =
+            codesmith_agent_runtime::test_support::EnvVarGuard::set("HOME", user_home.path());
+        let _smith_home = codesmith_agent_runtime::test_support::EnvVarGuard::set(
+            "CODESMITH_HOME",
+            user_home.path(),
+        );
+        write_fixture(&user_home.path().join(".codesmith/tasks/queue.json"), "[]");
+        migrate_nested_home(user_home.path());
+        assert_eq!(
+            read_fixture(&user_home.path().join(".codesmith/tasks/queue.json")),
+            "[]"
+        );
+        assert!(
+            !user_home.path().join("tasks").exists(),
+            "the default home's directories are not legacy data"
+        );
     }
 
     #[test]
