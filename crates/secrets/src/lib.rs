@@ -589,7 +589,8 @@ pub struct Secrets {
     /// looked up by canonical provider name via [`env_for`].
     service: String,
     /// Why the configured backend was not used, when it was not. The store
-    /// only warns through `tracing`; a host with no subscriber reads it here.
+    /// only warns through `tracing` (the CLI records that event in its file
+    /// log); a host that does not read `tracing` events reads it here.
     backend_notice: Option<String>,
 }
 
@@ -628,7 +629,8 @@ impl Secrets {
     }
 
     /// The warning the store logged when it fell back from the configured
-    /// backend, for hosts that install no `tracing` subscriber.
+    /// backend, for hosts that do not read `tracing` events. The CLI records
+    /// the event in its file log and still repeats the notice on stderr.
     #[must_use]
     pub fn backend_notice(&self) -> Option<&str> {
         self.backend_notice.as_deref()

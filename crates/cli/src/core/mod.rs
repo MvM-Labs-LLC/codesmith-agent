@@ -12,8 +12,9 @@
 //! - `coherence`: Conversation coherence checks
 //! - `tool_catalog`: Catalog of tools available to the engine
 
-// Engine code runs inside the interactive REPL — see `runtime_log` for why
-// raw stdio prints must not appear here. Use `tracing::*` instead.
+// Engine code runs inside the interactive REPL — raw stdio prints must not
+// appear here. Use `tracing::*` instead: the binary's file log
+// (`logging::file_log`) records those events in `~/.codesmith/logs/`.
 #![deny(clippy::print_stdout)]
 #![deny(clippy::print_stderr)]
 
