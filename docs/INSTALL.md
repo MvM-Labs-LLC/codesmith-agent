@@ -220,7 +220,10 @@ An existing deployment under the earlier `/opt/whalebro` root migrates to
 point `CODESMITH_WORKSPACE` in `/etc/codesmith/feishu-bridge.env` at the new
 path, re-run `scripts/tencent-lighthouse/install-services.sh` from the moved
 checkout to reinstall `codesmith-runtime.service`, then restart — the exact
-steps are in the CNB README linked above.
+steps are in the CNB README linked above. After the move, sessions whose
+recorded cwd sits under `/opt/whalebro` name a directory that no longer
+exists, and worktrees registered under the old root need
+`git worktree repair` in the moved checkout.
 
 ---
 

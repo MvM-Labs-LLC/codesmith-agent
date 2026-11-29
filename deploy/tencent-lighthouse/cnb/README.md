@@ -61,6 +61,10 @@ the target already exists, move only its `codesmith` checkout into it), set
 `/etc/codesmith/feishu-bridge.env`, re-run
 `sudo bash scripts/tencent-lighthouse/install-services.sh` from the moved
 checkout to reinstall `codesmith-runtime.service`, then restart both services.
+Two things do not survive the move on their own: a session recorded with a
+cwd under `/opt/whalebro` names a path that no longer exists, and a git
+worktree registered under the old root needs `git worktree repair` (run in the
+moved checkout) before it can be entered again.
 
 ## Safety Notes
 

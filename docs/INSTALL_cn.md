@@ -161,7 +161,7 @@ registry = "sparse+https://mirrors.tuna.tsinghua.edu.cn/crates.io-index/"
 
 CNB 部署模板见 [deploy/tencent-lighthouse/cnb](../deploy/tencent-lighthouse/cnb/README.md)，飞书/Lark 手机桥接见 [integrations/feishu-bridge](../integrations/feishu-bridge/README.md)。
 
-早期位于 `/opt/whalebro` 根目录的现有部署按以下方式迁移到 `/opt/codesmith-workspace`：停掉两个服务，移动目录，把 `/etc/codesmith/feishu-bridge.env` 里的 `CODESMITH_WORKSPACE` 指向新路径，在移动后的 checkout 里重新运行 `scripts/tencent-lighthouse/install-services.sh` 以重装 `codesmith-runtime.service`，然后重启——具体步骤见上面链接的 CNB README。
+早期位于 `/opt/whalebro` 根目录的现有部署按以下方式迁移到 `/opt/codesmith-workspace`：停掉两个服务，移动目录，把 `/etc/codesmith/feishu-bridge.env` 里的 `CODESMITH_WORKSPACE` 指向新路径，在移动后的 checkout 里重新运行 `scripts/tencent-lighthouse/install-services.sh` 以重装 `codesmith-runtime.service`，然后重启——具体步骤见上面链接的 CNB README。移动之后，记录的 cwd 位于 `/opt/whalebro` 下的会话会指向一个已不存在的目录；在旧根目录下注册过的 worktree 需要在移动后的 checkout 里运行 `git worktree repair` 才能重新进入。
 
 ---
 
