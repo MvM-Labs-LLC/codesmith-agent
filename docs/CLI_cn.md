@@ -136,7 +136,11 @@ mod 侧也可在运行期用 `disable_command(name)` 达到同样效果——两
   标记；见 [KEYBINDINGS.md](./KEYBINDINGS.md)）。`/permissions` 展示哪些操作不必询问
   —— 会话授权、持久授权、受信任路径，以及 `[sandbox] auto_allow` 规则 ——
   并写入持久授权存储（`/permissions allow "git status"` 覆盖 `git status -s`
-  而不覆盖 `git push`，用的是审批提示同一套 arity 词典）。`/cd <path>` 把会话移到
+  而不覆盖 `git push`，用的是审批提示同一套 arity 词典）。
+  `/network [list|allow <host>|deny <host>|remove <host>|default
+  <allow|deny|prompt>]` 编辑用户配置（默认 `~/.codesmith/config.toml`）的
+  `[network]` 表；运行中的会话沿用已加载的策略，改动在下次会话启动时生效。
+  `/cd <path>` 把会话移到
   另一个工作目录 —— 只能移进当前工作区子树或已受信任路径，因此移动永远不能成为
   访问未受信任目录树的手段 —— `/add-dir <path>` 则新增那条信任记录（即
   `/trust add` 写入的同一份记录）。`/import [claude|cursor|codex|gemini]` 读取

@@ -180,6 +180,10 @@ this fork's users asked for. The ones worth knowing:
   paths, and the `[sandbox] auto_allow` rules — and writes the persisted
   grant store (`/permissions allow "git status"` covers `git status -s` and
   not `git push`, using the same arity dictionary the approval prompt uses).
+  `/network [list|allow <host>|deny <host>|remove <host>|default
+  <allow|deny|prompt>]` edits the `[network]` table of the user config
+  (`~/.codesmith/config.toml` by default); the running session keeps the
+  policy it loaded, so the change applies at the next session start.
   `/cd <path>` moves the session to another working directory — only into the
   current workspace's subtree or a trusted path, so moving is never a way to
   reach an untrusted tree — and `/add-dir <path>` adds that trust entry
