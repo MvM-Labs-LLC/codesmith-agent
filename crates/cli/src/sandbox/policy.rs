@@ -8,15 +8,18 @@
 //! production caller yet (#2186), so they are gated to the test build.
 
 #[cfg(test)]
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
+// The writable-root cases below are `/`-rooted and unix-only.
+#[cfg(all(test, unix))]
+use std::path::Path;
 
 #[cfg(test)]
 use codesmith_agent_runtime::command_safety::SafetyLevel;
 
 pub use codesmith_sandbox::runtime::SandboxPolicy;
-// Only the test module below consumes this re-export today; the cfg gate
-// keeps the non-test bin pass from flagging it as an unused import.
-#[cfg(test)]
+// Only the unix test module below consumes this re-export today; the cfg gate
+// keeps the other passes from flagging it as an unused import.
+#[cfg(all(test, unix))]
 pub use codesmith_sandbox::runtime::WritableRoot;
 
 /// Map a command safety classification to the appropriate sandbox policy (#2186).

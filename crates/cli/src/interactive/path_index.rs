@@ -172,7 +172,17 @@ fn starts_with_ci(path: &str, partial: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::os::unix::fs::PermissionsExt;
+
+    /// Restore a directory's mode. Windows has no mode bits, and the umask
+    /// workaround below does not apply there, so the shim is a no-op.
+    #[cfg(unix)]
+    fn chmod(path: &Path, mode: u32) {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap();
+    }
+
+    #[cfg(not(unix))]
+    fn chmod(_path: &Path, _mode: u32) {}
 
     #[test]
     fn prefix_match_is_case_insensitive() {
@@ -194,7 +204,7 @@ mod tests {
     fn fixture() -> tempfile::TempDir {
         let dir = tempfile::tempdir().expect("temp workspace");
         let root = dir.path();
-        std::fs::set_permissions(root, std::fs::Permissions::from_mode(0o700)).unwrap();
+        chmod(root, 0o700);
         mkdir(&root.join("src"));
         mkdir(&root.join("src/nested"));
         mkdir(&root.join("target"));
@@ -215,7 +225,7 @@ mod tests {
     /// chmod'ed right after it is created.
     fn mkdir(path: &Path) {
         std::fs::create_dir(path).unwrap();
-        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        chmod(path, 0o755);
     }
 
     #[test]

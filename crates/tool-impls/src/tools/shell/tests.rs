@@ -90,6 +90,8 @@ async fn wait_for_jobs(
 /// (The real `OpenSandboxBackend` lives in the CLI binary's `sandbox`
 /// submodule and depends on `crate::config`, so it can't cross into the
 /// tool-impls crate.)
+// Both tests that construct it are `#[cfg(unix)]`, so the stub is too.
+#[cfg(unix)]
 #[derive(Debug)]
 struct StubSandboxBackend;
 
@@ -105,6 +107,7 @@ fn stub_capabilities() -> codesmith_sandbox::runtime::SandboxBackendCapabilities
     }
 }
 
+#[cfg(unix)]
 #[async_trait::async_trait]
 impl codesmith_sandbox::runtime::SandboxBackend for StubSandboxBackend {
     fn id(&self) -> &'static str {
