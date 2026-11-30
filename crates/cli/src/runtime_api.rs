@@ -6060,6 +6060,14 @@ mod tests {
 
     #[tokio::test]
     async fn read_only_handlers_serve_an_empty_store() -> Result<()> {
+        // A scoped home, never the real one: unguarded, skills discovery
+        // reads `~/.codesmith/skills`.
+        let _env = codesmith_agent_runtime::test_support::HermeticEnv::new();
+        // Discovery also walks `~/.agents/skills` and `~/.claude/skills`
+        // through `dirs::home_dir`, which `CODESMITH_HOME` does not cover.
+        let home = tempfile::tempdir().unwrap();
+        let _home_guard =
+            codesmith_agent_runtime::test_support::EnvVarGuard::set("HOME", home.path());
         let root = root();
         let state = direct_state(root.clone(), root.join("sessions"))
             .await
@@ -6130,9 +6138,9 @@ mod tests {
 
         // Skills: empty registry, unknown skill toggle → 404.
         let skills = list_skills(State(state.clone())).await.unwrap();
-        // The bundled skills are always part of the registry; a fresh store
-        // merely has no user-installed ones.
-        assert!(!skills.skills.is_empty(), "bundled skills present");
+        // `install_system_skills` puts the bundle in the skills dir at CLI
+        // startup; this state was built without it, so the store is empty.
+        assert!(skills.skills.is_empty(), "a fresh store lists no skills");
         let toggle = set_skill_enabled(
             State(state.clone()),
             Path("nope-skill".to_string()),
