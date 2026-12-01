@@ -19,29 +19,29 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 anyhow = "1"
 uuid = { version = "1", features = ["v4"] }
-base64 = "0.22"
-sha2 = "0.10"
+base64 = "0.23"
+sha2 = "0.11"
 chrono = { version = "0.4", default-features = false, features = ["clock"] }
 chrono-tz = "0.10"
 # The machine's IANA zone name for the schedule catalog's DTSTART line — the
 # crate chrono already resolves `Local` through, so no new crate enters the lock.
 iana-time-zone = "0.1"
-dirs = "6"
-which = "7"
-reqwest = { version = "0.12", default-features = false, features = ["json", "stream"] }
+dirs = "7"
+which = "8"
+reqwest = { version = "0.13", default-features = false, features = ["json", "stream"] }
 futures-util = { version = "0.3", default-features = false, features = ["std", "sink"] }
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "process", "net", "sync", "time", "io-util", "fs"] }
 axum = { version = "0.8", features = ["ws"] }
 # The sidebar terminal panel (host::terminal): a host-owned PTY per shell tab
 # and a headless VT emulator that mirrors it for reconnect snapshots.
-portable-pty = "0.8"
-vt100 = "0.15"
-tower-http = { version = "0.6", features = ["cors"] }
+portable-pty = "0.9"
+vt100 = "0.18"
+tower-http = { version = "0.7", features = ["cors"] }
 # The provider-settings bridge reads config.toml and the keyring directly —
 # the same crates and file formats `codesmith serve` uses.
 codesmith-config = { path = "../../crates/config" }
 codesmith-secrets = { path = "../../crates/secrets" }
-toml_edit = { version = "0.23", features = ["serde"] }
+toml_edit = { version = "0.25", features = ["serde"] }
 
 # The terminal host's close path signals the shell itself with TERM before
 # escalating to KILL of its own (portable-pty's killer only sends a HUP).
@@ -51,7 +51,7 @@ libc = "0.2"
 [dev-dependencies]
 # Drives the stream mux from a real WebSocket client in the transport tests.
 # The same version axum's ws feature already locks, so no new crates resolve.
-tokio-tungstenite = "0.29"
+tokio-tungstenite = "0.30"
 
 [profile.release]
 codegen-units = 1
