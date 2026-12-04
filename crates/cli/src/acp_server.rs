@@ -447,7 +447,10 @@ impl AcpServer {
             "session/list" => Ok(AcpDispatch::Response(self.list_sessions(params).await?)),
             "session/load" | "session/resume" => {
                 self.resume_session(params, writer).await?;
-                Ok(AcpDispatch::Response(json!(null)))
+                // ACP's LoadSessionResponse is an object (every field
+                // optional); `null` broke clients that read `.configOptions`
+                // off the result before opening the session.
+                Ok(AcpDispatch::Response(json!({})))
             }
             "session/prompt" => {
                 self.spawn_prompt(id, params, writer)?;
@@ -1934,7 +1937,7 @@ mod tests {
                 writer.clone(),
             )
             .await;
-        assert_eq!(response(alias), json!(null));
+        assert_eq!(response(alias), json!({}));
     }
 
     #[tokio::test]
