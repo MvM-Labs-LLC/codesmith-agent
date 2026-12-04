@@ -635,6 +635,7 @@ impl AcpServer {
             "session/delete" => Ok(AcpDispatch::Response(
                 self.delete_session(params).await?,
             )),
+            "session/fork" => Ok(AcpDispatch::Response(self.fork_session(params).await?)),
             "session/prompt" => {
                 self.spawn_prompt(id, params, writer)?;
                 Ok(AcpDispatch::Spawned)
@@ -990,6 +991,93 @@ impl AcpServer {
             }
         })?;
         Ok(json!({}))
+    }
+
+    /// `session/fork` — open a new live session on the source's transcript.
+    /// Nothing is written until the fork completes a turn, so a fork that is
+    /// never prompted leaves the source untouched.
+    async fn fork_session(
+        &mut self,
+        params: Value,
+    ) -> std::result::Result<Value, AcpError> {
+        let source_id = required_session_id(&params)?.to_string();
+        let mcp_servers = mcp_servers_param(&params);
+        let live = {
+            let sessions = lock_sessions(&self.shared.sessions);
+            sessions.get(&source_id).map(|session| {
+                (
+                    session.workspace.clone(),
+                    session.history.clone(),
+                    session.system_prompt.clone(),
+                    session.model.clone(),
+                    session.mode,
+                )
+            })
+        };
+        let (workspace, history, system_prompt, model, mode) = match live {
+            Some(live) => live,
+            None => {
+                let store = self.store.clone();
+                let lookup = source_id.clone();
+                let saved = with_store(&store, move |store| store.load_session(&lookup))
+                    .await
+                    .map_err(|err| {
+                        if matches!(
+                            err.kind(),
+                            std::io::ErrorKind::NotFound | std::io::ErrorKind::InvalidInput
+                        ) {
+                            AcpError::invalid_params(format!(
+                                "unknown sessionId {source_id:?} ({err})"
+                            ))
+                        } else {
+                            AcpError::internal(err)
+                        }
+                    })?;
+                let model = if saved.metadata.model.trim().is_empty() {
+                    self.model.clone()
+                } else {
+                    saved.metadata.model
+                };
+                (
+                    saved.metadata.workspace,
+                    Arc::new(saved.messages),
+                    saved.system_prompt.map(SystemPrompt::Text),
+                    model,
+                    AppMode::Agent,
+                )
+            }
+        };
+        let new_id = uuid::Uuid::new_v4().to_string();
+        let mcp_config_path = write_session_mcp_config(&self.config, &mcp_servers).await?;
+        {
+            let mut sessions = lock_sessions(&self.shared.sessions);
+            evict_oldest_if_full(&mut sessions);
+            sessions.insert(
+                new_id.clone(),
+                AcpSession {
+                    created_at: Instant::now(),
+                    generation: 0,
+                    workspace,
+                    history,
+                    system_prompt,
+                    model: model.clone(),
+                    mcp_config_path,
+                    mode,
+                    engine: None,
+                    pump_task: None,
+                    pending_prompt: None,
+                    prompt_turn_live: false,
+                    compact_prompt_live: false,
+                    prompt_generation: 0,
+                    approved_keys: HashSet::new(),
+                },
+            );
+        }
+        Ok(json!({
+            "sessionId": new_id,
+            "models": model_state(&model),
+            "modes": mode_state(mode),
+        }))
     }
 
     /// Validate the prompt request and reserve the session's one prompt
@@ -2396,7 +2484,8 @@ fn initialize_result(client_protocol_version: Option<u64>, image_supported: bool
                 "list": {},
                 "resume": {},
                 "close": {},
-                "delete": {}
+                "delete": {},
+                "fork": {}
             }
         },
         "agentInfo": {
@@ -2709,7 +2798,7 @@ mod tests {
         assert_eq!(result["protocolVersion"], 1);
         assert_eq!(result["agentInfo"]["name"], "codesmith");
         assert_eq!(result["agentCapabilities"]["loadSession"], true);
-        for method in ["list", "resume", "close", "delete"] {
+        for method in ["list", "resume", "close", "delete", "fork"] {
             assert!(
                 result["agentCapabilities"]["sessionCapabilities"]
                     .get(method)
@@ -3609,6 +3698,64 @@ mod tests {
                 .await,
         );
         assert_eq!(deleted, json!({}));
+    }
+
+    #[tokio::test]
+    async fn fork_copies_the_source_transcript_into_a_new_live_session() {
+        let (tmp, store) = temp_store();
+        let cwd = tmp.path().join("proj");
+        let saved = create_saved_session_with_id_and_mode(
+            "src".to_string(),
+            &[text("user", "q"), text("assistant", "a")],
+            "m",
+            &cwd,
+            0,
+            None,
+            None,
+        );
+        store.save_session(&saved).unwrap();
+        let mut server = server_over(store.clone());
+
+        let result = response(
+            server
+                .handle_request(
+                    "session/fork",
+                    json!({ "sessionId": "src", "cwd": cwd.display().to_string() }),
+                    Some(json!(1)),
+                    sink(),
+                )
+                .await,
+        );
+        let forked = result["sessionId"].as_str().unwrap().to_string();
+        assert_ne!(forked, "src");
+        assert_eq!(result["models"]["currentModelId"], "m");
+        {
+            let sessions = lock_sessions(&server.shared.sessions);
+            let session = &sessions[&forked];
+            assert_eq!(session.history.len(), 2);
+            assert_eq!(session.model, "m");
+            assert!(session.engine.is_none(), "the fork's engine is lazy");
+        }
+        assert!(
+            store.load_session("src").is_ok(),
+            "the source record stays untouched"
+        );
+    }
+
+    #[tokio::test]
+    async fn fork_refuses_an_unknown_source() {
+        let (_tmp, store) = temp_store();
+        let mut server = server_over(store);
+        let err = server
+            .handle_request(
+                "session/fork",
+                json!({ "sessionId": "nope" }),
+                Some(json!(1)),
+                sink(),
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(err.code, -32602);
     }
 
     #[tokio::test]
