@@ -4532,6 +4532,72 @@ mod tests {
         );
     }
 
+    /// The live pump names reasoning `agent_thought_chunk` (the ACP update) and
+    /// puts the tool input on the opening `tool_call`, not only on approvals.
+    #[tokio::test]
+    async fn pump_emits_the_acp_update_names_and_raw_input() {
+        let (tmp, store) = temp_store();
+        let mut server = server_over(store);
+        let cwd = tmp.path().join("proj");
+        open_session(&mut server, "acp-names", &cwd);
+        let mock = crate::core::engine::mock_engine_handle();
+        {
+            let mut sessions = lock_sessions(&server.shared.sessions);
+            sessions.get_mut("acp-names").expect("session").engine = Some(mock.handle.clone());
+        }
+        let writer = sink();
+        let pump = tokio::spawn(pump_events(
+            mock.handle.clone(),
+            server.shared.clone(),
+            "acp-names".to_string(),
+            writer.clone(),
+        ));
+
+        mock.tx_event
+            .send(Event::ThinkingDelta {
+                index: 0,
+                content: "considering".to_string(),
+            })
+            .await
+            .expect("event");
+        mock.tx_event
+            .send(Event::ToolCallStarted {
+                id: "c1".to_string(),
+                name: "read_file".to_string(),
+                input: json!({ "path": "a.rs" }),
+            })
+            .await
+            .expect("event");
+
+        let lines = tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            loop {
+                let lines = take_lines(&writer).await;
+                if lines.len() >= 2 {
+                    return lines;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("two updates");
+        pump.abort();
+
+        assert_eq!(
+            lines[0]["params"]["update"]["sessionUpdate"],
+            "agent_thought_chunk"
+        );
+        assert_eq!(
+            lines[0]["params"]["update"]["content"]["text"],
+            "considering"
+        );
+        assert_eq!(lines[1]["params"]["update"]["sessionUpdate"], "tool_call");
+        assert_eq!(
+            lines[1]["params"]["update"]["rawInput"],
+            json!({ "path": "a.rs" })
+        );
+        assert_eq!(lines[1]["params"]["update"]["kind"], "read");
+    }
+
     /// Read the next `session/request_permission` the pump wrote.
     async fn next_permission_request(writer: &SharedWriter<Vec<u8>>) -> Value {
         for _ in 0..400 {
