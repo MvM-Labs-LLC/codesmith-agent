@@ -236,6 +236,11 @@ struct AcpSession {
     history: Arc<Vec<Message>>,
     /// Same provenance as [`AcpSession::history`].
     system_prompt: Option<SystemPrompt>,
+    /// The model this conversation uses. Seeded from the server default for
+    /// a new session, from the saved record on resume, and replaced by
+    /// `session/set_model`; each prompt's `SendMessage` carries it, so a
+    /// switch applies from the next turn on.
+    model: String,
     /// Created at the session's first prompt; one engine per session.
     engine: Option<EngineHandle>,
     /// The engine's only event reader.
@@ -446,12 +451,12 @@ impl AcpServer {
             "session/new" => Ok(AcpDispatch::Response(self.new_session(params)?)),
             "session/list" => Ok(AcpDispatch::Response(self.list_sessions(params).await?)),
             "session/load" | "session/resume" => {
-                self.resume_session(params, writer).await?;
-                // ACP's LoadSessionResponse is an object (every field
-                // optional); `null` broke clients that read `.configOptions`
-                // off the result before opening the session.
-                Ok(AcpDispatch::Response(json!({})))
+                let result = self.resume_session(params, writer).await?;
+                Ok(AcpDispatch::Response(result))
             }
+            "session/set_model" => Ok(AcpDispatch::Response(
+                self.set_session_model(params).await?,
+            )),
             "session/prompt" => {
                 self.spawn_prompt(id, params, writer)?;
                 Ok(AcpDispatch::Spawned)
@@ -485,6 +490,7 @@ impl AcpServer {
         // REPL's 8-char prefix display must not read "codesmit" for every
         // ACP session.
         let session_id = uuid::Uuid::new_v4().to_string();
+        let model = self.model.clone();
         let mut sessions = lock_sessions(&self.shared.sessions);
         evict_oldest_if_full(&mut sessions);
         sessions.insert(
@@ -495,6 +501,7 @@ impl AcpServer {
                 workspace,
                 history: Arc::new(Vec::new()),
                 system_prompt: None,
+                model: model.clone(),
                 engine: None,
                 pump_task: None,
                 pending_prompt: None,
@@ -503,7 +510,10 @@ impl AcpServer {
                 approved_keys: HashSet::new(),
             },
         );
-        Ok(json!({ "sessionId": session_id }))
+        Ok(json!({
+            "sessionId": session_id,
+            "models": model_state(&model),
+        }))
     }
 
     /// `session/list [cwd]` — the saved sessions, newest first, scoped to
@@ -532,7 +542,7 @@ impl AcpServer {
         &mut self,
         params: Value,
         writer: SharedWriter<W>,
-    ) -> std::result::Result<(), AcpError>
+    ) -> std::result::Result<Value, AcpError>
     where
         W: AsyncWrite + Unpin + Send + 'static,
     {
@@ -575,6 +585,14 @@ impl AcpServer {
         let next_generation = lock_sessions(&self.shared.sessions)
             .get(&session_id)
             .map_or(0, |session| session.generation + 1);
+        // A saved record names the model it ran with; continuing an imported
+        // conversation on the server default silently switched models. An
+        // older record without one falls back to the server default.
+        let model = if saved.metadata.model.trim().is_empty() {
+            self.model.clone()
+        } else {
+            saved.metadata.model
+        };
         self.close_session(&session_id);
         let mut sessions = lock_sessions(&self.shared.sessions);
         evict_oldest_if_full(&mut sessions);
@@ -586,6 +604,7 @@ impl AcpServer {
                 workspace: saved.metadata.workspace,
                 history: Arc::new(saved.messages),
                 system_prompt: saved.system_prompt.map(SystemPrompt::Text),
+                model: model.clone(),
                 engine: None,
                 pump_task: None,
                 pending_prompt: None,
@@ -594,7 +613,57 @@ impl AcpServer {
                 approved_keys: HashSet::new(),
             },
         );
-        Ok(())
+        Ok(json!({ "models": model_state(&model) }))
+    }
+
+    /// `session/set_model` — switch this conversation's model. Applies from
+    /// the next turn (each prompt carries the selection); a live engine also
+    /// gets `Op::SetModel` so its compaction window follows immediately.
+    async fn set_session_model(
+        &mut self,
+        params: Value,
+    ) -> std::result::Result<Value, AcpError> {
+        let session_id = required_session_id(&params)?.to_string();
+        let model = params
+            .get("modelId")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|model| !model.is_empty())
+            .ok_or_else(|| AcpError::invalid_params("modelId is required"))?
+            .to_string();
+        let engine = {
+            let mut sessions = lock_sessions(&self.shared.sessions);
+            let Some(session) = sessions.get_mut(&session_id) else {
+                return Err(AcpError::invalid_params("unknown sessionId"));
+            };
+            session.model.clone_from(&model);
+            session.engine.clone()
+        };
+        if let Some(engine) = engine {
+            engine
+                .send(Op::SetModel {
+                    model: model.clone(),
+                })
+                .await
+                .map_err(AcpError::internal)?;
+        }
+        // Keep an existing record in step with the switch; the next turn's
+        // `persist_turn` deliberately preserves a resumed record's model, so
+        // this is the only write that records an explicit selection.
+        let store = self.store.clone();
+        let lookup = session_id.clone();
+        let selected = model.clone();
+        with_store(&store, move |store| match store.load_session(&lookup) {
+            Ok(mut saved) => {
+                saved.metadata.model = selected;
+                store.save_session(&saved).map(|_| ())
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(err) => Err(err),
+        })
+        .await
+        .map_err(AcpError::internal)?;
+        Ok(json!({}))
     }
 
     /// Validate the prompt request and reserve the session's one prompt
@@ -615,6 +684,7 @@ impl AcpServer {
             .filter(|text| !text.trim().is_empty())
             .ok_or_else(|| AcpError::invalid_params("prompt must include text content"))?;
         let (completion_tx, completion_rx) = oneshot::channel::<PromptOutcome>();
+        let model;
         {
             let mut sessions = lock_sessions(&self.shared.sessions);
             let Some(session) = sessions.get_mut(&session_id) else {
@@ -625,6 +695,7 @@ impl AcpServer {
                     "a prompt is already in flight for this session — session/cancel it first",
                 ));
             }
+            model = session.model.clone();
             session.prompt_generation = session.prompt_generation.wrapping_add(1);
             session.pending_prompt = Some(completion_tx);
         }
@@ -632,7 +703,7 @@ impl AcpServer {
         let mut request = TurnRequest {
             config: self.config.clone(),
             settings: self.settings.clone(),
-            model: self.model.clone(),
+            model,
             store: self.store.clone(),
             session_id,
             prompt,
@@ -1332,6 +1403,27 @@ fn session_summary(meta: SessionMetadata) -> Value {
     })
 }
 
+/// ACP's `SessionModelState`. The server knows the configured model and
+/// `auto` (per-request routing); other ids become selectable through the
+/// client's custom-model entry, which calls `session/set_model` directly.
+fn model_state(current: &str) -> Value {
+    let mut available = vec![json!({
+        "modelId": current,
+        "name": current,
+    })];
+    if !current.eq_ignore_ascii_case("auto") {
+        available.push(json!({
+            "modelId": "auto",
+            "name": "Auto",
+            "description": "Route each request to a configured model",
+        }));
+    }
+    json!({
+        "currentModelId": current,
+        "availableModels": available,
+    })
+}
+
 /// The text blocks of one message, joined.
 fn message_text(message: &Message) -> String {
     message
@@ -1649,6 +1741,7 @@ mod tests {
                 workspace: workspace.to_path_buf(),
                 history: Arc::new(Vec::new()),
                 system_prompt: None,
+                model: "test-model".to_string(),
                 engine: None,
                 pump_task: None,
                 pending_prompt: None,
@@ -1862,6 +1955,89 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn new_session_reports_the_model_and_auto_is_selectable() {
+        let (_tmp, store) = temp_store();
+        let mut server = server_over(store);
+        let result = response(
+            server
+                .handle_request(
+                    "session/new",
+                    json!({ "cwd": "/tmp" }),
+                    Some(json!(1)),
+                    sink(),
+                )
+                .await,
+        );
+
+        assert_eq!(result["models"]["currentModelId"], "test-model");
+        let models = result["models"]["availableModels"].as_array().unwrap();
+        assert!(models.iter().any(|m| m["modelId"] == "test-model"));
+        assert!(models.iter().any(|m| m["modelId"] == "auto"));
+    }
+
+    #[tokio::test]
+    async fn set_model_switches_the_live_session_and_its_saved_record() {
+        let (tmp, store) = temp_store();
+        let cwd = tmp.path().join("proj");
+        let saved = create_saved_session_with_id_and_mode(
+            "sess-model".to_string(),
+            &[text("user", "q"), text("assistant", "a")],
+            "old-model",
+            &cwd,
+            0,
+            None,
+            None,
+        );
+        store.save_session(&saved).unwrap();
+        let mut server = server_over(store);
+        let writer = sink();
+
+        server
+            .handle_request(
+                "session/resume",
+                json!({ "sessionId": "sess-model" }),
+                Some(json!(1)),
+                writer.clone(),
+            )
+            .await
+            .unwrap();
+        let updated = response(
+            server
+                .handle_request(
+                    "session/set_model",
+                    json!({ "sessionId": "sess-model", "modelId": "new-model" }),
+                    Some(json!(2)),
+                    writer.clone(),
+                )
+                .await,
+        );
+        assert_eq!(updated, json!({}));
+
+        {
+            let sessions = lock_sessions(&server.shared.sessions);
+            assert_eq!(sessions["sess-model"].model, "new-model");
+        }
+        let saved = server.store.load_session("sess-model").unwrap();
+        assert_eq!(saved.metadata.model, "new-model");
+    }
+
+    #[tokio::test]
+    async fn set_model_refuses_an_unknown_session() {
+        let (_tmp, store) = temp_store();
+        let mut server = server_over(store);
+        let err = server
+            .handle_request(
+                "session/set_model",
+                json!({ "sessionId": "nope", "modelId": "m" }),
+                Some(json!(1)),
+                sink(),
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(err.code, -32602);
+    }
+
+    #[tokio::test]
     async fn resume_replays_text_turns_and_takes_the_saved_workspace() {
         let (tmp, store) = temp_store();
         let cwd = tmp.path().join("proj");
@@ -1895,7 +2071,14 @@ mod tests {
                 writer.clone(),
             )
             .await;
-        assert_eq!(response(dispatch), json!(null));
+        let result = response(dispatch);
+        assert_eq!(result["models"]["currentModelId"], "m");
+        assert!(
+            result["models"]["availableModels"]
+                .as_array()
+                .is_some_and(|models| models.iter().any(|m| m["modelId"] == "auto")),
+            "auto stays selectable"
+        );
 
         let updates = written_lines(&writer).await;
         let kinds: Vec<&str> = updates
@@ -1942,7 +2125,7 @@ mod tests {
                 writer.clone(),
             )
             .await;
-        assert_eq!(response(alias), json!({}));
+        assert_eq!(response(alias)["models"]["currentModelId"], "m");
     }
 
     #[tokio::test]
@@ -2834,6 +3017,7 @@ mod tests {
             workspace: PathBuf::from("/tmp/w"),
             history: Arc::new(Vec::new()),
             system_prompt: None,
+            model: "test-model".to_string(),
             engine: None,
             pump_task: None,
             pending_prompt: None,
