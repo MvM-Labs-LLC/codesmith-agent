@@ -16,7 +16,7 @@
 //! [`headless_engine_config`], the same configuration `codesmith exec` runs
 //! with — created lazily at its first prompt, plus one pump task that is the
 //! engine's only event reader: text deltas relay as `agent_message_chunk`,
-//! reasoning as `agent_thinking_chunk`, tool calls as `tool_call` /
+//! reasoning as `agent_thought_chunk`, tool calls as `tool_call` /
 //! `tool_call_update`. A prompt completes through a per-session oneshot the
 //! pump resolves on the `TurnComplete` of the turn that *is* the prompt's:
 //! a turn that started while the slot was pending and was not
@@ -1012,7 +1012,7 @@ async fn pump_events<W>(
                     &writer,
                     &shared,
                     &session_id,
-                    chunk_update("agent_thinking_chunk", content),
+                    chunk_update("agent_thought_chunk", content),
                 )
                 .await
                 {
