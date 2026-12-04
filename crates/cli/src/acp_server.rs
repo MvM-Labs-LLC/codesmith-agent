@@ -96,6 +96,7 @@ use crate::core::engine::{
     spawn_engine,
 };
 use crate::core::events::{Event, TurnOutcomeStatus};
+use crate::media::EncodedAttachment;
 use crate::models::{ContentBlock, Message, SystemPrompt};
 use crate::prompts::PromptAppendSource;
 use crate::settings::Settings;
@@ -614,6 +615,7 @@ impl AcpServer {
                 self.shared.elicitation_form.store(form, Ordering::SeqCst);
                 Ok(AcpDispatch::Response(initialize_result(
                     params.get("protocolVersion").and_then(Value::as_u64),
+                    self.config.vision_supported_for_model(&self.model),
                 )))
             }
             "session/new" => Ok(AcpDispatch::Response(
@@ -1004,9 +1006,13 @@ impl AcpServer {
         W: AsyncWrite + Unpin + Send + 'static,
     {
         let session_id = required_session_id(&params)?.to_string();
-        let prompt = extract_prompt_text(params.get("prompt"))
-            .filter(|text| !text.trim().is_empty())
-            .ok_or_else(|| AcpError::invalid_params("prompt must include text content"))?;
+        let prompt = extract_prompt_text(params.get("prompt")).unwrap_or_default();
+        let images = extract_prompt_images(params.get("prompt"))?;
+        if prompt.trim().is_empty() && images.is_empty() {
+            return Err(AcpError::invalid_params(
+                "prompt must include text or an image",
+            ));
+        }
         let (completion_tx, completion_rx) = oneshot::channel::<PromptOutcome>();
         let model;
         let mode;
@@ -1033,6 +1039,7 @@ impl AcpServer {
             store: self.store.clone(),
             session_id,
             prompt,
+            images,
             mode,
             generation: 0,
         };
@@ -1086,6 +1093,9 @@ struct TurnRequest {
     store: FileSessionStore,
     session_id: String,
     prompt: String,
+    /// Inline image blocks from the prompt; admitted through the media
+    /// intake before the turn starts.
+    images: Vec<EncodedAttachment>,
     /// The session's mode at prompt time (`agent` / `plan`).
     mode: AppMode,
     /// Generation of this turn's slot reservation (see
@@ -1113,6 +1123,7 @@ where
         store,
         session_id,
         prompt,
+        images,
         mode,
         generation,
     } = request;
@@ -1169,6 +1180,13 @@ where
             return Err(err).context("send compaction request to the engine");
         }
     } else {
+        let (prompt, image_paths) = match admit_images(prompt, images).await {
+            Ok(admitted) => admitted,
+            Err(err) => {
+                release_slot(shared);
+                return Err(err);
+            }
+        };
         let route = crate::main_root::resolve_cli_auto_route(&config, &model, &prompt).await;
         let reasoning_effort = route
             .reasoning_effort
@@ -1195,7 +1213,7 @@ where
         if let Err(err) = engine
             .send(Op::SendMessage {
                 content: prompt,
-                image_paths: Vec::new(),
+                image_paths,
                 mode,
                 model: route.model.clone(),
                 goal_objective: None,
@@ -1291,6 +1309,30 @@ where
             "reply delivered but the session was not saved: {err}"
         )),
     }
+}
+
+/// Admit prompt images through the same durable attachment store the REPL
+/// and HTTP turn API use; an image-only prompt keeps a non-empty text
+/// placeholder, the shape every provider round-trips.
+async fn admit_images(
+    prompt: String,
+    images: Vec<EncodedAttachment>,
+) -> anyhow::Result<(String, Vec<PathBuf>)> {
+    if images.is_empty() {
+        return Ok((prompt, Vec::new()));
+    }
+    let intake = crate::media::ingest_encoded_attachments(images)
+        .await
+        .map_err(anyhow::Error::msg)?;
+    let mut content = prompt;
+    if !intake.content_appendix.is_empty() {
+        content.push_str("\n\n");
+        content.push_str(&intake.content_appendix);
+    }
+    if content.is_empty() {
+        content = "[image]".to_string();
+    }
+    Ok((content, intake.image_paths))
 }
 
 /// Create the session's engine and pump at its first prompt, or return the
@@ -2334,7 +2376,7 @@ impl AcpError {
     }
 }
 
-fn initialize_result(client_protocol_version: Option<u64>) -> Value {
+fn initialize_result(client_protocol_version: Option<u64>, image_supported: bool) -> Value {
     json!({
         "protocolVersion": client_protocol_version
             .map(|version| version.min(ACP_PROTOCOL_VERSION))
@@ -2342,7 +2384,7 @@ fn initialize_result(client_protocol_version: Option<u64>) -> Value {
         "agentCapabilities": {
             "loadSession": true,
             "promptCapabilities": {
-                "image": false,
+                "image": image_supported,
                 "audio": false,
                 "embeddedContext": true
             },
@@ -2390,6 +2432,54 @@ fn content_block_text(block: &Value) -> Option<String> {
         "resource_link" | "resourceLink" => resource_link_text(block),
         _ => None,
     }
+}
+
+/// Decode ACP `image` blocks (`{ mimeType, data: base64 }`) into the media
+/// intake's attachment shape. A malformed image fails the prompt rather than
+/// silently dropping the attachment.
+fn extract_prompt_images(
+    prompt: Option<&Value>,
+) -> std::result::Result<Vec<EncodedAttachment>, AcpError> {
+    use base64::Engine as _;
+
+    let Some(Value::Array(blocks)) = prompt else {
+        return Ok(Vec::new());
+    };
+    let mut images = Vec::new();
+    for (index, block) in blocks.iter().enumerate() {
+        if block.get("type").and_then(Value::as_str) != Some("image") {
+            continue;
+        }
+        let media_type = block
+            .get("mimeType")
+            .and_then(Value::as_str)
+            .or_else(|| block.get("mediaType").and_then(Value::as_str))
+            .ok_or_else(|| {
+                AcpError::invalid_params(format!(
+                    "prompt block {index}: image needs mimeType"
+                ))
+            })?;
+        let data = block.get("data").and_then(Value::as_str).ok_or_else(|| {
+            AcpError::invalid_params(format!(
+                "prompt block {index}: image needs base64 data"
+            ))
+        })?;
+        let bytes = base64::engine::general_purpose::STANDARD
+            .decode(data)
+            .map_err(|err| {
+                AcpError::invalid_params(format!(
+                    "prompt block {index}: image is not valid base64: {err}"
+                ))
+            })?;
+        images.push(EncodedAttachment {
+            name: None,
+            media_type: Some(media_type.to_string()),
+            width: None,
+            height: None,
+            bytes,
+        });
+    }
+    Ok(images)
 }
 
 fn resource_text(block: &Value) -> Option<String> {
@@ -2614,7 +2704,7 @@ mod tests {
 
     #[test]
     fn initialize_advertises_the_session_surface() {
-        let result = initialize_result(Some(1));
+        let result = initialize_result(Some(1), false);
 
         assert_eq!(result["protocolVersion"], 1);
         assert_eq!(result["agentInfo"]["name"], "codesmith");
@@ -2654,6 +2744,43 @@ mod tests {
         assert!(text.contains("Review this file"));
         assert!(text.contains("fn main() {}"));
         assert!(text.contains("@file:///tmp/lib.rs"));
+    }
+
+    #[test]
+    fn extract_prompt_images_decodes_base64() {
+        let prompt = json!([
+            { "type": "text", "text": "look" },
+            { "type": "image", "mimeType": "image/png", "data": "aGVsbG8=" }
+        ]);
+        let images = extract_prompt_images(Some(&prompt)).expect("images");
+        assert_eq!(images.len(), 1);
+        assert_eq!(images[0].media_type.as_deref(), Some("image/png"));
+        assert_eq!(images[0].bytes, b"hello");
+
+        for bad in [
+            json!([{ "type": "image", "data": "aGVsbG8=" }]),
+            json!([{ "type": "image", "mimeType": "image/png", "data": "not base64!" }]),
+        ] {
+            let err = extract_prompt_images(Some(&bad)).unwrap_err();
+            assert_eq!(err.code, -32602);
+        }
+        assert!(
+            extract_prompt_images(Some(&json!("plain text")))
+                .unwrap()
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn initialize_advertises_images_only_when_supported() {
+        assert_eq!(
+            initialize_result(Some(1), true)["agentCapabilities"]["promptCapabilities"]["image"],
+            true
+        );
+        assert_eq!(
+            initialize_result(Some(1), false)["agentCapabilities"]["promptCapabilities"]["image"],
+            false
+        );
     }
 
     #[test]
@@ -3924,9 +4051,9 @@ mod tests {
     /// omits the field hears our version.
     #[test]
     fn initialize_version_is_capped_at_the_server_version() {
-        assert_eq!(initialize_result(None)["protocolVersion"], json!(1));
-        assert_eq!(initialize_result(Some(5))["protocolVersion"], json!(1));
-        assert_eq!(initialize_result(Some(1))["protocolVersion"], json!(1));
+        assert_eq!(initialize_result(None, false)["protocolVersion"], json!(1));
+        assert_eq!(initialize_result(Some(5), false)["protocolVersion"], json!(1));
+        assert_eq!(initialize_result(Some(1), false)["protocolVersion"], json!(1));
     }
 
     #[test]
@@ -4090,7 +4217,7 @@ mod tests {
             .await
             .unwrap_err();
         assert!(
-            blank.message.contains("text content"),
+            blank.message.contains("text or an image"),
             "a whitespace-only prompt is empty: {}",
             blank.message
         );
@@ -4157,6 +4284,7 @@ mod tests {
             store,
             session_id: "ghost".to_string(),
             prompt: "hello".to_string(),
+            images: Vec::new(),
             mode: AppMode::Agent,
             generation: 1,
         };
