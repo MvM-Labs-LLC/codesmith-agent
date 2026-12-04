@@ -257,6 +257,10 @@ struct AcpSession {
     /// was reserved and not engine-synthesized) — its `TurnComplete`
     /// resolves the slot. Any other running turn leaves the slot waiting.
     prompt_turn_live: bool,
+    /// The pending prompt is a `/compact`: manual compaction emits no
+    /// `TurnStarted`, so its `CompactionCompleted` / `CompactionFailed`
+    /// resolves the slot instead.
+    compact_prompt_live: bool,
     /// Monotonic per-session prompt generation: lets an abandoned turn
     /// clear ITS reservation without clobbering a newer prompt's slot
     /// after a close/resume re-created the same session id.
@@ -454,7 +458,9 @@ impl AcpServer {
             "initialize" => Ok(AcpDispatch::Response(initialize_result(
                 params.get("protocolVersion").and_then(Value::as_u64),
             ))),
-            "session/new" => Ok(AcpDispatch::Response(self.new_session(params).await?)),
+            "session/new" => Ok(AcpDispatch::Response(
+                self.new_session(params, writer.clone()).await?,
+            )),
             "session/list" => Ok(AcpDispatch::Response(self.list_sessions(params).await?)),
             "session/load" | "session/resume" => {
                 let result = self.resume_session(params, writer).await?;
@@ -483,7 +489,14 @@ impl AcpServer {
         }
     }
 
-    async fn new_session(&mut self, params: Value) -> std::result::Result<Value, AcpError> {
+    async fn new_session<W>(
+        &mut self,
+        params: Value,
+        writer: SharedWriter<W>,
+    ) -> std::result::Result<Value, AcpError>
+    where
+        W: AsyncWrite + Unpin + Send + 'static,
+    {
         // ACP's `session/new` carries the editor's `cwd`; a lenient client
         // that omits it still gets the process cwd rather than an error.
         let workspace = params
@@ -515,10 +528,18 @@ impl AcpServer {
                 pump_task: None,
                 pending_prompt: None,
                 prompt_turn_live: false,
+                compact_prompt_live: false,
                 prompt_generation: 0,
                 approved_keys: HashSet::new(),
             },
         );
+        drop(sessions);
+        {
+            let mut writer = writer.lock().await;
+            write_session_update(&mut *writer, &session_id, available_commands())
+                .await
+                .map_err(AcpError::internal)?;
+        }
         Ok(json!({
             "sessionId": session_id,
             "models": model_state(&model),
@@ -588,6 +609,9 @@ impl AcpServer {
                     .await
                     .map_err(AcpError::internal)?;
             }
+            write_session_update(&mut *writer, &session_id, available_commands())
+                .await
+                .map_err(AcpError::internal)?;
         }
         // Capture the entry's generation BEFORE closing: the fresh entry
         // must carry generation+1 so an engine built against the removed
@@ -621,6 +645,7 @@ impl AcpServer {
                 pump_task: None,
                 pending_prompt: None,
                 prompt_turn_live: false,
+                compact_prompt_live: false,
                 prompt_generation: 0,
                 approved_keys: HashSet::new(),
             },
@@ -810,58 +835,99 @@ where
             session.pending_prompt = None;
         }
     };
-    let route = crate::main_root::resolve_cli_auto_route(&config, &model, &prompt).await;
-    let reasoning_effort = route
-        .reasoning_effort
-        .map(|effort| effort.as_setting().to_string());
-
-    let engine = match ensure_engine(
-        shared,
-        &config,
-        &settings,
-        store.sessions_dir(),
-        &session_id,
-        &route.model,
-        writer,
-    )
-    .await
-    {
-        Ok(engine) => engine,
-        Err(err) => {
-            // The slot leaks otherwise: nothing will take() it, and every
-            // later session/prompt is refused with "already in flight".
-            release_slot(shared);
-            return Err(err);
-        }
-    };
-    if let Err(err) = engine
-        .send(Op::SendMessage {
-            content: prompt,
-            image_paths: Vec::new(),
-            mode: AppMode::Agent,
-            model: route.model.clone(),
-            goal_objective: None,
-            allowed_tools: None,
-            blocked_tools: Vec::new(),
-            reasoning_effort,
-            reasoning_effort_auto: route.auto_model,
-            auto_model: route.auto_model,
-            allow_shell: config.allow_shell(),
-            trust_mode: false,
-            auto_approve: false,
-            translation_enabled: false,
-            show_thinking: settings.show_thinking,
-            is_simple: settings.is_simple,
-            approval_mode: config
-                .approval_policy
-                .as_deref()
-                .and_then(ApprovalMode::from_config_value)
-                .unwrap_or_default(),
-        })
+    let engine;
+    if is_compact_prompt(&prompt) {
+        // Manual compaction: no model turn, no route resolution. Its
+        // `CompactionCompleted` / `CompactionFailed` (not a TurnComplete)
+        // resolves the prompt slot, since compaction emits no TurnStarted.
+        engine = match ensure_engine(
+            shared,
+            &config,
+            &settings,
+            store.sessions_dir(),
+            &session_id,
+            &model,
+            writer,
+        )
         .await
-    {
-        release_slot(shared);
-        return Err(err).context("send prompt to the engine");
+        {
+            Ok(engine) => engine,
+            Err(err) => {
+                release_slot(shared);
+                return Err(err);
+            }
+        };
+        {
+            let mut sessions = lock_sessions(&shared.sessions);
+            if let Some(session) = sessions.get_mut(&session_id)
+                && session.prompt_generation == generation
+            {
+                session.compact_prompt_live = true;
+            }
+        }
+        if let Err(err) = engine.send(Op::CompactContext).await {
+            {
+                let mut sessions = lock_sessions(&shared.sessions);
+                if let Some(session) = sessions.get_mut(&session_id) {
+                    session.compact_prompt_live = false;
+                }
+            }
+            release_slot(shared);
+            return Err(err).context("send compaction request to the engine");
+        }
+    } else {
+        let route = crate::main_root::resolve_cli_auto_route(&config, &model, &prompt).await;
+        let reasoning_effort = route
+            .reasoning_effort
+            .map(|effort| effort.as_setting().to_string());
+        engine = match ensure_engine(
+            shared,
+            &config,
+            &settings,
+            store.sessions_dir(),
+            &session_id,
+            &route.model,
+            writer,
+        )
+        .await
+        {
+            Ok(engine) => engine,
+            Err(err) => {
+                // The slot leaks otherwise: nothing will take() it, and every
+                // later session/prompt is refused with "already in flight".
+                release_slot(shared);
+                return Err(err);
+            }
+        };
+        if let Err(err) = engine
+            .send(Op::SendMessage {
+                content: prompt,
+                image_paths: Vec::new(),
+                mode: AppMode::Agent,
+                model: route.model.clone(),
+                goal_objective: None,
+                allowed_tools: None,
+                blocked_tools: Vec::new(),
+                reasoning_effort,
+                reasoning_effort_auto: route.auto_model,
+                auto_model: route.auto_model,
+                allow_shell: config.allow_shell(),
+                trust_mode: false,
+                auto_approve: false,
+                translation_enabled: false,
+                show_thinking: settings.show_thinking,
+                is_simple: settings.is_simple,
+                approval_mode: config
+                    .approval_policy
+                    .as_deref()
+                    .and_then(ApprovalMode::from_config_value)
+                    .unwrap_or_default(),
+            })
+            .await
+        {
+            release_slot(shared);
+            return Err(err).context("send prompt to the engine");
+        }
     }
 
     // Wall-clock bound: the sender lives in the session map (not the
@@ -1275,6 +1341,82 @@ async fn pump_events<W>(
                         let _ = pending.send(outcome);
                     }
                     session.prompt_turn_live = false;
+                }
+            }
+            Event::CompactionCompleted {
+                auto: false,
+                message,
+                ..
+            } => {
+                let pending = {
+                    let mut sessions = lock_sessions(&shared.sessions);
+                    match sessions.get_mut(&session_id) {
+                        Some(session) if session.compact_prompt_live => {
+                            session.pending_prompt.take()
+                        }
+                        _ => None,
+                    }
+                };
+                if let Some(pending) = pending {
+                    if !pump_emit(
+                        &writer,
+                        &shared,
+                        &session_id,
+                        chunk_update("agent_message_chunk", message),
+                    )
+                    .await
+                    {
+                        return;
+                    }
+                    {
+                        let mut sessions = lock_sessions(&shared.sessions);
+                        if let Some(session) = sessions.get_mut(&session_id) {
+                            session.compact_prompt_live = false;
+                        }
+                    }
+                    let _ = pending.send(PromptOutcome {
+                        status: TurnOutcomeStatus::Completed,
+                        error: None,
+                        tokens: 0,
+                    });
+                }
+            }
+            Event::CompactionFailed {
+                auto: false,
+                message,
+                ..
+            } => {
+                let pending = {
+                    let mut sessions = lock_sessions(&shared.sessions);
+                    match sessions.get_mut(&session_id) {
+                        Some(session) if session.compact_prompt_live => {
+                            session.pending_prompt.take()
+                        }
+                        _ => None,
+                    }
+                };
+                if let Some(pending) = pending {
+                    if !pump_emit(
+                        &writer,
+                        &shared,
+                        &session_id,
+                        chunk_update("agent_message_chunk", message.clone()),
+                    )
+                    .await
+                    {
+                        return;
+                    }
+                    {
+                        let mut sessions = lock_sessions(&shared.sessions);
+                        if let Some(session) = sessions.get_mut(&session_id) {
+                            session.compact_prompt_live = false;
+                        }
+                    }
+                    let _ = pending.send(PromptOutcome {
+                        status: TurnOutcomeStatus::Failed,
+                        error: Some(message),
+                        tokens: 0,
+                    });
                 }
             }
             _ => {}
@@ -1695,6 +1837,26 @@ fn chunk_update(kind: &str, text: String) -> Value {
     })
 }
 
+/// The slash commands this agent advertises. `compact` is the one the
+/// client can drive as a plain prompt (`compactViaAdvertisedCommand` in
+/// t3code sends `/compact`).
+fn available_commands() -> Value {
+    json!({
+        "sessionUpdate": "available_commands_update",
+        "availableCommands": [
+            {
+                "name": "compact",
+                "description": "Compact this conversation now",
+            }
+        ]
+    })
+}
+
+/// A prompt that asks for manual compaction instead of a model turn.
+fn is_compact_prompt(prompt: &str) -> bool {
+    prompt.trim() == "/compact"
+}
+
 /// A `tool_call_update` with one text content block.
 fn tool_call_update(tool_call_id: &str, status: &str, text: &str) -> Value {
     json!({
@@ -2001,6 +2163,7 @@ mod tests {
                 pump_task: None,
                 pending_prompt: None,
                 prompt_turn_live: false,
+                compact_prompt_live: false,
                 prompt_generation: 0,
                 approved_keys: HashSet::new(),
             },
@@ -2393,6 +2556,123 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn session_new_advertises_the_compact_command() {
+        let (_tmp, store) = temp_store();
+        let mut server = server_over(store);
+        let writer = sink();
+        server
+            .handle_request(
+                "session/new",
+                json!({ "cwd": "/tmp" }),
+                Some(json!(1)),
+                writer.clone(),
+            )
+            .await
+            .unwrap();
+
+        let lines = written_lines(&writer).await;
+        let update = lines
+            .iter()
+            .find(|line| {
+                line["params"]["update"]["sessionUpdate"] == "available_commands_update"
+            })
+            .expect("the command catalog is advertised");
+        let commands = update["params"]["update"]["availableCommands"]
+            .as_array()
+            .unwrap();
+        assert!(commands.iter().any(|command| command["name"] == "compact"));
+    }
+
+    #[test]
+    fn only_an_exact_compact_prompt_compacts() {
+        assert!(is_compact_prompt("/compact"));
+        assert!(is_compact_prompt("  /compact\n"));
+        assert!(!is_compact_prompt("/compact please keep the goals"));
+        assert!(!is_compact_prompt("/compactx"));
+    }
+
+    #[tokio::test]
+    async fn a_compact_prompt_sends_the_compaction_op() {
+        let (tmp, store) = temp_store();
+        let mut server = server_over(store);
+        let cwd = tmp.path().join("proj");
+        open_session(&mut server, "acp-compact", &cwd);
+        let mut mock = crate::core::engine::mock_engine_handle();
+        {
+            let mut sessions = lock_sessions(&server.shared.sessions);
+            sessions.get_mut("acp-compact").expect("session").engine = Some(mock.handle.clone());
+        }
+
+        server
+            .spawn_prompt(
+                Some(json!(1)),
+                json!({
+                    "sessionId": "acp-compact",
+                    "prompt": [{ "type": "text", "text": "/compact" }],
+                }),
+                sink(),
+            )
+            .expect("prompt accepted");
+
+        let op = tokio::time::timeout(std::time::Duration::from_secs(2), mock.rx_op.recv())
+            .await
+            .expect("the compaction op arrives")
+            .expect("op channel open");
+        assert!(matches!(op, Op::CompactContext));
+        assert!(
+            lock_sessions(&server.shared.sessions)["acp-compact"].compact_prompt_live,
+            "the prompt slot waits on the compaction, not a model turn"
+        );
+    }
+
+    #[tokio::test]
+    async fn compaction_completion_resolves_the_compact_prompt() {
+        let (tmp, store) = temp_store();
+        let mut server = server_over(store);
+        let cwd = tmp.path().join("proj");
+        open_session(&mut server, "acp-compact-done", &cwd);
+        let mock = crate::core::engine::mock_engine_handle();
+        let writer = sink();
+        let (slot_tx, slot_rx) = oneshot::channel::<PromptOutcome>();
+        {
+            let mut sessions = lock_sessions(&server.shared.sessions);
+            let session = sessions.get_mut("acp-compact-done").expect("session");
+            session.engine = Some(mock.handle.clone());
+            session.pending_prompt = Some(slot_tx);
+            session.compact_prompt_live = true;
+        }
+        let pump = tokio::spawn(pump_events(
+            mock.handle.clone(),
+            server.shared.clone(),
+            "acp-compact-done".to_string(),
+            writer.clone(),
+        ));
+
+        mock.tx_event
+            .send(Event::CompactionCompleted {
+                id: "compact_1".to_string(),
+                auto: false,
+                message: "Compaction complete: 4 → 2 messages".to_string(),
+                messages_before: Some(4),
+                messages_after: Some(2),
+            })
+            .await
+            .expect("event channel");
+
+        let outcome = tokio::time::timeout(std::time::Duration::from_secs(2), slot_rx)
+            .await
+            .expect("the prompt resolves")
+            .expect("slot channel open");
+        assert_eq!(outcome.status, TurnOutcomeStatus::Completed);
+        let lines = written_lines(&writer).await;
+        assert!(lines.iter().any(|line| {
+            line["params"]["update"]["sessionUpdate"] == "agent_message_chunk"
+                && line["params"]["update"]["content"]["text"] == "Compaction complete: 4 → 2 messages"
+        }));
+        pump.abort();
+    }
+
+    #[tokio::test]
     async fn resume_replays_text_turns_and_takes_the_saved_workspace() {
         let (tmp, store) = temp_store();
         let cwd = tmp.path().join("proj");
@@ -2438,7 +2718,8 @@ mod tests {
         let updates = written_lines(&writer).await;
         let kinds: Vec<&str> = updates
             .iter()
-            .map(|u| u["params"]["update"]["sessionUpdate"].as_str().unwrap())
+            .filter_map(|u| u["params"]["update"]["sessionUpdate"].as_str())
+            .filter(|kind| *kind != "available_commands_update")
             .collect();
         assert_eq!(
             kinds,
@@ -2448,6 +2729,12 @@ mod tests {
                 "user_message_chunk"
             ],
             "tool turns are skipped in the replay"
+        );
+        assert!(
+            updates.iter().any(|u| {
+                u["params"]["update"]["sessionUpdate"] == "available_commands_update"
+            }),
+            "a resumed session advertises the command catalog too"
         );
         assert_eq!(updates[1]["params"]["update"]["content"]["text"], "a1");
         assert!(
@@ -3378,6 +3665,7 @@ mod tests {
             pump_task: None,
             pending_prompt: None,
             prompt_turn_live: false,
+            compact_prompt_live: false,
             prompt_generation: 0,
             approved_keys: HashSet::new(),
         }
