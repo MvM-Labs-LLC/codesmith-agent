@@ -247,6 +247,9 @@ struct AcpSession {
     /// the session has no client servers and the engine reads the user
     /// config directly. Removed when the live session is released.
     mcp_config_path: Option<PathBuf>,
+    /// The session's agent mode (`agent` or `plan`), selected through
+    /// `session/set_mode`; each prompt's `SendMessage` carries it.
+    mode: AppMode,
     /// Created at the session's first prompt; one engine per session.
     engine: Option<EngineHandle>,
     /// The engine's only event reader.
@@ -469,6 +472,9 @@ impl AcpServer {
             "session/set_model" => Ok(AcpDispatch::Response(
                 self.set_session_model(params).await?,
             )),
+            "session/set_mode" => Ok(AcpDispatch::Response(
+                self.set_session_mode(params, writer).await?,
+            )),
             "session/prompt" => {
                 self.spawn_prompt(id, params, writer)?;
                 Ok(AcpDispatch::Spawned)
@@ -524,6 +530,7 @@ impl AcpServer {
                 system_prompt: None,
                 model: model.clone(),
                 mcp_config_path,
+                mode: AppMode::Agent,
                 engine: None,
                 pump_task: None,
                 pending_prompt: None,
@@ -543,6 +550,7 @@ impl AcpServer {
         Ok(json!({
             "sessionId": session_id,
             "models": model_state(&model),
+            "modes": mode_state(AppMode::Agent),
         }))
     }
 
@@ -641,6 +649,7 @@ impl AcpServer {
                 system_prompt: saved.system_prompt.map(SystemPrompt::Text),
                 model: model.clone(),
                 mcp_config_path,
+                mode: AppMode::Agent,
                 engine: None,
                 pump_task: None,
                 pending_prompt: None,
@@ -650,7 +659,10 @@ impl AcpServer {
                 approved_keys: HashSet::new(),
             },
         );
-        Ok(json!({ "models": model_state(&model) }))
+        Ok(json!({
+            "models": model_state(&model),
+            "modes": mode_state(AppMode::Agent),
+        }))
     }
 
     /// `session/set_model` — switch this conversation's model. Applies from
@@ -703,6 +715,51 @@ impl AcpServer {
         Ok(json!({}))
     }
 
+    /// `session/set_mode` — switch between `agent` and `plan`. The mode
+    /// rides the next prompt's `SendMessage`; `current_mode_update` keeps
+    /// the client's picker in step. No auto-approving mode is offered: a
+    /// client that supervises approvals must stay able to see them.
+    async fn set_session_mode<W>(
+        &mut self,
+        params: Value,
+        writer: SharedWriter<W>,
+    ) -> std::result::Result<Value, AcpError>
+    where
+        W: AsyncWrite + Unpin + Send + 'static,
+    {
+        let session_id = required_session_id(&params)?.to_string();
+        let mode_id = params
+            .get("modeId")
+            .and_then(Value::as_str)
+            .ok_or_else(|| AcpError::invalid_params("modeId is required"))?;
+        let mode = mode_from_id(mode_id).ok_or_else(|| {
+            AcpError::invalid_params(format!(
+                "unknown modeId {mode_id:?} (expected \"agent\" or \"plan\")"
+            ))
+        })?;
+        {
+            let mut sessions = lock_sessions(&self.shared.sessions);
+            let Some(session) = sessions.get_mut(&session_id) else {
+                return Err(AcpError::invalid_params("unknown sessionId"));
+            };
+            session.mode = mode;
+        }
+        {
+            let mut writer = writer.lock().await;
+            write_session_update(
+                &mut *writer,
+                &session_id,
+                json!({
+                    "sessionUpdate": "current_mode_update",
+                    "currentModeId": mode_id_for(mode),
+                }),
+            )
+            .await
+            .map_err(AcpError::internal)?;
+        }
+        Ok(json!({}))
+    }
+
     /// Validate the prompt request and reserve the session's one prompt
     /// slot, then run the turn on its own task so the read loop stays free
     /// to accept `session/cancel` (and other requests) while it runs. The
@@ -722,6 +779,7 @@ impl AcpServer {
             .ok_or_else(|| AcpError::invalid_params("prompt must include text content"))?;
         let (completion_tx, completion_rx) = oneshot::channel::<PromptOutcome>();
         let model;
+        let mode;
         {
             let mut sessions = lock_sessions(&self.shared.sessions);
             let Some(session) = sessions.get_mut(&session_id) else {
@@ -733,6 +791,7 @@ impl AcpServer {
                 ));
             }
             model = session.model.clone();
+            mode = session.mode;
             session.prompt_generation = session.prompt_generation.wrapping_add(1);
             session.pending_prompt = Some(completion_tx);
         }
@@ -744,6 +803,7 @@ impl AcpServer {
             store: self.store.clone(),
             session_id,
             prompt,
+            mode,
             generation: 0,
         };
         {
@@ -796,6 +856,8 @@ struct TurnRequest {
     store: FileSessionStore,
     session_id: String,
     prompt: String,
+    /// The session's mode at prompt time (`agent` / `plan`).
+    mode: AppMode,
     /// Generation of this turn's slot reservation (see
     /// `Session::prompt_generation`): abandoned-turn cleanup only clears
     /// the slot when it still belongs to THIS turn.
@@ -821,6 +883,7 @@ where
         store,
         session_id,
         prompt,
+        mode,
         generation,
     } = request;
 
@@ -903,7 +966,7 @@ where
             .send(Op::SendMessage {
                 content: prompt,
                 image_paths: Vec::new(),
-                mode: AppMode::Agent,
+                mode,
                 model: route.model.clone(),
                 goal_objective: None,
                 allowed_tools: None,
@@ -1589,6 +1652,41 @@ fn model_state(current: &str) -> Value {
     })
 }
 
+/// ACP's `SessionModeState`. Only modes that do not widen the approval
+/// posture are offered; `yolo`/`coordinator` stay configuration.
+fn mode_state(current: AppMode) -> Value {
+    json!({
+        "currentModeId": mode_id_for(current),
+        "availableModes": [
+            {
+                "id": "agent",
+                "name": "Agent",
+                "description": "Read, edit, and run tools in the workspace",
+            },
+            {
+                "id": "plan",
+                "name": "Plan",
+                "description": "Read-only planning: inspect and propose, do not change files",
+            },
+        ],
+    })
+}
+
+fn mode_id_for(mode: AppMode) -> &'static str {
+    match mode {
+        AppMode::Plan => "plan",
+        _ => "agent",
+    }
+}
+
+fn mode_from_id(id: &str) -> Option<AppMode> {
+    match id {
+        "agent" => Some(AppMode::Agent),
+        "plan" => Some(AppMode::Plan),
+        _ => None,
+    }
+}
+
 /// The `mcpServers` array a client sends with `session/new` / `session/load`.
 fn mcp_servers_param(params: &Value) -> Vec<Value> {
     params
@@ -2159,6 +2257,7 @@ mod tests {
                 system_prompt: None,
                 model: "test-model".to_string(),
                 mcp_config_path: None,
+                mode: AppMode::Agent,
                 engine: None,
                 pump_task: None,
                 pending_prompt: None,
@@ -2491,6 +2590,100 @@ mod tests {
         let models = result["models"]["availableModels"].as_array().unwrap();
         assert!(models.iter().any(|m| m["modelId"] == "test-model"));
         assert!(models.iter().any(|m| m["modelId"] == "auto"));
+
+        assert_eq!(result["modes"]["currentModeId"], "agent");
+        let modes = result["modes"]["availableModes"].as_array().unwrap();
+        assert!(modes.iter().any(|mode| mode["id"] == "agent"));
+        assert!(modes.iter().any(|mode| mode["id"] == "plan"));
+        assert!(
+            !modes.iter().any(|mode| mode["id"] == "yolo"),
+            "an auto-approving mode is not offered over ACP"
+        );
+    }
+
+    #[tokio::test]
+    async fn set_mode_updates_the_session_and_notifies_the_client() {
+        let (tmp, store) = temp_store();
+        let mut server = server_over(store);
+        let cwd = tmp.path().join("proj");
+        open_session(&mut server, "acp-mode", &cwd);
+        let writer = sink();
+
+        let result = response(
+            server
+                .handle_request(
+                    "session/set_mode",
+                    json!({ "sessionId": "acp-mode", "modeId": "plan" }),
+                    Some(json!(1)),
+                    writer.clone(),
+                )
+                .await,
+        );
+        assert_eq!(result, json!({}));
+
+        assert_eq!(
+            lock_sessions(&server.shared.sessions)["acp-mode"].mode,
+            AppMode::Plan
+        );
+        let updates = written_lines(&writer).await;
+        assert!(updates.iter().any(|line| {
+            line["params"]["update"]["sessionUpdate"] == "current_mode_update"
+                && line["params"]["update"]["currentModeId"] == "plan"
+        }));
+    }
+
+    #[tokio::test]
+    async fn set_mode_refuses_an_unknown_mode() {
+        let (tmp, store) = temp_store();
+        let mut server = server_over(store);
+        let cwd = tmp.path().join("proj");
+        open_session(&mut server, "acp-mode", &cwd);
+
+        let err = server
+            .handle_request(
+                "session/set_mode",
+                json!({ "sessionId": "acp-mode", "modeId": "yolo" }),
+                Some(json!(1)),
+                sink(),
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(err.code, -32602);
+    }
+
+    #[tokio::test]
+    async fn a_plan_session_sends_plan_mode_with_its_prompt() {
+        let (tmp, store) = temp_store();
+        let mut server = server_over(store);
+        let cwd = tmp.path().join("proj");
+        open_session(&mut server, "acp-plan", &cwd);
+        let mut mock = crate::core::engine::mock_engine_handle();
+        {
+            let mut sessions = lock_sessions(&server.shared.sessions);
+            let session = sessions.get_mut("acp-plan").expect("session");
+            session.engine = Some(mock.handle.clone());
+            session.mode = AppMode::Plan;
+        }
+
+        server
+            .spawn_prompt(
+                Some(json!(1)),
+                json!({
+                    "sessionId": "acp-plan",
+                    "prompt": [{ "type": "text", "text": "outline the change" }],
+                }),
+                sink(),
+            )
+            .expect("prompt accepted");
+
+        let op = tokio::time::timeout(std::time::Duration::from_secs(2), mock.rx_op.recv())
+            .await
+            .expect("the prompt op arrives")
+            .expect("op channel open");
+        match op {
+            Op::SendMessage { mode, .. } => assert_eq!(mode, AppMode::Plan),
+            other => panic!("expected SendMessage, got {other:?}"),
+        }
     }
 
     #[tokio::test]
@@ -3409,6 +3602,7 @@ mod tests {
             store,
             session_id: "ghost".to_string(),
             prompt: "hello".to_string(),
+            mode: AppMode::Agent,
             generation: 1,
         };
 
@@ -3661,6 +3855,7 @@ mod tests {
             system_prompt: None,
             model: "test-model".to_string(),
             mcp_config_path: None,
+            mode: AppMode::Agent,
             engine: None,
             pump_task: None,
             pending_prompt: None,
