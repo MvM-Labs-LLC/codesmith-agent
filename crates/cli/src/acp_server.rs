@@ -45,19 +45,29 @@
 //!
 //! Stdout stays protocol-clean for editor clients.
 //!
+//! **The session surface is complete enough for a control plane.** A
+//! session reports its model catalog and modes (`agent` / `plan`), accepts
+//! `session/set_model` and `session/set_mode`, merges the client's
+//! `mcpServers` over the user's MCP config into a per-session file, and
+//! advertises `/compact` (the generic ACP clients run it as a prompt).
+//! Path-access and sandbox-elevation gates are asked as permission
+//! requests; `request_user_input` uses form elicitation when the client
+//! advertises it. `session/load` replays text, reasoning, tool calls, and
+//! tool results with `_meta.isReplay`.
+//!
 //! Known limitations (recorded beside the behaviour they bound):
 //!
-//! - Only approval gates are asked over the protocol. Path access outside
-//!   the workspace, sandbox elevation, and `request_user_input` are refused
-//!   outright — they have no `session/request_permission` shape of their own
-//!   yet.
-//! - Session "always" grants live in memory with the live session; they are
-//!   not persisted and do not reach the REPL's grant store.
-//! - Replay carries text blocks only: tool calls and results in a REPL
-//!   session are skipped in the update stream while staying in the history
-//!   the engine syncs in.
+//! - ACP v2 (config options, session fork) is not negotiated: the server
+//!   answers `protocolVersion` 1, and clients use the v1 fallback.
+//! - `request_user_input` needs the client's form elicitation capability;
+//!   without it the call is cancelled, as `exec` does.
+//! - Session "always" approval grants live in memory with the live session
+//!   and do not reach the REPL's grant store. A path-access "allow for this
+//!   session" additionally persists through the workspace trust list.
 //! - `session/list` has no paging; the store's own retention cap bounds it.
 //! - One engine per live session; `MAX_ACP_SESSIONS` bounds the count.
+//! - Client-supplied MCP servers are merged at session open; changing them
+//!   requires a new `session/new` or `session/load`.
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -748,19 +758,64 @@ impl AcpServer {
         };
         {
             let mut writer = writer.lock().await;
+            // A tool result arrives in the following user message; the call
+            // is replayed in_progress there and completed by its result.
+            let with_results: HashSet<&str> = saved
+                .messages
+                .iter()
+                .flat_map(|message| &message.content)
+                .filter_map(|block| match block {
+                    ContentBlock::ToolResult { tool_use_id, .. } => Some(tool_use_id.as_str()),
+                    _ => None,
+                })
+                .collect();
             for message in &saved.messages {
-                let kind = match message.role.as_str() {
-                    "user" => "user_message_chunk",
-                    "assistant" => "agent_message_chunk",
-                    _ => continue,
-                };
-                let text = message_text(message);
-                if text.trim().is_empty() {
-                    continue;
+                let role = message.role.as_str();
+                for block in &message.content {
+                    let update = match block {
+                        ContentBlock::Text { text, .. } if role == "user" => {
+                            chunk_update("user_message_chunk", text.clone())
+                        }
+                        ContentBlock::Text { text, .. } if role == "assistant" => {
+                            chunk_update("agent_message_chunk", text.clone())
+                        }
+                        ContentBlock::Thinking { thinking } if role == "assistant" => {
+                            chunk_update("agent_thought_chunk", thinking.clone())
+                        }
+                        ContentBlock::ToolUse {
+                            id, name, input, ..
+                        } if role == "assistant" => json!({
+                            "sessionUpdate": "tool_call",
+                            "toolCallId": id,
+                            "title": tool_title(name, input),
+                            "kind": tool_kind(name),
+                            "status": if with_results.contains(id.as_str()) {
+                                "in_progress"
+                            } else {
+                                "failed"
+                            },
+                            "rawInput": input,
+                        }),
+                        ContentBlock::ToolResult {
+                            tool_use_id,
+                            content,
+                            is_error,
+                            ..
+                        } if role == "user" => tool_call_update(
+                            tool_use_id,
+                            if is_error == &Some(true) {
+                                "failed"
+                            } else {
+                                "completed"
+                            },
+                            content,
+                        ),
+                        _ => continue,
+                    };
+                    write_replay_update(&mut *writer, &session_id, update)
+                        .await
+                        .map_err(AcpError::internal)?;
                 }
-                write_session_update(&mut *writer, &session_id, chunk_update(kind, text))
-                    .await
-                    .map_err(AcpError::internal)?;
             }
             write_session_update(&mut *writer, &session_id, available_commands())
                 .await
@@ -2159,19 +2214,6 @@ async fn write_session_mcp_config(
     Ok(Some(path))
 }
 
-/// The text blocks of one message, joined.
-fn message_text(message: &Message) -> String {
-    message
-        .content
-        .iter()
-        .filter_map(|block| match block {
-            ContentBlock::Text { text, .. } => Some(text.as_str()),
-            _ => None,
-        })
-        .collect::<Vec<_>>()
-        .join("\n")
-}
-
 /// A `sessionUpdate` carrying one text chunk.
 fn chunk_update(kind: &str, text: String) -> Value {
     json!({
@@ -2339,13 +2381,38 @@ async fn write_session_update<W>(writer: &mut W, session_id: &str, update: Value
 where
     W: AsyncWrite + Unpin,
 {
+    write_session_update_with_meta(writer, session_id, update, false).await
+}
+
+/// History replayed by `session/load` is marked (`_meta.isReplay`), so a
+/// client does not mistake it for live turn progress.
+async fn write_replay_update<W>(writer: &mut W, session_id: &str, update: Value) -> Result<()>
+where
+    W: AsyncWrite + Unpin,
+{
+    write_session_update_with_meta(writer, session_id, update, true).await
+}
+
+async fn write_session_update_with_meta<W>(
+    writer: &mut W,
+    session_id: &str,
+    update: Value,
+    replay: bool,
+) -> Result<()>
+where
+    W: AsyncWrite + Unpin,
+{
+    let mut params = json!({
+        "sessionId": session_id,
+        "update": update
+    });
+    if replay {
+        params["_meta"] = json!({ "isReplay": true });
+    }
     let notification = json!({
         "jsonrpc": "2.0",
         "method": "session/update",
-        "params": {
-            "sessionId": session_id,
-            "update": update
-        }
+        "params": params
     });
     write_json_line(writer, notification).await
 }
@@ -3154,19 +3221,24 @@ mod tests {
         );
 
         let updates = written_lines(&writer).await;
-        let kinds: Vec<&str> = updates
+        let replay: Vec<&Value> = updates
+            .iter()
+            .filter(|u| u["params"]["update"]["sessionUpdate"] != "available_commands_update")
+            .collect();
+        let kinds: Vec<&str> = replay
             .iter()
             .filter_map(|u| u["params"]["update"]["sessionUpdate"].as_str())
-            .filter(|kind| *kind != "available_commands_update")
             .collect();
         assert_eq!(
             kinds,
             [
                 "user_message_chunk",
                 "agent_message_chunk",
+                "tool_call",
+                "tool_call_update",
                 "user_message_chunk"
             ],
-            "tool turns are skipped in the replay"
+            "text, tool calls, and tool results replay in order"
         );
         assert!(
             updates.iter().any(|u| {
@@ -3174,7 +3246,21 @@ mod tests {
             }),
             "a resumed session advertises the command catalog too"
         );
-        assert_eq!(updates[1]["params"]["update"]["content"]["text"], "a1");
+        assert_eq!(replay[1]["params"]["update"]["content"]["text"], "a1");
+        assert!(
+            replay
+                .iter()
+                .all(|u| u["params"]["_meta"]["isReplay"] == true),
+            "loaded history is marked as replay, not live output"
+        );
+        assert_eq!(replay[2]["params"]["update"]["toolCallId"], "call-1");
+        assert_eq!(replay[2]["params"]["update"]["kind"], "read");
+        assert_eq!(replay[2]["params"]["update"]["status"], "in_progress");
+        assert_eq!(replay[3]["params"]["update"]["status"], "completed");
+        assert_eq!(
+            replay[3]["params"]["update"]["content"][0]["content"]["text"],
+            "fn main() {}"
+        );
         assert!(
             updates
                 .iter()
