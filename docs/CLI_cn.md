@@ -283,7 +283,13 @@ tool_call/tool_result 配对要求。由更新版本 CodeSmith 写入的未知�
 ACP 提示词经引擎带完整工具目录运行——模型可自由读取项目，每次工具调用以
 `tool_call` 更新呈现给编辑器。需审批的调用（编辑、命令）经
 `session/request_permission` 询问编辑器（允许一次 / 本会话允许 / 拒绝）；
-除明确允许外——拒绝、错误、超时无应答——一律拒绝该调用。
+除明确允许外——拒绝、错误、超时无应答——一律拒绝该调用。会话接口还会报告
+模型目录与 `agent` / `plan` 模式，接受 `session/set_model` 与
+`session/set_mode`，把客户端的 `mcpServers` 合并到用户 MCP 配置之上，并广告
+`/compact`；`session/load` 以 `_meta.isReplay` 回放推理与工具流量，
+`session/delete` 删除记录，`session/fork` 复制记录。路径访问、沙箱提权与
+`request_user_input` 也都经协议询问。完整接口、权限与限制见
+[ACP_cn.md](ACP_cn.md)。
 
 更多细节见 [PRESETS.md — Branching and Rollback](PRESETS.md#branching-and-rollback)。
 

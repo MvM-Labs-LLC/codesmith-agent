@@ -353,7 +353,14 @@ tool catalog — the model reads the project freely, and the editor sees each
 call as a `tool_call` update. Approval-gated calls (edits, commands) are
 asked of the editor over `session/request_permission` (allow once / allow
 for this session / deny); anything but an explicit allow — a denial, an
-error, no answer within the timeout — refuses the call.
+error, no answer within the timeout — refuses the call. The session surface
+also reports the model catalog and `agent` / `plan` modes, accepts
+`session/set_model` and `session/set_mode`, merges the client's `mcpServers`
+over the user's MCP config, and advertises `/compact`; `session/load`
+replays reasoning and tool traffic with `_meta.isReplay`, `session/delete`
+removes a record, and `session/fork` copies one. Path access, sandbox
+elevation, and `request_user_input` are asked over the protocol too. See
+[ACP.md](ACP.md) for the full surface, permissions, and limitations.
 
 More detail: [PRESETS.md — Branching and Rollback](PRESETS.md#branching-and-rollback).
 
