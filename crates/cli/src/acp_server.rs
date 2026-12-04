@@ -630,6 +630,9 @@ impl AcpServer {
             "session/set_mode" => Ok(AcpDispatch::Response(
                 self.set_session_mode(params, writer).await?,
             )),
+            "session/delete" => Ok(AcpDispatch::Response(
+                self.delete_session(params).await?,
+            )),
             "session/prompt" => {
                 self.spawn_prompt(id, params, writer)?;
                 Ok(AcpDispatch::Spawned)
@@ -957,6 +960,33 @@ impl AcpServer {
             .await
             .map_err(AcpError::internal)?;
         }
+        Ok(json!({}))
+    }
+
+    /// `session/delete` — release the live session (if any) and remove its
+    /// saved record. Idempotent: a probe's cleanup deletes a session that
+    /// never wrote one.
+    async fn delete_session(
+        &mut self,
+        params: Value,
+    ) -> std::result::Result<Value, AcpError> {
+        let session_id = required_session_id(&params)?.to_string();
+        self.close_session(&session_id);
+        let store = self.store.clone();
+        let id = session_id.clone();
+        with_store(&store, move |store| match store.delete_session(&id) {
+            Ok(()) => Ok(()),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(err) => Err(err),
+        })
+        .await
+        .map_err(|err| {
+            if err.kind() == std::io::ErrorKind::InvalidInput {
+                AcpError::invalid_params(format!("invalid sessionId {session_id:?}: {err}"))
+            } else {
+                AcpError::internal(err)
+            }
+        })?;
         Ok(json!({}))
     }
 
@@ -2323,7 +2353,8 @@ fn initialize_result(client_protocol_version: Option<u64>) -> Value {
             "sessionCapabilities": {
                 "list": {},
                 "resume": {},
-                "close": {}
+                "close": {},
+                "delete": {}
             }
         },
         "agentInfo": {
@@ -2588,7 +2619,7 @@ mod tests {
         assert_eq!(result["protocolVersion"], 1);
         assert_eq!(result["agentInfo"]["name"], "codesmith");
         assert_eq!(result["agentCapabilities"]["loadSession"], true);
-        for method in ["list", "resume", "close"] {
+        for method in ["list", "resume", "close", "delete"] {
             assert!(
                 result["agentCapabilities"]["sessionCapabilities"]
                     .get(method)
@@ -3388,6 +3419,69 @@ mod tests {
             1,
             "close is not delete"
         );
+    }
+
+    #[tokio::test]
+    async fn delete_removes_the_live_session_and_its_record() {
+        let (tmp, store) = temp_store();
+        let mut server = server_over(store.clone());
+        let writer = sink();
+        let cwd = tmp.path().join("proj");
+        let created = response(
+            server
+                .handle_request(
+                    "session/new",
+                    json!({ "cwd": cwd.display().to_string() }),
+                    Some(json!(1)),
+                    writer.clone(),
+                )
+                .await,
+        );
+        let id = created["sessionId"].as_str().unwrap().to_string();
+        persist_turn(
+            &store,
+            &id,
+            &cwd,
+            "test-model",
+            &[text("user", "hi"), text("assistant", "yo")],
+            3,
+            None,
+        )
+        .unwrap();
+
+        let deleted = response(
+            server
+                .handle_request(
+                    "session/delete",
+                    json!({ "sessionId": id.clone() }),
+                    Some(json!(2)),
+                    writer.clone(),
+                )
+                .await,
+        );
+        assert_eq!(deleted, json!({}));
+        assert!(lock_sessions(&server.shared.sessions).is_empty());
+        assert!(
+            store.load_session(&id).is_err(),
+            "delete removes the saved record too"
+        );
+    }
+
+    #[tokio::test]
+    async fn delete_is_idempotent_for_an_unknown_session() {
+        let (_tmp, store) = temp_store();
+        let mut server = server_over(store);
+        let deleted = response(
+            server
+                .handle_request(
+                    "session/delete",
+                    json!({ "sessionId": "never-existed" }),
+                    Some(json!(1)),
+                    sink(),
+                )
+                .await,
+        );
+        assert_eq!(deleted, json!({}));
     }
 
     #[tokio::test]
