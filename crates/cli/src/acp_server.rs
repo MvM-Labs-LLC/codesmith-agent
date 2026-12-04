@@ -1033,6 +1033,11 @@ async fn pump_events<W>(
                         "title": tool_title(&name, &input),
                         "kind": tool_kind(&name),
                         "status": "in_progress",
+                        // Clients use the raw input for their own policy
+                        // (path containment) and card rendering; sending it
+                        // only on the approval request left auto-approved
+                        // calls opaque.
+                        "rawInput": input,
                     }),
                 )
                 .await
