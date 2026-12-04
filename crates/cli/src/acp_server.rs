@@ -65,6 +65,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 use anyhow::{Context as _, Result};
+use codesmith_agent_runtime::mcp::{McpConfig, McpServerConfig};
 use codesmith_agent_runtime::mode::ApprovalMode;
 use codesmith_session::store::{
     FileSessionStore, SessionMetadata, create_saved_session_with_id_and_mode, update_session,
@@ -241,6 +242,11 @@ struct AcpSession {
     /// `session/set_model`; each prompt's `SendMessage` carries it, so a
     /// switch applies from the next turn on.
     model: String,
+    /// Per-session MCP config the client supplied in `session/new` /
+    /// `session/load` (merged over the user's `mcp.json`), or `None` when
+    /// the session has no client servers and the engine reads the user
+    /// config directly. Removed when the live session is released.
+    mcp_config_path: Option<PathBuf>,
     /// Created at the session's first prompt; one engine per session.
     engine: Option<EngineHandle>,
     /// The engine's only event reader.
@@ -448,7 +454,7 @@ impl AcpServer {
             "initialize" => Ok(AcpDispatch::Response(initialize_result(
                 params.get("protocolVersion").and_then(Value::as_u64),
             ))),
-            "session/new" => Ok(AcpDispatch::Response(self.new_session(params)?)),
+            "session/new" => Ok(AcpDispatch::Response(self.new_session(params).await?)),
             "session/list" => Ok(AcpDispatch::Response(self.list_sessions(params).await?)),
             "session/load" | "session/resume" => {
                 let result = self.resume_session(params, writer).await?;
@@ -477,7 +483,7 @@ impl AcpServer {
         }
     }
 
-    fn new_session(&mut self, params: Value) -> std::result::Result<Value, AcpError> {
+    async fn new_session(&mut self, params: Value) -> std::result::Result<Value, AcpError> {
         // ACP's `session/new` carries the editor's `cwd`; a lenient client
         // that omits it still gets the process cwd rather than an error.
         let workspace = params
@@ -490,6 +496,8 @@ impl AcpServer {
         // REPL's 8-char prefix display must not read "codesmit" for every
         // ACP session.
         let session_id = uuid::Uuid::new_v4().to_string();
+        let mcp_servers = mcp_servers_param(&params);
+        let mcp_config_path = write_session_mcp_config(&self.config, &mcp_servers).await?;
         let model = self.model.clone();
         let mut sessions = lock_sessions(&self.shared.sessions);
         evict_oldest_if_full(&mut sessions);
@@ -502,6 +510,7 @@ impl AcpServer {
                 history: Arc::new(Vec::new()),
                 system_prompt: None,
                 model: model.clone(),
+                mcp_config_path,
                 engine: None,
                 pump_task: None,
                 pending_prompt: None,
@@ -547,6 +556,7 @@ impl AcpServer {
         W: AsyncWrite + Unpin + Send + 'static,
     {
         let session_id = required_session_id(&params)?.to_string();
+        let mcp_servers = mcp_servers_param(&params);
         let lookup = session_id.clone();
         let saved = match with_store(&self.store, move |store| store.load_session(&lookup)).await {
             Ok(saved) => saved,
@@ -593,6 +603,7 @@ impl AcpServer {
         } else {
             saved.metadata.model
         };
+        let mcp_config_path = write_session_mcp_config(&self.config, &mcp_servers).await?;
         self.close_session(&session_id);
         let mut sessions = lock_sessions(&self.shared.sessions);
         evict_oldest_if_full(&mut sessions);
@@ -605,6 +616,7 @@ impl AcpServer {
                 history: Arc::new(saved.messages),
                 system_prompt: saved.system_prompt.map(SystemPrompt::Text),
                 model: model.clone(),
+                mcp_config_path,
                 engine: None,
                 pump_task: None,
                 pending_prompt: None,
@@ -936,7 +948,7 @@ async fn ensure_engine<W>(
 where
     W: AsyncWrite + Unpin + Send + 'static,
 {
-    let (existing, workspace, history, system_prompt, generation) = {
+    let (existing, workspace, history, system_prompt, generation, session_mcp) = {
         let sessions = lock_sessions(&shared.sessions);
         let Some(session) = sessions.get(session_id) else {
             anyhow::bail!("unknown sessionId {session_id:?}");
@@ -947,6 +959,7 @@ where
             session.history.clone(),
             session.system_prompt.clone(),
             session.generation,
+            session.mcp_config_path.clone(),
         )
     };
     if let Some(engine) = existing {
@@ -968,6 +981,11 @@ where
             team_context: None,
         },
     )?;
+    // Client-supplied MCP servers (merged over the user's config) live in a
+    // per-session file; without one the engine reads the user's mcp.json.
+    if let Some(path) = session_mcp {
+        engine_config.mcp_config_path = path;
+    }
     // An ACP session is a saved session keyed by its ACP id: the engine
     // starts under that id so the journal (round-9 TODO-58) pairs with the
     // snapshot `persist_turn` writes.
@@ -1314,6 +1332,11 @@ fn release(session: AcpSession) {
     if let Some(engine) = session.engine {
         release_engine(engine);
     }
+    if let Some(path) = session.mcp_config_path {
+        tokio::spawn(async move {
+            let _ = tokio::fs::remove_file(path).await;
+        });
+    }
 }
 
 fn release_engine(engine: EngineHandle) {
@@ -1424,6 +1447,233 @@ fn model_state(current: &str) -> Value {
     })
 }
 
+/// The `mcpServers` array a client sends with `session/new` / `session/load`.
+fn mcp_servers_param(params: &Value) -> Vec<Value> {
+    params
+        .get("mcpServers")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default()
+}
+
+/// ACP's env/header list is `[{ "name": ..., "value": ... }]` in v2 and may
+/// be a plain object in older v1 payloads; normalize either into the map
+/// CodeSmith's MCP config uses.
+fn name_value_map(
+    value: Option<&Value>,
+    field: &str,
+) -> std::result::Result<HashMap<String, String>, AcpError> {
+    let Some(value) = value else {
+        return Ok(HashMap::new());
+    };
+    let mut out = HashMap::new();
+    match value {
+        Value::Object(map) => {
+            for (key, value) in map {
+                let Some(text) = value.as_str() else {
+                    return Err(AcpError::invalid_params(format!(
+                        "MCP {field} value for {key:?} must be a string"
+                    )));
+                };
+                out.insert(key.clone(), text.to_string());
+            }
+        }
+        Value::Array(items) => {
+            for (index, item) in items.iter().enumerate() {
+                let name = item
+                    .get("name")
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| {
+                        AcpError::invalid_params(format!(
+                            "MCP {field}[{index}].name is required"
+                        ))
+                    })?;
+                let value = item
+                    .get("value")
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| {
+                        AcpError::invalid_params(format!(
+                            "MCP {field}[{index}].value must be a string"
+                        ))
+                    })?;
+                out.insert(name.to_string(), value.to_string());
+            }
+        }
+        other => {
+            return Err(AcpError::invalid_params(format!(
+                "MCP {field} must be an object or an array, got {other}"
+            )));
+        }
+    }
+    Ok(out)
+}
+
+fn stdio_mcp_config(
+    object: &serde_json::Map<String, Value>,
+    index: usize,
+) -> std::result::Result<Value, AcpError> {
+    let command = object
+        .get("command")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|command| !command.is_empty())
+        .ok_or_else(|| {
+            AcpError::invalid_params(format!(
+                "mcpServers[{index}].command is required for a stdio server"
+            ))
+        })?;
+    let mut args = Vec::new();
+    if let Some(values) = object.get("args") {
+        let Some(values) = values.as_array() else {
+            return Err(AcpError::invalid_params(format!(
+                "mcpServers[{index}].args must be an array of strings"
+            )));
+        };
+        for value in values {
+            let Some(arg) = value.as_str() else {
+                return Err(AcpError::invalid_params(format!(
+                    "mcpServers[{index}].args must be an array of strings"
+                )));
+            };
+            args.push(arg.to_string());
+        }
+    }
+    Ok(json!({
+        "command": command,
+        "args": args,
+        "env": name_value_map(object.get("env"), "env")?,
+    }))
+}
+
+fn url_mcp_config(
+    object: &serde_json::Map<String, Value>,
+    index: usize,
+    transport: Option<&str>,
+) -> std::result::Result<Value, AcpError> {
+    let url = object
+        .get("url")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|url| !url.is_empty())
+        .ok_or_else(|| {
+            AcpError::invalid_params(format!(
+                "mcpServers[{index}].url is required for a URL server"
+            ))
+        })?;
+    let mut config = json!({
+        "url": url,
+        "headers": name_value_map(object.get("headers"), "headers")?,
+    });
+    if let Some(transport) = transport {
+        config["transport"] = json!(transport);
+    }
+    Ok(config)
+}
+
+/// Parse the ACP `mcpServers` array into CodeSmith's `McpServerConfig`
+/// shapes. `acp`-tunneled servers are skipped: this server does not
+/// advertise that capability, so a conforming client never sends one.
+fn acp_mcp_config(
+    servers: &[Value],
+) -> std::result::Result<HashMap<String, McpServerConfig>, AcpError> {
+    let mut configs = HashMap::new();
+    for (index, server) in servers.iter().enumerate() {
+        let Some(object) = server.as_object() else {
+            return Err(AcpError::invalid_params(format!(
+                "mcpServers[{index}] must be an object"
+            )));
+        };
+        let name = object
+            .get("name")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|name| !name.is_empty())
+            .ok_or_else(|| {
+                AcpError::invalid_params(format!("mcpServers[{index}].name is required"))
+            })?
+            .to_string();
+        let transport = object.get("type").and_then(Value::as_str);
+        let config = match transport {
+            Some("acp") => continue,
+            Some("stdio") => stdio_mcp_config(object, index)?,
+            Some("http") => url_mcp_config(object, index, None)?,
+            Some("sse") => url_mcp_config(object, index, Some("sse"))?,
+            Some(other) => {
+                return Err(AcpError::invalid_params(format!(
+                    "mcpServers[{index}] has unsupported transport {other:?}"
+                )));
+            }
+            None if object.contains_key("command") => stdio_mcp_config(object, index)?,
+            None if object.contains_key("url") => url_mcp_config(object, index, None)?,
+            None => {
+                return Err(AcpError::invalid_params(format!(
+                    "mcpServers[{index}] needs a command (stdio) or url (http)"
+                )));
+            }
+        };
+        let config: McpServerConfig = serde_json::from_value(config).map_err(|err| {
+            AcpError::invalid_params(format!("mcpServers[{index}] ({name:?}): {err}"))
+        })?;
+        configs.insert(name, config);
+    }
+    Ok(configs)
+}
+
+/// Merge the client's MCP servers over the user's `mcp.json` and write the
+/// result to a per-session file (0600). The engine reads that path instead
+/// of the user config for this session; `release` deletes it.
+async fn write_session_mcp_config(
+    config: &Config,
+    servers: &[Value],
+) -> std::result::Result<Option<PathBuf>, AcpError> {
+    if servers.is_empty() {
+        return Ok(None);
+    }
+    let client_servers = acp_mcp_config(servers)?;
+    let user_path = config.mcp_config_path();
+    let mut merged = match tokio::fs::read_to_string(&user_path).await {
+        Ok(body) => serde_json::from_str::<McpConfig>(&body).map_err(|err| {
+            AcpError::invalid_params(format!(
+                "MCP config {} is invalid: {err}",
+                user_path.display()
+            ))
+        })?,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => McpConfig::default(),
+        Err(err) => {
+            return Err(AcpError::internal(format!(
+                "read MCP config {}: {err}",
+                user_path.display()
+            )));
+        }
+    };
+    // Client-provided servers win a name collision: the client owns this
+    // session's MCP surface.
+    merged.servers.extend(client_servers);
+    let body = serde_json::to_vec_pretty(&merged).map_err(AcpError::internal)?;
+    let path = std::env::temp_dir().join(format!(
+        "codesmith-acp-mcp-{}.json",
+        uuid::Uuid::new_v4()
+    ));
+    let write_path = path.clone();
+    tokio::task::spawn_blocking(move || -> std::io::Result<()> {
+        use std::io::Write as _;
+        let mut options = std::fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt as _;
+            options.mode(0o600);
+        }
+        let mut file = options.open(&write_path)?;
+        file.write_all(&body)
+    })
+    .await
+    .map_err(std::io::Error::other)
+    .map_err(AcpError::internal)?
+    .map_err(AcpError::internal)?;
+    Ok(Some(path))
+}
+
 /// The text blocks of one message, joined.
 fn message_text(message: &Message) -> String {
     message
@@ -1520,8 +1770,8 @@ fn initialize_result(client_protocol_version: Option<u64>) -> Value {
                 "embeddedContext": true
             },
             "mcpCapabilities": {
-                "http": false,
-                "sse": false
+                "http": true,
+                "sse": true
             },
             "sessionCapabilities": {
                 "list": {},
@@ -1709,6 +1959,10 @@ mod tests {
         )
     }
 
+    fn server_over_config(config: Config, store: FileSessionStore) -> AcpServer {
+        AcpServer::new(config, "test-model".to_string(), store, Settings::default())
+    }
+
     fn sink() -> SharedWriter<Vec<u8>> {
         Arc::new(tokio::sync::Mutex::new(Vec::new()))
     }
@@ -1742,6 +1996,7 @@ mod tests {
                 history: Arc::new(Vec::new()),
                 system_prompt: None,
                 model: "test-model".to_string(),
+                mcp_config_path: None,
                 engine: None,
                 pump_task: None,
                 pending_prompt: None,
@@ -1952,6 +2207,106 @@ mod tests {
         assert_eq!(after.metadata.mode, None);
         assert_eq!(after.metadata.model, "deepseek-chat");
         assert_eq!(after.metadata.total_tokens, 15);
+    }
+
+    #[test]
+    fn acp_mcp_config_normalizes_stdio_and_url_shapes() {
+        let servers = vec![
+            json!({
+                "name": "stdio-v1",
+                "command": "node",
+                "args": ["server.js"],
+                "env": [{ "name": "A", "value": "1" }],
+            }),
+            json!({
+                "type": "stdio",
+                "name": "stdio-v2",
+                "command": "npx",
+                "args": ["pkg"],
+                "env": { "B": "2" },
+            }),
+            json!({
+                "type": "http",
+                "name": "web",
+                "url": "https://example.test/mcp",
+                "headers": [{ "name": "Authorization", "value": "Bearer t" }],
+            }),
+            json!({
+                "type": "sse",
+                "name": "legacy",
+                "url": "https://example.test/sse",
+            }),
+            json!({ "type": "acp", "name": "tunnel", "serverId": "t3" }),
+        ];
+
+        let configs = acp_mcp_config(&servers).unwrap();
+        assert_eq!(configs.len(), 4, "acp-tunneled servers are skipped");
+        assert_eq!(configs["stdio-v1"].command.as_deref(), Some("node"));
+        assert_eq!(configs["stdio-v1"].env.get("A").map(String::as_str), Some("1"));
+        assert_eq!(configs["stdio-v2"].command.as_deref(), Some("npx"));
+        assert_eq!(configs["stdio-v2"].env.get("B").map(String::as_str), Some("2"));
+        assert_eq!(
+            configs["web"].url.as_deref(),
+            Some("https://example.test/mcp")
+        );
+        assert_eq!(
+            configs["web"].headers.get("Authorization").map(String::as_str),
+            Some("Bearer t")
+        );
+        assert_eq!(configs["legacy"].transport.as_deref(), Some("sse"));
+    }
+
+    #[test]
+    fn acp_mcp_config_rejects_an_unknown_transport() {
+        let err = acp_mcp_config(&[json!({
+            "type": "carrier-pigeon",
+            "name": "odd",
+        })])
+        .unwrap_err();
+        assert_eq!(err.code, -32602);
+    }
+
+    #[tokio::test]
+    async fn session_new_merges_client_mcp_servers_over_the_user_config() {
+        let (tmp, store) = temp_store();
+        let user_mcp = tmp.path().join("mcp.json");
+        std::fs::write(&user_mcp, r#"{"mcpServers":{"user":{"command":"user"}}}"#).unwrap();
+        let mut config = Config::default();
+        config.mcp_config_path = Some(user_mcp.display().to_string());
+        let mut server = server_over_config(config, store);
+
+        let result = response(
+            server
+                .handle_request(
+                    "session/new",
+                    json!({
+                        "cwd": tmp.path(),
+                        "mcpServers": [{
+                            "type": "stdio",
+                            "name": "client",
+                            "command": "client",
+                            "args": [],
+                            "env": [],
+                        }],
+                    }),
+                    Some(json!(1)),
+                    sink(),
+                )
+                .await,
+        );
+        let session_id = result["sessionId"].as_str().unwrap();
+        let path = {
+            let sessions = lock_sessions(&server.shared.sessions);
+            sessions[session_id]
+                .mcp_config_path
+                .clone()
+                .expect("client servers write a session config")
+        };
+        let merged: Value =
+            serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(merged["servers"]["user"]["command"], "user");
+        assert_eq!(merged["servers"]["client"]["command"], "client");
+        std::fs::remove_file(path).unwrap();
     }
 
     #[tokio::test]
@@ -3018,6 +3373,7 @@ mod tests {
             history: Arc::new(Vec::new()),
             system_prompt: None,
             model: "test-model".to_string(),
+            mcp_config_path: None,
             engine: None,
             pump_task: None,
             pending_prompt: None,
