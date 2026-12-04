@@ -10,12 +10,14 @@
 //!    `<function_calls>` wrapper as a real tool call — only the legacy
 //!    `[TOOL_CALL]` and `<invoke>` shapes ever produced structured calls, and
 //!    nothing should silently re-enable text-based execution.
-//! 3. The closing-marker list stays the same length as the start-marker list,
-//!    so filter logic cannot get stuck in tool-call mode forever.
 //!
 //! The point is that protocol drift in the model output should be visible (we
 //! still strip it and emit a status notice), not silently turned into tool
-//! execution.
+//! execution. Asserted on the code rather than on source text: the
+//! closing-marker list staying as long as the start-marker list (in
+//! `engine::streaming::split_marker_tests`, next to the private constants) and
+//! the notice that accompanies suppressed text (the reducer tests in
+//! `engine::turn::stream`).
 //!
 //! These tests live in `codesmith-agent-runtime` because the engine body (and
 //! the scrubbing markers/constants it asserts on) moved here from `codesmith-tui`.
@@ -98,28 +100,6 @@ fn engine_keeps_known_fake_wrapper_end_markers() {
              across engine/mod.rs and engine/* submodules."
         );
     }
-}
-
-#[test]
-fn engine_marker_counts_stay_paired() {
-    // A future contributor could quietly drop a closing marker and leave the
-    // filter able to enter tool-call mode without ever leaving it. Lock the
-    // count to whatever the constants currently declare.
-    assert_eq!(EXPECTED_START_MARKERS.len(), EXPECTED_END_MARKERS.len());
-    assert!(any_engine_source_contains("TOOL_CALL_START_MARKERS"));
-    assert!(any_engine_source_contains("TOOL_CALL_END_MARKERS"));
-}
-
-#[test]
-fn engine_emits_compact_fake_wrapper_notice() {
-    assert!(
-        any_engine_source_contains("FAKE_WRAPPER_NOTICE"),
-        "no engine source file references the protocol-recovery notice constant"
-    );
-    assert!(
-        any_engine_source_contains("API tool channel"),
-        "the protocol-recovery notice should mention the API tool channel"
-    );
 }
 
 #[test]

@@ -9,9 +9,16 @@
 //! live in `codesmith-agent-runtime`'s `sandbox` module; this file re-exports
 //! them and keeps the config-driven `create_backend` factory, which references
 //! the CLI-local `Config` and `OpenSandboxBackend`.
+//!
+//! It also owns the check every host-mounting backend runs before a run:
+//! [`refuse_case_variant_escape`], shared by the container family
+//! ([`super::docker`]) and [`super::gondolin`].
 
-use anyhow::Result;
+use std::path::Path;
 
+use anyhow::{Result, bail};
+
+use codesmith_sandbox::runtime::SandboxPolicy;
 pub use codesmith_sandbox::runtime::{
     FsIsolation, NetworkControl, SandboxBackend, SandboxBackendCapabilities, SandboxExecRequest,
     SandboxKind, SandboxOutput,
@@ -108,12 +115,134 @@ fn container_image(config: &Config) -> String {
         .to_string()
 }
 
+/// Whether the filesystem holding `dir` folds file-name case, probed from
+/// the host (the host mount exposes the host's semantics). `None` when the
+/// probe itself could not run.
+pub(super) fn directory_folds_case(dir: &Path) -> Option<bool> {
+    let probe = dir.join(format!("__codesmith_case_probe_{}", std::process::id()));
+    std::fs::write(&probe, b"").ok()?;
+    let folded = dir
+        .join(format!("__CODESMITH_CASE_PROBE_{}", std::process::id()))
+        .exists();
+    let _ = std::fs::remove_file(&probe);
+    Some(folded)
+}
+
+/// The refusal's whole decision, apart from the filesystem: a protected entry
+/// exists inside a writable root, and the filesystem is known to fold case.
+/// An inconclusive probe does not refuse.
+fn case_variant_escapes(protected: bool, folds_case: Option<bool>) -> bool {
+    protected && folds_case == Some(true)
+}
+
+/// Refuse a `WorkspaceWrite` run that re-mounts a protected entry on a
+/// case-folding filesystem: the `:ro` mount point is one spelling of the
+/// name, and `echo PWNED > agents.md` reaches the same host file as
+/// `AGENTS.md` through the writable workspace mount. A mount table cannot
+/// express "this file, any spelling" — fail closed instead of claiming a
+/// protection the backend does not deliver. `backend` names the refusing
+/// backend in the message.
+pub(super) fn refuse_case_variant_escape(
+    backend: &str,
+    policy: &SandboxPolicy,
+    cwd: &Path,
+) -> Result<()> {
+    let SandboxPolicy::WorkspaceWrite { .. } = policy else {
+        return Ok(());
+    };
+    let protected = policy
+        .get_writable_roots(cwd)
+        .iter()
+        .flat_map(|root| root.read_only_subpaths.iter())
+        .any(|subpath| subpath.exists());
+    if case_variant_escapes(protected, directory_folds_case(cwd)) {
+        bail!(
+            "SANDBOX_UNAVAILABLE: the {backend} backend cannot keep read-only control-plane files \
+             read-only on a case-insensitive host filesystem (a case variant of a protected name \
+             reaches the same file through the workspace mount); use the local sandbox backend, \
+             or run from a case-sensitive volume"
+        );
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     fn config_with(toml: &str) -> Config {
         toml::from_str(toml).expect("test config")
+    }
+
+    fn workspace_write() -> SandboxPolicy {
+        SandboxPolicy::WorkspaceWrite {
+            writable_roots: vec![],
+            network_access: false,
+            exclude_tmpdir: true,
+            exclude_slash_tmp: true,
+        }
+    }
+
+    /// The decision on its own, so it is exercised on a case-sensitive host
+    /// too (the probe test below is refused only where the filesystem folds).
+    #[test]
+    fn a_protected_entry_on_a_case_folding_filesystem_is_refused() {
+        assert!(case_variant_escapes(true, Some(true)));
+        assert!(
+            !case_variant_escapes(true, Some(false)),
+            "a case-sensitive filesystem keeps the read-only mount's protection"
+        );
+        assert!(
+            !case_variant_escapes(true, None),
+            "an inconclusive probe does not refuse"
+        );
+        assert!(
+            !case_variant_escapes(false, Some(true)),
+            "no protected entry, nothing to lose"
+        );
+    }
+
+    /// Against a real directory: a read-only re-mount protects one spelling
+    /// of a name, so a `WorkspaceWrite` run with a protected file is refused
+    /// on a case-folding filesystem (probed, not assumed); nothing else
+    /// changes.
+    #[test]
+    fn protected_file_on_a_case_folding_filesystem_is_refused() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        std::fs::write(tmp.path().join("AGENTS.md"), "guidance").expect("write");
+        let folded = directory_folds_case(tmp.path()).expect("the probe runs");
+        // The probe is the refusal's input AND this test's expectation, so
+        // pin it against the filesystem first: a probe that under-reports
+        // (says "case-sensitive" on a folding volume) would otherwise flip
+        // the expectation to "not refused" and pass on the fail-open side.
+        assert_eq!(
+            folded,
+            tmp.path().join("agents.md").exists(),
+            "the probe agrees with the filesystem about case folding"
+        );
+
+        assert!(
+            refuse_case_variant_escape("container", &SandboxPolicy::ReadOnly, tmp.path()).is_ok()
+        );
+        let outcome = refuse_case_variant_escape("container", &workspace_write(), tmp.path());
+        assert_eq!(
+            outcome.is_err(),
+            folded,
+            "refused exactly where a case variant would reach the file"
+        );
+        if folded {
+            let err = outcome.unwrap_err().to_string();
+            assert!(err.starts_with("SANDBOX_UNAVAILABLE"), "{err}");
+            assert!(
+                err.contains("the container backend cannot keep read-only control-plane files"),
+                "{err}"
+            );
+        }
+        std::fs::remove_file(tmp.path().join("AGENTS.md")).expect("remove");
+        assert!(
+            refuse_case_variant_escape("container", &workspace_write(), tmp.path()).is_ok(),
+            "no protected file, nothing to lose"
+        );
     }
 
     #[test]

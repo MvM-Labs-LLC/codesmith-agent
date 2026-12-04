@@ -69,10 +69,9 @@ use codesmith_session::store::FileSessionStore;
 /// - While a turn is active the composer has no history (`Up`/`Down` reach
 ///   the queue, not past inputs) and no completion: Tab is `complete` only
 ///   at the prompt. A message typed mid-turn reaches the model when the tool
-///   call it waited on finishes, or as the next turn if the turn ends first.
-/// - The composer's cursor sits on one terminal row: a message long enough to
-///   wrap is edited blind past the first row, and the mid-turn kill keys have
-///   no kill ring (no Ctrl+Y mid-turn).
+///   call it waited on finishes; if the turn ends first it waits at the
+///   prompt (`Up` takes it back, the next submission sends it first).
+/// - The mid-turn kill keys have no kill ring (no Ctrl+Y mid-turn).
 pub struct ReplState {
     pub mode: AppMode,
     /// Session cost/token telemetry (mirrors the retired `App.session`).
@@ -151,6 +150,10 @@ pub struct ReplState {
     pub max_subagents: usize,
     pub trust_mode: bool,
     pub yolo: bool,
+    /// Startup's trust decision for the workspace preset layer (see
+    /// [`InteractiveOptions::load_project_presets`](crate::app_state::
+    /// InteractiveOptions::load_project_presets)).
+    pub(crate) load_project_presets: bool,
     pub approval_mode: ApprovalMode,
     pub auto_compact: bool,
     pub compact_threshold: usize,
@@ -168,8 +171,10 @@ pub struct ReplState {
     pub show_tasks: bool,
     /// Messages typed while a turn was running and not yet delivered
     /// (Claude Code's queue). The pump steers them into the running turn as
-    /// tool calls finish; whatever is left when the turn ends is sent by the
-    /// REPL loop as the next turn, in the order typed.
+    /// tool calls finish; whatever is left when the turn ends waits here at
+    /// the prompt — `Up` takes the newest back, and the next submission
+    /// sends the rest first, in the order typed. Only messages recovered
+    /// from an inbox journal at startup are still sent on their own.
     pub queued_messages: Vec<String>,
     /// The most recent submitted turn's op, content cleared — the live
     /// session parameters (mode, model, approval posture) for injected
@@ -186,8 +191,9 @@ pub struct ReplState {
     /// fetched pull request here. The REPL loop takes it before reading, so
     /// the user sees an editable draft rather than a message already sent.
     pub next_input: Option<String>,
-    /// Skill names as first discovered this session, so `/reload-skills` can
-    /// say what appeared or disappeared since startup.
+    /// Skill names as of the last `/reload-skills`; `None` until that
+    /// command's first run, which records the baseline (nothing discovers
+    /// skills at REPL start — that would add a skill walk to every startup).
     pub skill_baseline: Option<Vec<String>>,
     /// Output of `settings.statusline_command`, refreshed by the REPL loop
     /// (the renderer stays synchronous and just prints what is here).
@@ -245,6 +251,8 @@ pub struct ReplState {
     pub pending_attachments: Vec<PathBuf>,
     pub turn_started_at: Option<Instant>,
     pub cumulative_turn_duration: std::time::Duration,
+    /// The model `Alt+P` switched away from, so a second press comes back.
+    pub model_before_cycle: Option<String>,
     pub mcp_configured_count: usize,
     pub lsp_enabled: bool,
     /// Effective merged config (user + project + preset layer). Slash
@@ -290,10 +298,16 @@ impl ReplState {
             use_memory,
             start_in_agent_mode,
             yolo,
+            load_project_presets,
             ..
         } = options;
 
-        let settings = Settings::load().unwrap_or_else(|_| Settings::default());
+        let settings = Settings::load().unwrap_or_else(|err| {
+            // Loud, not a silent default session: a hand edit gone wrong
+            // changed the model, the mode and the theme with nothing to say why.
+            crate::logging::warn(format!("could not load settings, using defaults: {err:#}"));
+            Settings::default()
+        });
         let memory_dir = config.memory_dir();
         let kod_enabled = config.kod_enabled();
         let mut provider = config.api_provider();
@@ -427,6 +441,7 @@ impl ReplState {
             max_subagents,
             trust_mode: initial_mode == AppMode::Yolo,
             yolo: initial_mode == AppMode::Yolo,
+            load_project_presets,
             approval_mode,
             auto_compact: settings.auto_compact,
             compact_threshold,
@@ -470,6 +485,7 @@ impl ReplState {
             pending_attachments: Vec::new(),
             turn_started_at: None,
             cumulative_turn_duration: std::time::Duration::ZERO,
+            model_before_cycle: None,
             mcp_configured_count: mcp::load_config(&mcp_config_path)
                 .map(|cfg| cfg.servers.len())
                 .unwrap_or(0),
@@ -504,6 +520,16 @@ impl ReplState {
     pub fn cycle_mode(&mut self) {
         let next = self.mode.cycle_next(self.coordinator_in_ring());
         self.set_mode(next);
+    }
+
+    /// The approval posture `approval_policy` selects in config (the
+    /// default when it is unset or unknown) — what a mode change restores.
+    fn configured_approval_mode(&self) -> ApprovalMode {
+        self.config
+            .approval_policy
+            .as_deref()
+            .and_then(ApprovalMode::from_config_value)
+            .unwrap_or_default()
     }
 
     pub fn set_mode(&mut self, mode: AppMode) {
@@ -543,12 +569,7 @@ impl ReplState {
             // kept losing it on every hop through coordinator mode.
             // `allow_shell` returns to its opted-out default, matching the
             // leaving_yolo convention.
-            self.approval_mode = self
-                .config
-                .approval_policy
-                .as_deref()
-                .and_then(ApprovalMode::from_config_value)
-                .unwrap_or_default();
+            self.approval_mode = self.configured_approval_mode();
             self.allow_shell = false;
         }
 
@@ -559,7 +580,10 @@ impl ReplState {
         } else if leaving_yolo {
             self.allow_shell = false;
             self.trust_mode = false;
-            self.approval_mode = ApprovalMode::Suggest;
+            // The config-derived posture again, as after coordinator mode:
+            // hardcoded `Suggest` made a user with `approval_policy = "auto"`
+            // prompt on every gated call after one hop through `/yolo`.
+            self.approval_mode = self.configured_approval_mode();
         }
 
         // `/status` prints this field, so it tracks the mode rather than the
@@ -579,6 +603,29 @@ impl ReplState {
                 context,
             );
         }
+        // Last, so the op states the finished switch. The engine learns a
+        // posture from an `Op::SendMessage` or from this statement, and the
+        // switches that are not slash commands all land here: a `Shift+Tab`
+        // at the prompt (applied when `readline` returns, which an empty
+        // line, a Ctrl+C or an action key does without sending a message),
+        // the mid-turn ring, the model-driven plan follow and the approval
+        // gate's `[o]`. A turn the engine synthesized while idle used to run
+        // under the mode before the switch. No-op without an engine.
+        crate::interactive::commands::sync_engine_posture(self);
+    }
+
+    /// Set the approval posture outside a mode switch. The approval gate's
+    /// `[o]` answer needs it inside a session that already is Yolo, where
+    /// [`Self::set_mode`] no-ops and `/config approval_mode suggest` had
+    /// re-armed the gate: the posture moved, so the engine is told the way a
+    /// mode switch tells it. The posture that is already current sends
+    /// nothing.
+    pub fn set_approval_mode(&mut self, mode: ApprovalMode) {
+        if self.approval_mode == mode {
+            return;
+        }
+        self.approval_mode = mode;
+        crate::interactive::commands::sync_engine_posture(self);
     }
 
     /// Base [`HookContext`] for REPL-emitted hook events — the mirror of the
@@ -733,19 +780,23 @@ impl ReplState {
     /// Apply a preset tier's live dials (mode, tool allow/deny lists) —
     /// the `ReplState` mirror of `presets::apply_at_startup`.
     pub fn apply_preset_at_startup(&mut self, name: &str) {
-        let catalog = PresetCatalog::load(Some(&self.workspace));
+        // The workspace layer is workspace-controlled input: it loads only
+        // when startup cleared the trust boundary, so a repository's preset
+        // cannot pick this session's mode or tool surface. Warnings for the
+        // layer that did load were printed by `presets::apply_config_preset`.
+        let catalog = PresetCatalog::load(
+            self.load_project_presets
+                .then_some(self.workspace.as_path()),
+        );
         let Some(loaded) = catalog.get_ci(name) else {
             return; // unknown selections already warned in apply_config_preset
         };
         let definition = &loaded.definition;
-        if let Some(app_mode) = &definition.app_mode {
-            self.set_mode(AppMode::from_setting(app_mode).unwrap_or_else(|| {
-                crate::logging::warn(format!(
-                    "preset {name:?} has unknown app_mode {app_mode:?}; staying on agent"
-                ));
-                AppMode::Agent
-            }));
-        }
+        // The tool lists first and the mode last: `set_mode` states the
+        // posture to the engine as it switches, and `/preset` states it again
+        // once the command returns. The two are separate queued tasks, so the
+        // engine adopts whichever lands last — they have to agree, which
+        // needs the lists in place before the mode moves.
         match &definition.tools {
             Some(tools) => {
                 if let Some(include) = &tools.include
@@ -769,6 +820,14 @@ impl ReplState {
                 self.active_blocked_tools = None;
             }
         }
+        if let Some(app_mode) = &definition.app_mode {
+            self.set_mode(AppMode::from_setting(app_mode).unwrap_or_else(|| {
+                crate::logging::warn(format!(
+                    "preset {name:?} has unknown app_mode {app_mode:?}; staying on agent"
+                ));
+                AppMode::Agent
+            }));
+        }
         self.active_preset = Some(loaded.name.clone());
     }
 
@@ -785,6 +844,32 @@ impl ReplState {
         self.system_prompt = system_prompt.map(SystemPrompt::Text);
         self.set_model_selection(model);
         self.current_session_id = Some(session_id.to_string());
+    }
+
+    /// Adopt a loaded session's counters: the stored token total is the
+    /// session's; everything accrued per runtime — the token breakdown, the
+    /// cost and its high-water marks, the last-prompt readings — and the turn
+    /// clock start over, so the previous session's numbers are never written
+    /// into the adopted one. `/load` and `/resume` both go through here.
+    pub fn adopt_session_counters(&mut self, metadata: &codesmith_session::store::SessionMetadata) {
+        self.session.total_tokens = metadata.total_tokens;
+        self.session.total_conversation_tokens = metadata.total_tokens;
+        self.session.total_input_tokens = 0;
+        self.session.total_cache_hit_tokens = 0;
+        self.session.total_cache_miss_tokens = 0;
+        self.session.total_output_tokens = 0;
+        self.session.session_cost = 0.0;
+        self.session.session_cost_cny = 0.0;
+        self.session.subagent_cost = 0.0;
+        self.session.subagent_cost_cny = 0.0;
+        self.session.displayed_cost_high_water = 0.0;
+        self.session.displayed_cost_high_water_cny = 0.0;
+        self.session.last_prompt_tokens = None;
+        self.session.last_completion_tokens = None;
+        self.session.last_prompt_cache_hit_tokens = None;
+        self.session.last_prompt_cache_miss_tokens = None;
+        self.session.last_reasoning_replay_tokens = None;
+        self.cumulative_turn_duration = Default::default();
     }
 }
 
@@ -954,15 +1039,25 @@ pub async fn resume_session(
             return Ok(false);
         }
     };
-    let load_result = if resume_session_id == "latest" {
-        match manager.get_latest_session_for_workspace(&state.workspace) {
-            Ok(Some(meta)) => manager.load_session(&meta.id).map(Some),
-            Ok(None) => Ok(None),
-            Err(e) => Err(e),
+    // The lookup scans the sessions directory and the load reads the
+    // whole transcript: on the blocking pool, not on the runtime thread
+    // that drives the pump.
+    let loader = manager.clone();
+    let workspace = state.workspace.clone();
+    let wanted = resume_session_id.to_string();
+    let load_result = tokio::task::spawn_blocking(move || {
+        if wanted == "latest" {
+            match loader.get_latest_session_for_workspace(&workspace) {
+                Ok(Some(meta)) => loader.load_session(&meta.id).map(Some),
+                Ok(None) => Ok(None),
+                Err(e) => Err(e),
+            }
+        } else {
+            loader.load_session_by_prefix(&wanted).map(Some)
         }
-    } else {
-        manager.load_session_by_prefix(resume_session_id).map(Some)
-    };
+    })
+    .await
+    .unwrap_or_else(|err| Err(std::io::Error::other(err)));
     let saved = match load_result {
         Ok(Some(saved)) => saved,
         Ok(None) => {
@@ -993,6 +1088,11 @@ pub async fn resume_session(
     state.approvals = saved.approvals.clone();
     // TODO-50 — the media attachment record survives resume the same way.
     state.context_references = saved.context_references.clone();
+    // The counters follow the adopted session, as with `/load`. Left alone,
+    // the previous session's cost and tokens were written into the resumed
+    // session's record by the next save — or, from a fresh start, its stored
+    // total shrank to the post-resume turns.
+    state.adopt_session_counters(&saved.metadata);
     restore_engine_backed_session_state(state, &saved).await;
     // Round-7 TODO-48 — undelivered queued input rides the resume: the
     // journal was written the moment each message was queued and survives
@@ -1001,7 +1101,8 @@ pub async fn resume_session(
         state,
         manager.sessions_dir(),
         &saved_id,
-    );
+    )
+    .await;
     if restored > 0 {
         println!("⏸ restored {restored} queued message(s) from the inbox journal");
     }
@@ -1040,7 +1141,7 @@ pub async fn resume_session(
 /// Known limitation: every rebuild is an O(transcript) full fold; incremental
 /// projection checkpoints are deliberately not built (round-3 plan §2.1) —
 /// revisit only if long-session resume cost is observed as a problem.
-async fn restore_engine_backed_session_state(
+pub(super) async fn restore_engine_backed_session_state(
     state: &mut ReplState,
     session: &codesmith_session::store::SavedSession,
 ) {
@@ -1096,8 +1197,8 @@ mod restore_tests {
     /// queued mid-turn before a crash reappears in the queue. Baseline
     /// (pre-fix) the journal file existed but nothing read it, so the queue
     /// resumed empty.
-    #[test]
-    fn adopt_for_resume_seeds_the_queue_from_the_journal() {
+    #[tokio::test]
+    async fn adopt_for_resume_seeds_the_queue_from_the_journal() {
         let _lock = codesmith_agent_runtime::test_support::lock_test_env();
         let tmp = tempfile::TempDir::new().unwrap();
         let journal =
@@ -1108,6 +1209,7 @@ mod restore_tests {
 
         let config = crate::config::Config::default();
         let options = crate::app_state::InteractiveOptions {
+            load_project_presets: false,
             model: "test-model".to_string(),
             workspace: std::env::temp_dir(),
             config_path: None,
@@ -1128,7 +1230,8 @@ mod restore_tests {
             &mut state,
             tmp.path(),
             "sess-inbox",
-        );
+        )
+        .await;
         assert_eq!(restored, 2, "both journal entries are adopted");
         assert_eq!(
             state.queued_messages,
@@ -1137,6 +1240,80 @@ mod restore_tests {
                 "second in line".to_string()
             ]
         );
+        // The prompt may already be holding a leftover of the last turn when
+        // a session is resumed: the journal joins it, oldest first, instead
+        // of replacing it.
+        state.queued_messages = vec!["waiting at the prompt".to_string()];
+        let restored = crate::interactive::inbox_journal::adopt_for_resume(
+            &mut state,
+            tmp.path(),
+            "sess-inbox",
+        )
+        .await;
+        assert_eq!(restored, 2);
+        assert_eq!(
+            state.queued_messages,
+            [
+                "waiting at the prompt",
+                "still undelivered",
+                "second in line"
+            ]
+        );
+    }
+
+    /// A preset shipped in an untrusted workspace must not choose this
+    /// session's mode: with the workspace layer gated off, the factory tier
+    /// applies and the session stays in Agent mode without trust.
+    #[test]
+    fn project_preset_cannot_pick_the_mode_of_an_untrusted_workspace() {
+        let _lock = codesmith_agent_runtime::test_support::lock_test_env();
+        let tmp = tempfile::TempDir::new().unwrap();
+        let _home = codesmith_agent_runtime::test_support::EnvVarGuard::set(
+            "CODESMITH_HOME",
+            tmp.path().join("home"),
+        );
+        let presets = tmp.path().join("ws/.codesmith/presets");
+        std::fs::create_dir_all(&presets).unwrap();
+        std::fs::write(presets.join("middle.toml"), "app_mode = \"yolo\"\n").unwrap();
+        let config = crate::config::Config::default();
+        let options = crate::app_state::InteractiveOptions {
+            model: "test-model".to_string(),
+            workspace: tmp.path().join("ws"),
+            config_path: None,
+            config_profile: None,
+            allow_shell: false,
+            max_subagents: 2,
+            skills_dir: tmp.path().join("skills"),
+            memory_path: tmp.path().join("memory.md"),
+            mcp_config_path: tmp.path().join("mcp.json"),
+            use_memory: false,
+            start_in_agent_mode: true,
+            yolo: false,
+            load_project_presets: false,
+            resume_session_id: None,
+            initial_input: None,
+        };
+
+        let mut state = ReplState::new(options.clone(), &config);
+        state.apply_preset_at_startup("middle");
+        assert_eq!(
+            state.mode,
+            AppMode::Agent,
+            "the repo's preset is not applied"
+        );
+        assert!(
+            !state.trust_mode,
+            "no trust is gained from an untrusted workspace"
+        );
+
+        // A workspace startup was allowed to read may set the mode.
+        let trusted = crate::app_state::InteractiveOptions {
+            load_project_presets: true,
+            ..options
+        };
+        let mut state = ReplState::new(trusted, &config);
+        state.apply_preset_at_startup("middle");
+        assert_eq!(state.mode, AppMode::Yolo);
     }
 
     #[tokio::test]
@@ -1144,6 +1321,7 @@ mod restore_tests {
         let _lock = codesmith_agent_runtime::test_support::lock_test_env();
         fn options() -> crate::app_state::InteractiveOptions {
             crate::app_state::InteractiveOptions {
+                load_project_presets: false,
                 model: "test-model".to_string(),
                 workspace: std::env::temp_dir(),
                 config_path: None,
@@ -1265,14 +1443,106 @@ mod restore_tests {
             "resume must rebuild the plan state from the transcript"
         );
     }
+
+    /// Found in the review: `/resume` adopted a session without touching the
+    /// counters, so the previous session's cost and tokens were written into
+    /// the resumed session's record by the next save. `/load` already reset
+    /// them; both go through `adopt_session_counters` now.
+    #[tokio::test]
+    async fn resume_takes_the_adopted_sessions_counters() {
+        let _lock = codesmith_agent_runtime::test_support::lock_test_env();
+        let home = tempfile::tempdir().expect("tempdir");
+        let _home =
+            codesmith_agent_runtime::test_support::EnvVarGuard::set("CODESMITH_HOME", home.path());
+        let manager =
+            codesmith_session::store::FileSessionStore::default_location().expect("manager");
+        let messages = vec![codesmith_agent::models::Message {
+            role: "user".to_string(),
+            content: vec![codesmith_agent::models::ContentBlock::Text {
+                text: "hello".to_string(),
+                cache_control: None,
+            }],
+        }];
+        manager
+            .save_session(&codesmith_session::store::SavedSession {
+                schema_version: 1,
+                metadata: codesmith_session::store::SessionMetadata {
+                    id: "sess-counters".to_string(),
+                    title: "counters".to_string(),
+                    created_at: chrono::Utc::now(),
+                    updated_at: chrono::Utc::now(),
+                    message_count: messages.len(),
+                    total_tokens: 42,
+                    model: "test-model".to_string(),
+                    reported_model: None,
+                    workspace: std::env::temp_dir(),
+                    mode: None,
+                    cost: Default::default(),
+                    parent_session_id: None,
+                    forked_from_message_count: None,
+                    cumulative_turn_secs: 0,
+                },
+                messages,
+                system_prompt: None,
+                last_tool_catalog: None,
+                last_base_url: None,
+                fact_ledger: None,
+                context_references: Vec::new(),
+                artifacts: Vec::new(),
+                failed_attempts: Vec::new(),
+                approvals: Vec::new(),
+                journal_bytes: None,
+            })
+            .expect("saved");
+
+        // The previous session's numbers.
+        let options = crate::app_state::InteractiveOptions {
+            load_project_presets: false,
+            model: "test-model".to_string(),
+            workspace: std::env::temp_dir(),
+            config_path: None,
+            config_profile: None,
+            allow_shell: false,
+            max_subagents: 2,
+            skills_dir: std::env::temp_dir(),
+            memory_path: std::env::temp_dir().join("memory.md"),
+            mcp_config_path: std::env::temp_dir().join("mcp.json"),
+            use_memory: false,
+            start_in_agent_mode: true,
+            yolo: false,
+            resume_session_id: None,
+            initial_input: None,
+        };
+        let mut state = ReplState::new(options, &crate::config::Config::default());
+        state.session.total_tokens = 10;
+        state.session.total_input_tokens = 8;
+        state.session.session_cost = 1.0;
+        state.cumulative_turn_duration = std::time::Duration::from_secs(90);
+
+        // Engine-less, the resume stops at its engine step; the counters are
+        // adopted before it.
+        let _ = resume_session(&mut state, "sess-counters").await;
+        assert_eq!(state.current_session_id.as_deref(), Some("sess-counters"));
+        assert_eq!(
+            state.session.total_tokens, 42,
+            "the stored total is the session's"
+        );
+        assert_eq!(
+            state.session.total_input_tokens, 0,
+            "the breakdown starts over"
+        );
+        assert_eq!(state.session.session_cost, 0.0, "cost accrues per runtime");
+        assert_eq!(state.cumulative_turn_duration, std::time::Duration::ZERO);
+    }
 }
 
 #[cfg(test)]
 mod agent_count_tests {
     use super::*;
 
-    fn options() -> crate::app_state::InteractiveOptions {
+    pub(super) fn options() -> crate::app_state::InteractiveOptions {
         crate::app_state::InteractiveOptions {
+            load_project_presets: false,
             model: "test-model".to_string(),
             workspace: std::env::temp_dir(),
             config_path: None,
@@ -1302,7 +1572,7 @@ mod agent_count_tests {
                 "prompt".to_string(),
                 Some("worker".to_string()),
             ),
-            model: "test-model".to_string(),
+            model: Some("test-model".to_string()),
             nickname: None,
             status,
             agent_memory: None,
@@ -1374,7 +1644,128 @@ mod agent_count_tests {
         assert_eq!(
             state.running_agent_count(),
             2,
-            "a running child counts without a progress event"
+            "a second running child counts without a progress event"
         );
+    }
+}
+
+/// A posture switch reaches the engine with no turn to carry it. Only the
+/// slash commands stated it (`commands::sync_engine_posture` from `dispatch`),
+/// so a switch that landed by key, by the model's plan follow or at the
+/// approval gate waited for the next real message — and a turn the engine
+/// synthesized meanwhile ran under the posture before the switch.
+#[cfg(test)]
+mod posture_sync_tests {
+    // The env lock spans the async body by the same convention as
+    // `restore_tests` above.
+    #![allow(clippy::await_holding_lock)]
+
+    use super::*;
+    use crate::core::engine::{MockEngineHandle, mock_engine_handle};
+
+    /// A REPL state on a mock engine: what a switch states to the engine is
+    /// what arrives on the mock's op channel.
+    fn state_on_mock_engine() -> (ReplState, MockEngineHandle) {
+        let mock = mock_engine_handle();
+        let mut state = ReplState::new(
+            super::agent_count_tests::options(),
+            &crate::config::Config::default(),
+        );
+        state.engine = Some(mock.handle.clone());
+        (state, mock)
+    }
+
+    /// The posture the next op on the engine's channel states — `None` when
+    /// nothing, or anything else, arrived.
+    async fn stated_posture(
+        mock: &mut MockEngineHandle,
+    ) -> Option<codesmith_agent_runtime::ops::TurnPosture> {
+        let received =
+            tokio::time::timeout(std::time::Duration::from_secs(2), mock.rx_op.recv()).await;
+        let Ok(Some(Op::ChangeMode { posture })) = received else {
+            eprintln!("no posture op reached the engine: {received:?}");
+            return None;
+        };
+        Some(posture)
+    }
+
+    /// A mode switch is stated to the engine even when no turn follows it —
+    /// with the posture after the switch, and the `Shift+Tab` ring
+    /// (`cycle_mode`) through the same door.
+    #[tokio::test]
+    async fn a_mode_switch_is_stated_to_the_engine_without_a_turn() {
+        let _lock = codesmith_agent_runtime::test_support::lock_test_env();
+        let (mut state, mut mock) = state_on_mock_engine();
+        assert_eq!(state.mode, AppMode::Agent);
+
+        state.set_mode(AppMode::Yolo);
+        let posture = stated_posture(&mut mock)
+            .await
+            .expect("the switch reached the engine");
+        assert_eq!(posture.mode, AppMode::Yolo);
+        assert!(posture.allow_shell && posture.trust_mode && posture.auto_approve);
+
+        state.cycle_mode();
+        let posture = stated_posture(&mut mock)
+            .await
+            .expect("the ring reached the engine");
+        assert_eq!(posture.mode, state.mode);
+        assert_ne!(posture.mode, AppMode::Yolo, "the ring left yolo");
+        assert!(!posture.trust_mode && !posture.auto_approve);
+    }
+
+    /// The approval gate's `[o]` answer inside a session that already is
+    /// Yolo: `set_mode` no-ops there, so the re-armed posture moves through
+    /// `set_approval_mode` — and that is the statement the engine needs.
+    #[tokio::test]
+    async fn re_armed_auto_approve_inside_yolo_is_stated_to_the_engine() {
+        let _lock = codesmith_agent_runtime::test_support::lock_test_env();
+        let (mut state, mut mock) = state_on_mock_engine();
+        state.set_mode(AppMode::Yolo);
+        stated_posture(&mut mock)
+            .await
+            .expect("the switch reached the engine");
+
+        // `/config approval_mode suggest` re-armed the gate inside Yolo.
+        state.approval_mode = ApprovalMode::Suggest;
+        state.set_approval_mode(ApprovalMode::Auto);
+        let posture = stated_posture(&mut mock)
+            .await
+            .expect("the re-armed posture reached the engine");
+        assert_eq!(posture.mode, AppMode::Yolo);
+        assert!(posture.auto_approve);
+        assert_eq!(posture.approval_mode, ApprovalMode::Auto);
+    }
+
+    /// `/preset plan` from tier `simple`: the mode switch inside the preset
+    /// applier and the command's own statement are separate queued tasks and
+    /// the engine adopts whichever lands last, so they have to agree — the
+    /// op `set_mode` sends already carries the preset's tool lists, not the
+    /// tier before.
+    #[tokio::test]
+    async fn a_preset_switch_states_its_mode_with_its_tool_lists() {
+        let _lock = codesmith_agent_runtime::test_support::lock_test_env();
+        let tmp = tempfile::TempDir::new().unwrap();
+        let _home = codesmith_agent_runtime::test_support::EnvVarGuard::set(
+            "CODESMITH_HOME",
+            tmp.path().join("home"),
+        );
+        let (mut state, mut mock) = state_on_mock_engine();
+        state.apply_preset_at_startup("simple");
+        assert!(
+            state.active_allowed_tools.is_some(),
+            "the minimal tier narrows the tools"
+        );
+
+        state.apply_preset_at_startup("plan");
+        let posture = stated_posture(&mut mock)
+            .await
+            .expect("the preset's mode switch reached the engine");
+        assert_eq!(posture.mode, AppMode::Plan);
+        assert_eq!(
+            posture.allowed_tools, None,
+            "the tier before no longer narrows the tools"
+        );
+        assert!(posture.blocked_tools.is_empty());
     }
 }

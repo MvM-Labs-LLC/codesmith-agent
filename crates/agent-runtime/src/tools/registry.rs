@@ -174,12 +174,6 @@ impl ToolRegistry {
                     estimated_tokens,
                     threshold,
                 } => {
-                    // Store the raw output in the workshop variable store.
-                    if let Some(vars_arc) = ctx.workshop_vars.as_ref() {
-                        let mut vars = vars_arc.lock().await;
-                        vars.store_raw(name, &result.content);
-                    }
-
                     // Live synthesis through the configured utility model
                     // (`[utility_model]`). The registry never builds a client
                     // itself — the engine injects the resolved handle — and
@@ -206,10 +200,20 @@ impl ToolRegistry {
                         estimated_tokens,
                         threshold,
                     );
-                    let routed = if result.success {
-                        ToolResult::success(wrapped)
-                    } else {
-                        ToolResult::error(wrapped)
+                    // The synthesis replaces the text, not the call's record:
+                    // exit code and status are read after a replay, and the
+                    // canonical value feeds the sub-agent summaries.
+                    let ToolResult {
+                        success,
+                        canonical,
+                        metadata,
+                        ..
+                    } = result;
+                    let routed = ToolResult {
+                        content: wrapped,
+                        success,
+                        canonical,
+                        metadata,
                     };
                     tracing::debug!(
                         tool = name,
@@ -597,13 +601,14 @@ impl FailClosedTool {
 }
 
 /// Fallback synthesis for the large-output router (#548): a head-truncated
-/// preview pointing at the workshop variable that holds the full raw text.
-/// Used when no utility model is configured or the synthesis call fails.
+/// preview. Used when no utility model is configured or the synthesis call
+/// fails. The full raw text is stored, but no tool reads that store — the
+/// model's way back to it is the call's `raw=true`.
 fn truncated_preview(raw: &str) -> String {
     const PREVIEW_CHARS: usize = 1_200;
     let preview: String = raw.chars().take(PREVIEW_CHARS).collect();
     let ellipsis = if raw.chars().count() > PREVIEW_CHARS {
-        "\n… [output truncated — full text in workshop variable `last_tool_result`]"
+        "\n… [output truncated — call again with raw=true for the full text]"
     } else {
         ""
     };
@@ -717,6 +722,10 @@ impl ToolDispatcher for ToolRegistry {
         Some(spec.approval_requirement_for_input(input, self.context()))
     }
 
+    fn auto_approve(&self) -> bool {
+        self.context().auto_approve
+    }
+
     fn escaped_path_for(&self, name: &str, input: &Value) -> Option<PathBuf> {
         self.get(name)?
             .escaped_path_for_input(input, self.context())
@@ -820,7 +829,7 @@ mod tests {
     use super::*;
     use crate::llm_client::{LlmClient, StreamEventBox};
     use crate::models::{ContentBlock, MessageRequest, MessageResponse, Usage};
-    use crate::tools::large_output_router::{LargeOutputRouter, WorkshopConfig, WorkshopVariables};
+    use crate::tools::large_output_router::{LargeOutputRouter, WorkshopConfig};
     use crate::tools::spec::{ToolCapability, ToolContext, ToolResult, ToolSpec};
     use std::future::Future;
     use std::pin::Pin;
@@ -854,7 +863,9 @@ mod tests {
             // 17_000 chars ≈ 4,250 tokens under the CJK-aware heuristic
             // (chars/4 for ASCII) — above the default 4,096-token routing
             // threshold.
-            Ok(ToolResult::success("v".repeat(17_000)))
+            Ok(ToolResult::success("v".repeat(17_000))
+                .with_metadata(serde_json::json!({"exit_code": 0}))
+                .with_canonical(serde_json::json!({"ok": true})))
         }
     }
 
@@ -938,9 +949,8 @@ mod tests {
         utility: Option<crate::tools::large_output_router::UtilityLlm>,
     ) -> ToolRegistry {
         let workspace = std::env::temp_dir().join("codesmith-registry-test");
-        let vars = Arc::new(tokio::sync::Mutex::new(WorkshopVariables::default()));
         let context = ToolContext::new(workspace)
-            .with_large_output_router(LargeOutputRouter::new(WorkshopConfig::default()), vars);
+            .with_large_output_router(LargeOutputRouter::new(WorkshopConfig::default()));
         let context = match utility {
             Some(utility) => context.with_utility_llm(utility),
             None => context,
@@ -969,6 +979,13 @@ mod tests {
             result.content.contains("condensed: 3 facts preserved"),
             "synthesis text must reach the parent context"
         );
+        // Routing replaces the text, not the call's record: the claim
+        // verifier reads the exit code of a replay, the summaries the value.
+        assert_eq!(
+            result.metadata.as_ref().and_then(|m| m.get("exit_code")),
+            Some(&serde_json::json!(0))
+        );
+        assert!(result.canonical.is_some(), "the canonical value is kept");
     }
 
     #[tokio::test]
@@ -984,14 +1001,18 @@ mod tests {
             result.content.contains("output truncated"),
             "without a utility model the truncation preview is used"
         );
+        assert!(
+            !result.content.contains("last_tool_result"),
+            "the preview names no store the model can read: {}",
+            result.content
+        );
     }
 
     #[tokio::test]
     async fn oversized_failed_result_is_routed_and_stays_failed() {
         let workspace = std::env::temp_dir().join("codesmith-registry-test-fail");
-        let vars = Arc::new(tokio::sync::Mutex::new(WorkshopVariables::default()));
         let context = ToolContext::new(workspace)
-            .with_large_output_router(LargeOutputRouter::new(WorkshopConfig::default()), vars);
+            .with_large_output_router(LargeOutputRouter::new(WorkshopConfig::default()));
         let mut registry = ToolRegistry::new(context);
         registry.register(Arc::new(FailingBigOutputTool));
 

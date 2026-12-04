@@ -31,6 +31,9 @@
 //!
 //! - Client instances are built per request (pre-seam behavior kept); there
 //!   is no connection pooling across calls.
+//! - The fetch redirect loop is tested through `follow_redirects` with a
+//!   scripted transport; the request itself (`send_hop`) needs a network and
+//!   has no offline test.
 //! - `web.run`'s `image_query` scrape is not routed through this service.
 //! - `provider_native` reads the provider's own search-result envelope and
 //!   ignores the assistant's prose summary; a gateway that renames or drops
@@ -145,9 +148,11 @@ impl WebService for HttpWebService {
             SearchProvider::Metaso => &["metaso.cn"],
             SearchProvider::Baidu => &["qianfan.baidubce.com"],
             SearchProvider::Volcengine => &["ark.cn-beijing.volces.com"],
-            // The scrape providers can fall through to each other.
+            // The scrape providers can fall through to each other: an
+            // empty or challenged DuckDuckGo result is retried on Bing, so
+            // the gate must see both hosts for either provider.
             SearchProvider::Bing => &[BING_HOST, DUCKDUCKGO_HOST],
-            SearchProvider::DuckDuckGo => &[DUCKDUCKGO_HOST],
+            SearchProvider::DuckDuckGo => &[DUCKDUCKGO_HOST, BING_HOST],
             SearchProvider::ProviderNative => unreachable!("handled above"),
         };
         hosts.iter().map(|h| (*h).to_string()).collect()
@@ -170,69 +175,15 @@ impl HttpWebService {
     // === fetch ============================================================
 
     async fn do_fetch(&self, req: &FetchRequest) -> Result<FetchOutcome, WebError> {
-        let mut current_url = reqwest::Url::parse(req.url.trim())
-            .map_err(|e| WebError::new(WebErrorKind::InvalidUrl, format!("invalid URL: {e}")))?;
-        let mut redirects_followed = 0usize;
-
-        loop {
-            // Per-hop validation: network policy, then SSRF checks with DNS
-            // pinning (a denied host must not be reachable by redirect from
-            // an allowed one).
-            let dns_pinning = validate_fetch_target(&current_url, req).await?;
-
-            let mut client_builder = reqwest::Client::builder()
-                .timeout(req.timeout)
-                .user_agent(USER_AGENT)
-                .redirect(reqwest::redirect::Policy::none());
-            if let Some((hostname, validated_ip)) = dns_pinning {
-                client_builder =
-                    client_builder.resolve(&hostname, SocketAddr::new(validated_ip, 0));
-            }
-            let client = client_builder.build().map_err(|e| {
-                WebError::new(
-                    WebErrorKind::Transport,
-                    format!("failed to build HTTP client: {e}"),
-                )
-            })?;
-
-            let resp = client
-                .get(current_url.clone())
-                .header(
-                    "Accept",
-                    "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
-                )
-                .header("Accept-Language", "en-US,en;q=0.5")
-                .send()
-                .await
-                .map_err(|e| reqwest_web_error("request failed", &e))?;
-
-            if !resp.status().is_redirection() || redirects_followed >= req.max_redirects {
-                return fetch_outcome_from(resp, req.max_bytes).await;
-            }
-
-            let Some(location) = resp
-                .headers()
-                .get(reqwest::header::LOCATION)
-                .and_then(|value| value.to_str().ok())
-            else {
-                return fetch_outcome_from(resp, req.max_bytes).await;
-            };
-
-            current_url = resp.url().join(location).map_err(|e| {
-                WebError::new(
-                    WebErrorKind::Transport,
-                    format!("invalid redirect location: {e}"),
-                )
-            })?;
-            redirects_followed += 1;
-        }
+        let resp = follow_redirects(req, |pin, url| send_hop(pin, url, req.timeout)).await?;
+        fetch_outcome_from(resp, req.max_bytes).await
     }
 
     // === API-backed search providers ======================================
 
     /// Search via Tavily AI Search API (<https://tavily.com>).
     async fn run_tavily_search(&self, req: &SearchRequest) -> Result<SearchOutcome, WebError> {
-        check_policy(req.policy.as_ref(), "api.tavily.com", req.tool)?;
+        check_policy(req.policy.as_ref(), "api.tavily.com", req.tool).await?;
         let api_key = self.api_key.as_deref().ok_or_else(|| {
             WebError::new(
                 WebErrorKind::Config,
@@ -288,7 +239,7 @@ impl HttpWebService {
 
     /// Search via Bocha AI Search API (<https://bochaai.com>).
     async fn run_bocha_search(&self, req: &SearchRequest) -> Result<SearchOutcome, WebError> {
-        check_policy(req.policy.as_ref(), "api.bochaai.com", req.tool)?;
+        check_policy(req.policy.as_ref(), "api.bochaai.com", req.tool).await?;
         let api_key = self.api_key.as_deref().ok_or_else(|| {
             WebError::new(
                 WebErrorKind::Config,
@@ -359,7 +310,7 @@ impl HttpWebService {
     /// key across every install exhausted its quota collectively and shipped
     /// an implicit credential in the binary.
     async fn run_metaso_search(&self, req: &SearchRequest) -> Result<SearchOutcome, WebError> {
-        check_policy(req.policy.as_ref(), "metaso.cn", req.tool)?;
+        check_policy(req.policy.as_ref(), "metaso.cn", req.tool).await?;
         let env_key = std::env::var("METASO_API_KEY").ok();
         let api_key = self
             .api_key
@@ -440,7 +391,7 @@ impl HttpWebService {
 
     /// Search via Baidu AI Search API (<https://qianfan.baidubce.com>).
     async fn run_baidu_search(&self, req: &SearchRequest) -> Result<SearchOutcome, WebError> {
-        check_policy(req.policy.as_ref(), "qianfan.baidubce.com", req.tool)?;
+        check_policy(req.policy.as_ref(), "qianfan.baidubce.com", req.tool).await?;
         let env_key = std::env::var("BAIDU_SEARCH_API_KEY").ok();
         let api_key = self
             .api_key
@@ -513,7 +464,7 @@ impl HttpWebService {
     /// `connect_timeout` of 15 s lets DNS/TLS failures surface quickly.
     /// Transient transport errors are retried twice with exponential backoff.
     async fn run_volcengine_search(&self, req: &SearchRequest) -> Result<SearchOutcome, WebError> {
-        check_policy(req.policy.as_ref(), "ark.cn-beijing.volces.com", req.tool)?;
+        check_policy(req.policy.as_ref(), "ark.cn-beijing.volces.com", req.tool).await?;
         let volc_key = std::env::var("VOLCENGINE_API_KEY").ok();
         let volc_ark_key = std::env::var("VOLCENGINE_ARK_API_KEY").ok();
         let ark_key = std::env::var("ARK_API_KEY").ok();
@@ -651,7 +602,7 @@ impl HttpWebService {
         })?;
 
         let host = host_from_url(native.base_url.trim()).unwrap_or_default();
-        check_policy(req.policy.as_ref(), &host, req.tool)?;
+        check_policy(req.policy.as_ref(), &host, req.tool).await?;
 
         let endpoint = messages_endpoint(&native.base_url);
         let client = search_client(
@@ -744,7 +695,7 @@ impl HttpWebService {
         let mut bing_was_empty = false;
 
         if self.provider == SearchProvider::Bing {
-            check_policy(req.policy.as_ref(), BING_HOST, req.tool)?;
+            check_policy(req.policy.as_ref(), BING_HOST, req.tool).await?;
             let results = run_bing_search(&client, &req.query, req.max_results).await?;
             if !results.is_empty() {
                 return Ok(SearchOutcome {
@@ -757,7 +708,23 @@ impl HttpWebService {
             bing_was_empty = true;
         }
 
-        check_policy(req.policy.as_ref(), DUCKDUCKGO_HOST, req.tool)?;
+        // For the Bing provider DuckDuckGo is the fallback host: a deny
+        // on it degrades to a warning, as documented, instead of failing a
+        // search Bing already answered (with nothing).
+        if self.provider == SearchProvider::Bing {
+            if let Err(policy_err) =
+                check_policy(req.policy.as_ref(), DUCKDUCKGO_HOST, req.tool).await
+            {
+                warnings.push(format!("DuckDuckGo fallback skipped: {policy_err}"));
+                return Ok(SearchOutcome {
+                    results: Vec::new(),
+                    source: "bing".to_string(),
+                    warnings,
+                });
+            }
+        } else {
+            check_policy(req.policy.as_ref(), DUCKDUCKGO_HOST, req.tool).await?;
+        }
 
         let encoded = url_encode(&req.query);
         let ddg_url = format!("https://html.duckduckgo.com/html/?q={encoded}");
@@ -791,7 +758,7 @@ impl HttpWebService {
             // Bing is a separate host — a policy deny on it degrades to a
             // warning (DuckDuckGo already answered; often with zero results)
             // instead of failing the whole search.
-            match check_policy(req.policy.as_ref(), BING_HOST, req.tool) {
+            match check_policy(req.policy.as_ref(), BING_HOST, req.tool).await {
                 Err(policy_err) => {
                     warnings.push(format!("Bing fallback skipped: {policy_err}"));
                 }
@@ -840,19 +807,45 @@ impl HttpWebService {
 /// Returns `Ok(())` if the policy allows the call. Falls through silently
 /// when no policy is attached (back-compat). A `Prompt` decision passes —
 /// the inline approval gate at tool-dispatch time owns the ask (P1-5).
-fn check_policy(
+async fn check_policy(
     decider: Option<&NetworkPolicyDecider>,
     host: &str,
     tool: &str,
 ) -> Result<(), WebError> {
-    let Some(decider) = decider else {
+    check_policy_for_hop(decider, host, tool, false).await
+}
+
+/// [`check_policy`] with the hop made explicit. `redirect_hop` marks a host
+/// the dispatch gate never saw — a redirect target is known only at execute
+/// time — so a `Prompt` there has no owner and fails closed, naming the
+/// target; a direct `fetch_url` on that URL goes through the gate.
+///
+/// The evaluation appends to the network audit log — a file write — so it
+/// runs on the blocking pool, never on the caller's runtime thread. If it
+/// cannot run at all, the call is refused.
+async fn check_policy_for_hop(
+    decider: Option<&NetworkPolicyDecider>,
+    host: &str,
+    tool: &str,
+    redirect_hop: bool,
+) -> Result<(), WebError> {
+    let Some(decider) = decider.cloned() else {
         return Ok(());
     };
-    match decider.evaluate(host, tool) {
+    let (host, tool) = (host.to_string(), tool.to_string());
+    let (host_for_check, tool_for_check) = (host.clone(), tool.clone());
+    let decision =
+        tokio::task::spawn_blocking(move || decider.evaluate(&host_for_check, &tool_for_check))
+            .await;
+    match decision.unwrap_or(Decision::Deny) {
         Decision::Allow => Ok(()),
         Decision::Deny => Err(WebError::new(
             WebErrorKind::PolicyDenied,
             format!("network call to '{host}' blocked by network policy"),
+        )),
+        Decision::Prompt if redirect_hop => Err(WebError::new(
+            WebErrorKind::PolicyDenied,
+            format!("redirect to '{host}' needs network approval; fetch that URL directly"),
         )),
         Decision::Prompt => Ok(()),
     }
@@ -962,6 +955,110 @@ async fn fetch_outcome_from(
     })
 }
 
+/// What the redirect loop reads from one hop's answer, so a test can supply
+/// the answers without a network.
+trait HopAnswer {
+    fn status(&self) -> reqwest::StatusCode;
+    /// The `Location` header, when it carries a readable one.
+    fn location(&self) -> Option<&str>;
+    /// The URL that answered: a relative `Location` resolves against it.
+    fn url(&self) -> &reqwest::Url;
+}
+
+impl HopAnswer for reqwest::Response {
+    fn status(&self) -> reqwest::StatusCode {
+        reqwest::Response::status(self)
+    }
+
+    fn location(&self) -> Option<&str> {
+        self.headers()
+            .get(reqwest::header::LOCATION)
+            .and_then(|value| value.to_str().ok())
+    }
+
+    fn url(&self) -> &reqwest::Url {
+        reqwest::Response::url(self)
+    }
+}
+
+/// The redirect loop behind `do_fetch`, with the request as a parameter so
+/// a test can drive it without a network. Every hop is validated — network
+/// policy, then the SSRF checks with DNS pinning — BEFORE `send` is offered
+/// it, and `send` receives the pin to connect to: a redirect to a denied or
+/// restricted target is refused without a connection. The first hop's host
+/// is what the dispatch gate asked about; every later one is a redirect
+/// target it never saw, so a `Prompt` there fails closed.
+async fn follow_redirects<A, F, Fut>(req: &FetchRequest, mut send: F) -> Result<A, WebError>
+where
+    A: HopAnswer,
+    F: FnMut(Option<(String, IpAddr)>, reqwest::Url) -> Fut,
+    Fut: std::future::Future<Output = Result<A, WebError>>,
+{
+    let mut current_url = reqwest::Url::parse(req.url.trim())
+        .map_err(|e| WebError::new(WebErrorKind::InvalidUrl, format!("invalid URL: {e}")))?;
+    let mut redirects_followed = 0usize;
+
+    loop {
+        // Per-hop validation: network policy, then SSRF checks with DNS
+        // pinning (a denied host must not be reachable by redirect from
+        // an allowed one).
+        // The first hop's host is what the dispatch gate asked about;
+        // every later one is a redirect target it never saw.
+        let dns_pinning = validate_fetch_target(&current_url, req, redirects_followed > 0).await?;
+
+        let resp = send(dns_pinning, current_url.clone()).await?;
+
+        if !resp.status().is_redirection() || redirects_followed >= req.max_redirects {
+            return Ok(resp);
+        }
+
+        let Some(location) = resp.location() else {
+            return Ok(resp);
+        };
+
+        current_url = resp.url().join(location).map_err(|e| {
+            WebError::new(
+                WebErrorKind::Transport,
+                format!("invalid redirect location: {e}"),
+            )
+        })?;
+        redirects_followed += 1;
+    }
+}
+
+/// One request of the redirect loop, on a hop it already validated. The
+/// client is built per request and pins DNS to `pin` when the validation
+/// resolved one; redirects are left to the loop.
+async fn send_hop(
+    pin: Option<(String, IpAddr)>,
+    url: reqwest::Url,
+    timeout: Duration,
+) -> Result<reqwest::Response, WebError> {
+    let mut client_builder = reqwest::Client::builder()
+        .timeout(timeout)
+        .user_agent(USER_AGENT)
+        .redirect(reqwest::redirect::Policy::none());
+    if let Some((hostname, validated_ip)) = pin {
+        client_builder = client_builder.resolve(&hostname, SocketAddr::new(validated_ip, 0));
+    }
+    let client = client_builder.build().map_err(|e| {
+        WebError::new(
+            WebErrorKind::Transport,
+            format!("failed to build HTTP client: {e}"),
+        )
+    })?;
+    client
+        .get(url)
+        .header(
+            "Accept",
+            "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+        )
+        .header("Accept-Language", "en-US,en;q=0.5")
+        .send()
+        .await
+        .map_err(|e| reqwest_web_error("request failed", &e))
+}
+
 // === Fetch target validation (SSRF + DNS pinning) ==========================
 
 /// Check if an IP address is loopback, private, link-local, cloud-metadata,
@@ -1010,6 +1107,7 @@ fn is_restricted_ip(ip: &IpAddr) -> bool {
 async fn validate_fetch_target(
     url: &reqwest::Url,
     req: &FetchRequest,
+    redirect_hop: bool,
 ) -> Result<Option<(String, IpAddr)>, WebError> {
     if url.scheme() != "http" && url.scheme() != "https" {
         return Err(WebError::new(
@@ -1023,7 +1121,7 @@ async fn validate_fetch_target(
         .map(str::to_ascii_lowercase)
         .ok_or_else(|| WebError::new(WebErrorKind::InvalidUrl, "URL must include a host"))?;
 
-    check_policy(req.policy.as_ref(), &host, req.tool)?;
+    check_policy_for_hop(req.policy.as_ref(), &host, req.tool, redirect_hop).await?;
 
     // SSRF protection: reject loopback names and private/link-local/loopback
     // IPs. Prevents LLM-prompted requests to cloud metadata
@@ -1065,7 +1163,7 @@ async fn validate_fetch_target(
         })?;
     let mut first_valid: Option<IpAddr> = None;
     for addr in addrs {
-        validate_dns_resolved_ip(&host, &addr.ip(), req.policy.as_ref(), req.tool)?;
+        validate_dns_resolved_ip(&host, &addr.ip(), req.policy.as_ref(), req.tool).await?;
         if first_valid.is_none() {
             first_valid = Some(addr.ip());
         }
@@ -1080,7 +1178,8 @@ async fn validate_fetch_target(
     Ok(Some((host, first_valid)))
 }
 
-fn validate_dns_resolved_ip(
+/// The audit record is a file write: it is appended on the blocking pool.
+async fn validate_dns_resolved_ip(
     host: &str,
     ip: &IpAddr,
     decider: Option<&NetworkPolicyDecider>,
@@ -1099,7 +1198,11 @@ fn validate_dns_resolved_ip(
     if let Some(decider) = decider
         && (decider.is_trusted_fakeip_addr(ip) || decider.trusts_proxy_fakeip_host(host))
     {
-        decider.record_trusted_proxy_fakeip_allow(host, tool);
+        let (decider, host, tool) = (decider.clone(), host.to_string(), tool.to_string());
+        let _ = tokio::task::spawn_blocking(move || {
+            decider.record_trusted_proxy_fakeip_allow(&host, &tool)
+        })
+        .await;
         return Ok(());
     }
 
@@ -1335,8 +1438,11 @@ fn extract_json_block(text: &str) -> Option<&str> {
             return Some(inner[..end].trim());
         }
     }
+    // `end > start`: model text can carry a `}` ahead of its first `{`
+    // (`"} was opened as {"`), and that slice used to panic.
     if let Some(start) = text.find('{')
         && let Some(end) = text.rfind('}')
+        && end > start
     {
         return Some(&text[start..=end]);
     }
@@ -1951,9 +2057,15 @@ mod tests {
                 "html.duckduckgo.com".to_string()
             ]
         );
+        // DuckDuckGo (the default provider) falls through to Bing, so a
+        // policy that allows DuckDuckGo and prompts for the rest must still
+        // prompt — the fallback request used to skip the gate entirely.
         assert_eq!(
             hosts_for(SearchProvider::DuckDuckGo),
-            vec!["html.duckduckgo.com".to_string()]
+            vec![
+                "html.duckduckgo.com".to_string(),
+                "www.bing.com".to_string()
+            ]
         );
     }
 
@@ -2127,16 +2239,18 @@ mod tests {
         assert!(err.to_string().contains("blocked by network policy"));
     }
 
-    #[test]
-    fn fetch_policy_prompt_passes_after_gate_semantics() {
+    #[tokio::test]
+    async fn fetch_policy_prompt_passes_after_gate_semantics() {
         // P1-5: a Prompt decision must not fail at execute time — the inline
         // approval gate owns the ask before the service ever runs. Deny
         // still hard-fails inside the service.
         let prompt = prompt_decider(&[], &[]);
         check_policy(Some(&prompt), "unlisted.example.com", "fetch_url")
+            .await
             .expect("Prompt must not fail at execute time");
         let denied = prompt_decider(&[], &["evil.example.com"]);
         let err = check_policy(Some(&denied), "evil.example.com", "fetch_url")
+            .await
             .expect_err("Deny must hard-fail");
         assert_eq!(err.kind(), WebErrorKind::PolicyDenied);
     }
@@ -2203,10 +2317,11 @@ mod tests {
         assert!(!is_restricted_ip(&"2606:4700::1".parse().unwrap()));
     }
 
-    #[test]
-    fn restricted_dns_result_is_denied_without_proxy_opt_in() {
+    #[tokio::test]
+    async fn restricted_dns_result_is_denied_without_proxy_opt_in() {
         let ip = "198.18.0.1".parse().unwrap();
         let err = validate_dns_resolved_ip("github.com", &ip, None, "fetch_url")
+            .await
             .expect_err("fake-IP DNS result must be denied by default");
         assert_eq!(err.kind(), WebErrorKind::PolicyDenied);
         assert!(
@@ -2215,8 +2330,8 @@ mod tests {
         );
     }
 
-    #[test]
-    fn proxy_opt_in_allows_restricted_dns_for_matching_host() {
+    #[tokio::test]
+    async fn proxy_opt_in_allows_restricted_dns_for_matching_host() {
         let policy = codesmith_agent_runtime::network_policy::NetworkPolicy {
             default: Decision::Allow.into(),
             allow: Vec::new(),
@@ -2227,11 +2342,12 @@ mod tests {
         let decider = NetworkPolicyDecider::new(policy, None);
         let ip = "198.18.0.1".parse().unwrap();
         validate_dns_resolved_ip("github.com", &ip, Some(&decider), "fetch_url")
+            .await
             .expect("proxy opt-in should allow fake-IP DNS for matching host");
     }
 
-    #[test]
-    fn proxy_opt_in_does_not_allow_unlisted_host() {
+    #[tokio::test]
+    async fn proxy_opt_in_does_not_allow_unlisted_host() {
         let policy = codesmith_agent_runtime::network_policy::NetworkPolicy {
             default: Decision::Allow.into(),
             allow: Vec::new(),
@@ -2242,6 +2358,7 @@ mod tests {
         let decider = NetworkPolicyDecider::new(policy, None);
         let ip = "198.18.0.1".parse().unwrap();
         let err = validate_dns_resolved_ip("example.com", &ip, Some(&decider), "fetch_url")
+            .await
             .expect_err("proxy opt-in must be scoped to configured hosts");
         assert_eq!(err.kind(), WebErrorKind::PolicyDenied);
     }
@@ -2270,8 +2387,8 @@ mod tests {
         );
     }
 
-    #[test]
-    fn proxy_dns_allow_is_audited() {
+    #[tokio::test]
+    async fn proxy_dns_allow_is_audited() {
         use codesmith_agent_runtime::network_policy::NetworkAuditor;
         use tempfile::tempdir;
 
@@ -2288,6 +2405,7 @@ mod tests {
         let ip = "198.18.0.1".parse().unwrap();
 
         validate_dns_resolved_ip("github.com", &ip, Some(&decider), "fetch_url")
+            .await
             .expect("proxy DNS allow");
 
         let body = std::fs::read_to_string(dir.path().join("audit.log")).expect("audit log");
@@ -2295,22 +2413,163 @@ mod tests {
         assert!(body.contains("TrustedProxyFakeIp-Allow"));
     }
 
+    /// One scripted answer for the redirect loop: the status, the
+    /// `Location` it carries and the URL the loop offered it on.
+    #[derive(Debug)]
+    struct Answer {
+        status: reqwest::StatusCode,
+        location: Option<String>,
+        url: reqwest::Url,
+    }
+
+    impl HopAnswer for Answer {
+        fn status(&self) -> reqwest::StatusCode {
+            self.status
+        }
+
+        fn location(&self) -> Option<&str> {
+            self.location.as_deref()
+        }
+
+        fn url(&self) -> &reqwest::Url {
+            &self.url
+        }
+    }
+
+    /// `follow_redirects` over a script of `(status, Location)` answers, one
+    /// per hop and in order — no listener and no DNS. A hop with no answer
+    /// left gets a plain 200, so an unexpected hop shows in the returned
+    /// `offered` list and nowhere else.
+    async fn fetch_over(
+        req: &FetchRequest,
+        script: &[(u16, Option<&str>)],
+    ) -> (Result<Answer, WebError>, Vec<String>) {
+        let mut next = 0usize;
+        let mut offered = Vec::new();
+        let result = follow_redirects(req, |_, url| {
+            offered.push(url.to_string());
+            let answer = match script.get(next) {
+                Some(&(status, location)) => Answer {
+                    status: reqwest::StatusCode::from_u16(status).expect("a valid status"),
+                    location: location.map(str::to_string),
+                    url,
+                },
+                None => Answer {
+                    status: reqwest::StatusCode::OK,
+                    location: None,
+                    url,
+                },
+            };
+            next += 1;
+            std::future::ready(Ok(answer))
+        })
+        .await;
+        (result, offered)
+    }
+
+    /// The redirect loop re-validates every hop before any connection: a
+    /// redirect `Location` to a policy-denied host is refused with a
+    /// `PolicyDenied` naming it, and the transport is never offered it.
     #[tokio::test]
     async fn redirect_hop_policy_is_rechecked_before_connecting() {
-        // The redirect loop re-validates every hop before any connection:
-        // a redirect Location to a policy-denied host must produce a
-        // PolicyDenied error naming that host, without a DNS lookup or
-        // connection attempt (offline-safe: no listener is involved).
-        let url = reqwest::Url::parse("https://denied.example/landing").unwrap();
-        let req = FetchRequest::new(url.as_str())
-            .with_policy(Some(prompt_decider(&[], &["denied.example"])))
+        // A public IP literal passes the first hop with no DNS lookup, so
+        // the loop is driven without a network.
+        let req = FetchRequest::new("http://93.184.216.34/landing")
+            .with_policy(Some(prompt_decider(
+                &["93.184.216.34", "1.1.1.1"],
+                &["denied.example"],
+            )))
+            .with_max_redirects(3)
             .for_tool("web_run");
-        let err = HttpWebService::default()
-            .fetch(req)
-            .await
-            .expect_err("redirect target on the deny list must be blocked");
+
+        let (refused, offered) = fetch_over(&req, &[(302, Some("https://denied.example/x"))]).await;
+        let err = refused.expect_err("a redirect target on the deny list must be blocked");
         assert_eq!(err.kind(), WebErrorKind::PolicyDenied);
-        assert!(err.to_string().contains("denied.example"));
+        assert!(err.to_string().contains("denied.example"), "{err}");
+        assert_eq!(
+            offered,
+            ["http://93.184.216.34/landing"],
+            "the denied target must never be offered to the transport"
+        );
+
+        // Positive control: the same first hop redirecting to allowed hosts
+        // is followed to the end — a relative `Location`, then another host.
+        let (followed, offered) = fetch_over(
+            &req,
+            &[
+                (302, Some("/next")),
+                (302, Some("http://1.1.1.1/page")),
+                (200, None),
+            ],
+        )
+        .await;
+        assert_eq!(
+            followed.expect("an allowed redirect is followed").status,
+            reqwest::StatusCode::OK
+        );
+        assert_eq!(
+            offered,
+            [
+                "http://93.184.216.34/landing",
+                "http://93.184.216.34/next",
+                "http://1.1.1.1/page",
+            ]
+        );
+    }
+
+    /// The SSRF block holds on a redirect hop too: an allowed page that
+    /// answers with a `Location` on a metadata or loopback address is
+    /// refused there, before the transport is offered it.
+    #[tokio::test]
+    async fn redirect_to_a_restricted_address_is_refused_before_connecting() {
+        let req = FetchRequest::new("http://93.184.216.34/landing").with_max_redirects(3);
+        for (target, restricted) in [
+            ("http://169.254.169.254/latest/meta-data", "169.254.169.254"),
+            ("http://127.0.0.1:8080/admin", "127.0.0.1"),
+        ] {
+            let (refused, offered) = fetch_over(&req, &[(302, Some(target))]).await;
+            let err = refused.expect_err("a redirect to a restricted address must be refused");
+            assert_eq!(err.kind(), WebErrorKind::PolicyDenied, "{target}");
+            assert!(
+                err.to_string()
+                    .contains(&format!("IP {restricted} is a restricted address")),
+                "{target}: {err}"
+            );
+            assert_eq!(
+                offered,
+                ["http://93.184.216.34/landing"],
+                "{target}: the restricted target was offered to the transport"
+            );
+        }
+    }
+
+    /// The dispatch gate only ever sees the URL in the tool input. A
+    /// redirect target it never approved has no owner for a `Prompt`, so a
+    /// later hop fails closed and names the target — the request used to go
+    /// out unasked. The check runs before any DNS lookup or connection.
+    #[tokio::test]
+    async fn redirect_hop_with_a_prompt_decision_fails_closed() {
+        // The first hop is allow-listed, so only the hop flag can refuse the
+        // second: on a first hop a `Prompt` passes — the approval gate owns
+        // the ask.
+        let req = FetchRequest::new("http://93.184.216.34/landing")
+            .with_policy(Some(prompt_decider(&["93.184.216.34"], &[])))
+            .with_max_redirects(3)
+            .for_tool("fetch_url");
+        let (refused, offered) =
+            fetch_over(&req, &[(302, Some("https://unlisted.example/landing"))]).await;
+        let err = refused.expect_err("a redirect to an unapproved host is refused");
+        assert_eq!(err.kind(), WebErrorKind::PolicyDenied);
+        let message = err.to_string();
+        assert!(
+            message.contains("unlisted.example") && message.contains("fetch that URL directly"),
+            "{message}"
+        );
+        assert_eq!(
+            offered,
+            ["http://93.184.216.34/landing"],
+            "the unapproved target was offered to the transport"
+        );
     }
 
     // === SERP parsing (ported from the pre-seam web_search tool) ==========
@@ -2819,6 +3078,8 @@ mod tests {
         // An unterminated fence falls through to the brace scan.
         assert_eq!(extract_json_block("```json {\"a\":1}"), Some("{\"a\":1}"));
         assert_eq!(extract_json_block("no json here"), None);
+        // A `}` ahead of the first `{` used to panic on the slice.
+        assert_eq!(extract_json_block("} then {"), None);
     }
 
     #[test]
@@ -2872,14 +3133,16 @@ mod tests {
         );
     }
 
-    #[test]
-    fn prompt_decider_copies_both_lists() {
+    #[tokio::test]
+    async fn prompt_decider_copies_both_lists() {
         // Non-empty allow and deny lists exercise the list-copy closures;
         // the decider must then answer for both sides.
         let decider = prompt_decider(&["allowed.example"], &["denied.example"]);
         check_policy(Some(&decider), "allowed.example", "fetch_url")
+            .await
             .expect("allow-listed host passes");
         let err = check_policy(Some(&decider), "denied.example", "fetch_url")
+            .await
             .expect_err("deny-listed host fails");
         assert_eq!(err.kind(), WebErrorKind::PolicyDenied);
     }
@@ -3142,13 +3405,23 @@ mod tests {
         );
     }
 
+    // The env lock is held across the request because the client is built
+    // after the first await; every other holder takes it only briefly, so
+    // this cannot deadlock.
     #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
     async fn provider_native_connection_failure_is_a_transport_error() {
-        // Grab a loopback port then close it: the connect is refused.
-        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind loopback");
-        let port = listener.local_addr().expect("local addr").port();
-        drop(listener);
-        let err = native_service(format!("http://127.0.0.1:{port}"))
+        // Port 1 takes privilege to bind, so nothing listens on it and the
+        // connect is refused. Loopback is opted out of proxying for the
+        // duration: hyper-util reads the macOS system proxy without its
+        // exception list, so on a machine with a local proxy configured the
+        // request to 127.0.0.1 was forwarded there and answered 502. (The
+        // proxy map itself is cached per process by reqwest; `NO_PROXY` is
+        // read on every client build, so setting it here is enough.)
+        let _env_lock = codesmith_agent_runtime::test_support::lock_test_env();
+        let _no_proxy =
+            codesmith_agent_runtime::test_support::EnvVarGuard::set("NO_PROXY", "127.0.0.1");
+        let err = native_service("http://127.0.0.1:1".to_string())
             .search(SearchRequest::new("q"))
             .await
             .expect_err("connection refused must fail");

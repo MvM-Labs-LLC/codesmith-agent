@@ -31,12 +31,20 @@
 //! OpenAI-compat path compresses `finish_reason` into a crate-private
 //! two-value enum and skips `[DONE]` outright, and the Anthropic path reads
 //! `stop_reason` and then discards the string. The one public signal that
-//! survives is [`StreamedAssistantContent::Final`]: rig only yields it when
-//! the SSE loop closed without error. The mapper therefore treats `Final` as
-//! the termination proof. A stream that ends *without* one — the connection
-//! died silently mid-flight — is surfaced as a retryable `Err` (never a
-//! synthetic `MessageStop`), so the engine's transparent-retry machinery can
+//! survives is [`StreamedAssistantContent::Final`]: rig yields it whenever the
+//! SSE loop ended without an `Err` — after a `finish_reason`, and also when
+//! the HTTP body simply ends. The mapper therefore treats `Final` as the
+//! termination proof. A stream that ends *without* one — rig's provider layer
+//! surfaced an error on the way out — is surfaced as a retryable `Err` (never
+//! a synthetic `MessageStop`), so the engine's transparent-retry machinery can
 //! re-send zero-content rounds and surface partial ones as `Partial`.
+//!
+//! Known limitation: `Final` proves the body ended cleanly, not that the
+//! provider finished the message. A gateway that ends a 200 response before
+//! any `finish_reason` / `[DONE]` still yields `Final`, and that truncated
+//! output is closed out as an ordinary `end_turn` turn. This layer cannot
+//! tell the two apart — rig discards the finish evidence; only
+//! `H2FallbackClient::send_streaming` still sees the raw SSE bytes.
 //!
 //! `stop_reason` on the terminal `MessageDelta` is derived from what CAN be
 //! proven at this layer (see [`super::convert::derive_stop_reason`]): billed
@@ -126,8 +134,8 @@ where
                     }
                     // P0-3 — the stream ended with no termination proof: rig
                     // never yielded its Final payload, which on both provider
-                    // paths only happens when the SSE loop did NOT close
-                    // cleanly. This is an interrupted connection, not a
+                    // paths means the SSE loop ended with an error. This is
+                    // an interrupted connection, not a
                     // completion: surface a retryable error (the wording keeps
                     // the engine's text classifier on the Network category)
                     // instead of forging MessageDelta/MessageStop. The engine
@@ -346,10 +354,11 @@ where
     /// - current delta block, already started → its fragments delivered the
     ///   same payload (rig assembles the complete call from those exact
     ///   fragments); close it;
-    /// - closed delta block that never received argument deltas → back-fill
-    ///   the authoritative arguments as a synthetic `InputJsonDelta` on the
-    ///   closed block's index (the engine keeps the build alive after
-    ///   `ContentBlockStop` and prefers `input_buf` at finalize time);
+    /// - closed delta block that never received argument deltas (or one
+    ///   re-opened mid-stream) → re-issue the Start with the authoritative
+    ///   name+input on the closed block's index, followed by a new Stop: this
+    ///   carries the Stop-time announce and early dispatch, which the retired
+    ///   synthetic `InputJsonDelta` back-fill did not;
     /// - no delta block for this id → open a fresh block carrying the
     ///   complete payload (Start + immediate Stop).
     fn open_complete_tool_use(&mut self, id: String, name: String, input: serde_json::Value) {
@@ -919,9 +928,10 @@ mod tests {
     }
 
     /// P0-3 — a stream that ends without rig's `Final` payload carries no
-    /// termination proof (the connection may have died silently). The mapper
-    /// must surface a retryable error, never a synthetic MessageStop or a
-    /// forged end_turn.
+    /// termination proof (in practice rig's provider layer ended it with an
+    /// error; the synthetic stream here models the missing proof itself).
+    /// The mapper must surface a retryable error, never a synthetic
+    /// MessageStop or a forged end_turn.
     #[tokio::test]
     async fn stream_end_without_final_is_an_error_not_a_completion() {
         let resp = raw_stream(vec![
@@ -1061,10 +1071,11 @@ mod tests {
     }
 
     /// A delta block closed while still deferred (Name(A), Name(B), …) that
-    /// never received argument deltas gets its authoritative arguments
-    /// back-filled via a synthetic InputJsonDelta on its (already stopped)
-    /// block index — the engine keeps the build alive after
-    /// ContentBlockStop and prefers `input_buf` at finalize time.
+    /// never received argument deltas gets the trailing complete ToolCall
+    /// re-issued as an authoritative `ContentBlockStart` (full name + input)
+    /// on the same index, followed by a new `ContentBlockStop`. No synthetic
+    /// post-Stop `InputJsonDelta` is emitted — that reached final assembly
+    /// only, not the Stop-time announce/early-dispatch.
     #[tokio::test]
     async fn closed_unstarted_block_gets_backfilled_input() {
         let resp = raw_stream(vec![
@@ -1109,6 +1120,33 @@ mod tests {
         assert_eq!(
             authoritative.expect("call_a authoritative Start re-issued on index 0"),
             serde_json::json!({"p": 7})
+        );
+        // The re-issue is a Start followed by a NEW Stop on the same index
+        // (that Stop is what finalizes the rebuilt block), and the Start
+        // alone carries the arguments: no InputJsonDelta for index 0.
+        let block_events: Vec<(&str, u32)> = events
+            .iter()
+            .filter_map(|ev| match ev {
+                StreamEvent::ContentBlockStart { index, .. } => Some(("start", *index)),
+                StreamEvent::ContentBlockDelta {
+                    index,
+                    delta: Delta::InputJsonDelta { .. },
+                } => Some(("input_json", *index)),
+                StreamEvent::ContentBlockStop { index } => Some(("stop", *index)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            block_events,
+            [
+                ("start", 0),
+                ("stop", 0),
+                ("start", 1),
+                ("input_json", 1),
+                ("start", 0),
+                ("stop", 0),
+                ("stop", 1),
+            ]
         );
     }
 }

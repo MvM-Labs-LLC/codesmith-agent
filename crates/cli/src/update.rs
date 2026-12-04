@@ -155,9 +155,7 @@ fn run_update_impl(beta: bool, check_only: bool, proxy_arg: Option<String>) -> R
             })?;
 
         {
-            let expected = checksum_manifest
-                .get(&asset.name)
-                .with_context(|| format!("checksum manifest is missing {}", asset.name))?;
+            let expected = expected_sha256_from_manifest(&checksum_manifest, &asset.name)?;
             let actual = sha256_hex(&bytes);
             if !actual.eq_ignore_ascii_case(expected) {
                 bail!(
@@ -322,12 +320,16 @@ fn parse_checksum_manifest(text: &str) -> Result<HashMap<String, String>> {
     Ok(checksums)
 }
 
-#[cfg(test)]
-fn expected_sha256_from_manifest(text: &str, asset_name: &str) -> Result<String> {
-    let checksums = parse_checksum_manifest(text)?;
+/// The manifest's SHA256 for one asset — `Err` when the manifest does not
+/// list it. Takes the parsed manifest: a malformed one is refused once, by
+/// `parse_checksum_manifest`, before any asset downloads.
+fn expected_sha256_from_manifest<'a>(
+    checksums: &'a HashMap<String, String>,
+    asset_name: &str,
+) -> Result<&'a str> {
     checksums
         .get(asset_name)
-        .cloned()
+        .map(String::as_str)
         .with_context(|| format!("checksum manifest is missing {asset_name}"))
 }
 
@@ -441,16 +443,38 @@ fn fetch_release_json(url: &str, description: &str, proxy: Option<&Proxy>) -> Re
         .text()
         .with_context(|| format!("failed to read {description} response body from {url}"))?;
     if !status.is_success() {
-        bail!("failed to fetch {description} from {url}: HTTP {status}\n{body}");
+        bail!(
+            "{}",
+            release_fetch_error_message(url, description, status, &body)
+        );
     }
     Ok(body)
 }
 
+/// How much of a response body an error message echoes: a proxy's HTML
+/// error or consent page can be megabytes (the `release` crate's
+/// `release_response_body` bounds its snippet the same way).
+const ERROR_BODY_EXCERPT_CHARS: usize = 512;
+
+fn release_fetch_error_message(
+    url: &str,
+    description: &str,
+    status: reqwest::StatusCode,
+    body: &str,
+) -> String {
+    let excerpt: String = body.chars().take(ERROR_BODY_EXCERPT_CHARS).collect();
+    format!("failed to fetch {description} from {url}: HTTP {status}\n{excerpt}")
+}
+
+fn release_parse_error_message(what: &str, body: &str) -> String {
+    let excerpt: String = body.chars().take(ERROR_BODY_EXCERPT_CHARS).collect();
+    format!("failed to parse {what} from GitHub API. Response: {excerpt}")
+}
+
 fn fetch_latest_release_from_url(url: &str, proxy: Option<&Proxy>) -> Result<Release> {
     let body = fetch_release_json(url, "release info", proxy)?;
-    let release: Release = serde_json::from_str(&body).with_context(|| {
-        format!("failed to parse release JSON from GitHub API. Response: {body}")
-    })?;
+    let release: Release = serde_json::from_str(&body)
+        .with_context(|| release_parse_error_message("release JSON", &body))?;
 
     Ok(release)
 }
@@ -459,9 +483,8 @@ fn fetch_latest_beta_release_from_url(url: &str, proxy: Option<&Proxy>) -> Resul
     let body = fetch_release_json(url, "release list", proxy)?;
     // GitHub caps this endpoint at 100 releases per page. CodeSmith uses the
     // first page as the latest-beta search window, matching GitHub's ordering.
-    let releases: Vec<Release> = serde_json::from_str(&body).with_context(|| {
-        format!("failed to parse release list JSON from GitHub API. Response: {body}")
-    })?;
+    let releases: Vec<Release> = serde_json::from_str(&body)
+        .with_context(|| release_parse_error_message("release list JSON", &body))?;
 
     releases
         .into_iter()
@@ -571,6 +594,8 @@ fn replace_binary(target: &Path, new_bytes: &[u8]) -> Result<()> {
 
     #[cfg(windows)]
     {
+        // Backups earlier updates could not remove: removable now.
+        sweep_stale_backups(target);
         let backup = backup_path_for(target);
         if target.exists() {
             std::fs::rename(target, &backup).with_context(|| {
@@ -617,6 +642,37 @@ fn replace_binary(target: &Path, new_bytes: &[u8]) -> Result<()> {
     }
 
     Ok(())
+}
+
+/// Remove the `.old-<pid>` backups earlier updates left beside `target`.
+/// Windows renames a running image out of the way and cannot delete it from
+/// the process it runs, so an update's own backup only becomes removable
+/// later — here, at the next update. A backup another process still runs
+/// from stays (the removal fails and is skipped).
+#[cfg(any(windows, test))]
+fn sweep_stale_backups(target: &Path) -> usize {
+    let Some(stem) = target.file_stem().and_then(|stem| stem.to_str()) else {
+        return 0;
+    };
+    let prefix = format!("{stem}.old-");
+    let parent = target
+        .parent()
+        .filter(|path| !path.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let Ok(entries) = std::fs::read_dir(parent) else {
+        return 0;
+    };
+    let mut removed = 0;
+    for entry in entries.flatten() {
+        let is_backup = entry
+            .file_name()
+            .to_str()
+            .is_some_and(|name| name.starts_with(&prefix));
+        if is_backup && std::fs::remove_file(entry.path()).is_ok() {
+            removed += 1;
+        }
+    }
+    removed
 }
 
 #[cfg(windows)]
@@ -792,14 +848,21 @@ E3B0C44298FC1C149AFBF4C8996FB92427AE41E4649B934CA495991B7852B855  *codesmith-win
 
     #[test]
     fn expected_sha256_from_manifest_requires_matching_asset() {
+        // The lookup `run_update_impl` makes for every asset it downloads.
         let manifest =
             "2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824  other-asset\n";
-        let err = expected_sha256_from_manifest(manifest, "codesmith-macos-arm64")
+        let checksums = parse_checksum_manifest(manifest).expect("valid manifest");
+        let err = expected_sha256_from_manifest(&checksums, "codesmith-macos-arm64")
             .expect_err("missing asset should fail");
         assert!(
             err.to_string()
                 .contains("checksum manifest is missing codesmith-macos-arm64"),
             "unexpected error: {err:#}"
+        );
+        // The asset the manifest does list is found, with its parsed hash.
+        assert_eq!(
+            expected_sha256_from_manifest(&checksums, "other-asset").expect("listed asset"),
+            "2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824"
         );
     }
 
@@ -891,6 +954,50 @@ E3B0C44298FC1C149AFBF4C8996FB92427AE41E4649B934CA495991B7852B855  *codesmith-win
         assert!(!codesmith_release::is_beta_tag(&rc_prerelease.tag_name));
         assert!(codesmith_release::is_beta_tag(&beta_tag.tag_name));
         assert!(!codesmith_release::is_beta_tag(&stable.tag_name));
+    }
+
+    /// A proxy's error or consent page can be megabytes: the messages that
+    /// echo a body carry an excerpt, not the page. They used to print all
+    /// of it.
+    #[test]
+    fn error_messages_carry_an_excerpt_of_the_body() {
+        let page = format!("<html>{}", "x".repeat(100_000));
+
+        let fetch = release_fetch_error_message(
+            "http://mirror/release",
+            "release info",
+            reqwest::StatusCode::BAD_GATEWAY,
+            &page,
+        );
+        assert!(fetch.contains("HTTP 502"), "{fetch}");
+        assert!(fetch.len() < 1_200, "{} chars", fetch.len());
+
+        let parse = release_parse_error_message("release JSON", &page);
+        assert!(parse.contains("failed to parse release JSON"), "{parse}");
+        assert!(parse.len() < 1_200, "{} chars", parse.len());
+    }
+
+    /// Every Windows update used to strand one full copy of the previous
+    /// binary: the backup it made could not be deleted, and nothing swept.
+    #[test]
+    fn stale_backup_sweep_removes_only_this_binaries_backups() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let target = dir.path().join("codesmith.exe");
+        std::fs::write(&target, b"current").expect("target");
+        for name in ["codesmith.old-1", "codesmith.old-2-fallback"] {
+            std::fs::write(dir.path().join(name), b"stale").expect(name);
+        }
+        for name in ["other.old-1", "codesmith.exe.old-1", "codesmith-old-1"] {
+            std::fs::write(dir.path().join(name), b"keep").expect(name);
+        }
+
+        assert_eq!(sweep_stale_backups(&target), 2);
+        assert!(!dir.path().join("codesmith.old-1").exists());
+        assert!(!dir.path().join("codesmith.old-2-fallback").exists());
+        for name in ["other.old-1", "codesmith.exe.old-1", "codesmith-old-1"] {
+            assert!(dir.path().join(name).exists(), "{name} must stay");
+        }
+        assert!(target.exists());
     }
 
     fn serve_http_once(

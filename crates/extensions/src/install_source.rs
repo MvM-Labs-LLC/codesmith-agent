@@ -122,11 +122,20 @@ impl SourceSpec {
                 )));
             }
         };
-        // §F5e sub-choice B: kind-dependent @-split. git/crate split
-        // (ref / version on ref_); path/prebuilt take body whole.
+        // §F5e sub-choice B: kind-dependent @-split. crate splits on the
+        // last `@` (version); git only when what precedes it names a
+        // repository path — `git@host:owner/repo` and
+        // `https://user:token@host/owner/repo` carry the `@` inside the URL.
+        // path/prebuilt take body whole.
         let (body, ref_) = match kind {
-            SourceKind::Git | SourceKind::CratesIo => match rest.rsplit_once('@') {
+            SourceKind::CratesIo => match rest.rsplit_once('@') {
                 Some((b, r)) if !r.is_empty() => (b.to_string(), Some(r.to_string())),
+                _ => (rest.to_string(), None),
+            },
+            SourceKind::Git => match rest.rsplit_once('@') {
+                Some((b, r)) if !r.is_empty() && has_path_after_authority(b) => {
+                    (b.to_string(), Some(r.to_string()))
+                }
                 _ => (rest.to_string(), None),
             },
             SourceKind::Path | SourceKind::Prebuilt => (rest.to_string(), None),
@@ -261,11 +270,20 @@ fn copy_dir_recursive(src: &Path, dst: &Path) -> Result<(), ExtensionError> {
     Ok(())
 }
 
+/// Whether a URL body names a repository path after its authority — the
+/// signal that a trailing `@…` is a ref and not userinfo or an scp-style
+/// user. `github.com/foo/bar`, `https://host/owner/repo.git`: yes;
+/// `git` (what `git@github.com:owner/repo` would be cut into),
+/// `https://user:token`: no.
+fn has_path_after_authority(body: &str) -> bool {
+    let after_scheme = body.split_once("://").map_or(body, |(_, rest)| rest);
+    after_scheme.contains('/')
+}
+
 /// Build a fetched source into a cdylib via `cargo build` (§F5c).
-/// `cargo build --release --locked --target-dir <temp>`, then scan
-/// `target/release/` for the platform cdylib (`.<DLL_EXTENSION>`). No JSON
-/// parse (R2: avoids a `serde_json` dep). Robust for single-cdylib crates;
-/// errors on 0 or >1 cdylib (ambiguous).
+/// `cargo build --release --locked --target-dir <dir>` with JSON messages,
+/// then [`pick_built_cdylib`] over what cargo says it produced. Robust for
+/// single-cdylib crates; errors on 0 or >1 cdylib (ambiguous).
 pub struct CargoBuilder {
     target_dir: PathBuf,
 }
@@ -284,6 +302,7 @@ impl ExtensionBuilder for CargoBuilder {
             .arg("build")
             .arg("--release")
             .arg("--locked")
+            .arg("--message-format=json-render-diagnostics")
             .arg("--target-dir")
             .arg(&self.target_dir)
             .current_dir(src_dir)
@@ -296,30 +315,53 @@ impl ExtensionBuilder for CargoBuilder {
             )));
         }
         let release_dir = self.target_dir.join("release");
-        let entries = std::fs::read_dir(&release_dir).map_err(|e| {
-            ExtensionError::Install(format!("read release dir {}: {e}", release_dir.display()))
-        })?;
-        let mut found: Vec<PathBuf> = entries
-            .filter_map(Result::ok)
-            .map(|e| e.path())
-            .filter(|p| {
-                p.is_file()
-                    && p.extension().and_then(|e| e.to_str())
-                        == Some(std::env::consts::DLL_EXTENSION)
-            })
-            .collect();
-        match found.len() {
-            1 => Ok(found.pop().expect("len==1")),
-            0 => Err(ExtensionError::Install(format!(
-                "no cdylib (.{}) produced in {}",
-                std::env::consts::DLL_EXTENSION,
-                release_dir.display()
-            ))),
-            n => Err(ExtensionError::Install(format!(
-                "{n} cdylibs in {} (ambiguous); §F5c supports single-cdylib crates only",
-                release_dir.display()
-            ))),
+        pick_built_cdylib(&String::from_utf8_lossy(&out.stdout), &release_dir)
+    }
+}
+
+/// The cdylib THIS build produced, read from cargo's own
+/// `compiler-artifact` messages. The `release/` directory keeps every dylib
+/// earlier builds left there (the only production caller passes one
+/// permanent target directory), so counting its files blamed the crate for
+/// the leftovers — the second install failed as "ambiguous" — and handed
+/// back a stale dylib when a non-cdylib crate produced none. Zero cdylibs
+/// is an error, more than one is ambiguous.
+fn pick_built_cdylib(cargo_stdout: &str, release_dir: &Path) -> Result<PathBuf, ExtensionError> {
+    let mut found: Vec<PathBuf> = Vec::new();
+    for line in cargo_stdout.lines() {
+        let Ok(message) = serde_json::from_str::<serde_json::Value>(line) else {
+            continue;
+        };
+        if message["reason"].as_str() != Some("compiler-artifact") {
+            continue;
         }
+        let is_cdylib = message["target"]["kind"]
+            .as_array()
+            .is_some_and(|kinds| kinds.iter().any(|kind| kind.as_str() == Some("cdylib")));
+        if !is_cdylib {
+            continue;
+        }
+        found.extend(
+            message["filenames"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(serde_json::Value::as_str)
+                .map(PathBuf::from),
+        );
+    }
+    let dll_extension = std::env::consts::DLL_EXTENSION;
+    found.retain(|path| path.extension().and_then(|ext| ext.to_str()) == Some(dll_extension));
+    match found.len() {
+        1 => Ok(found.pop().expect("len==1")),
+        0 => Err(ExtensionError::Install(format!(
+            "no cdylib (.{dll_extension}) produced in {}",
+            release_dir.display()
+        ))),
+        n => Err(ExtensionError::Install(format!(
+            "{n} cdylibs in {} (ambiguous); §F5c supports single-cdylib crates only",
+            release_dir.display()
+        ))),
     }
 }
 
@@ -612,6 +654,22 @@ impl ExtensionPlacer for Placer {
         std::fs::create_dir_all(&dir)
             .map_err(|e| ExtensionError::Install(format!("mkdir {}: {e}", dir.display())))?;
         let dest = dir.join(crate::discovery::default_dylib_filename(&self.id));
+        // Unlink the previous copy first. Rewriting the same inode replaces
+        // the backing file of a live executable mapping — the old dylib may
+        // be loaded in this or another session until `/extension reload`.
+        // After an unlink the running process keeps its old mapping and the
+        // next load maps the new file. On Windows a mapped DLL cannot be
+        // removed: the install errors there instead of corrupting.
+        match std::fs::remove_file(&dest) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => {
+                return Err(ExtensionError::Install(format!(
+                    "replace {}: {e}",
+                    dest.display()
+                )));
+            }
+        }
         std::fs::copy(artifact, &dest).map_err(|e| {
             ExtensionError::Install(format!("copy dylib to {}: {e}", dest.display()))
         })?;
@@ -777,6 +835,28 @@ mod source_spec_tests {
         assert_eq!(s.ref_.as_deref(), Some("v1.0.0"));
     }
 
+    /// `git@github.com:owner/repo` (GitHub's own SSH form) and a URL with
+    /// userinfo carry the `@` inside the URL: nothing to split off. A ref
+    /// after a full URL still splits.
+    #[test]
+    fn parse_git_does_not_split_an_at_inside_the_url() {
+        for spec in [
+            "git:git@github.com:owner/repo",
+            "git:https://user:token@host/owner/repo.git",
+        ] {
+            let s = SourceSpec::parse(spec).expect(spec);
+            assert_eq!(
+                s.body,
+                spec.strip_prefix("git:").expect("git prefix"),
+                "{spec}"
+            );
+            assert_eq!(s.ref_, None, "{spec}");
+        }
+        let s = SourceSpec::parse("git:https://host/owner/repo.git@v1").unwrap();
+        assert_eq!(s.body, "https://host/owner/repo.git");
+        assert_eq!(s.ref_.as_deref(), Some("v1"));
+    }
+
     #[test]
     fn parse_path_kind() {
         let s = SourceSpec::parse("path:/abs/ext/dir").unwrap();
@@ -914,20 +994,26 @@ mod source_impl_tests {
 
     #[test]
     fn git_source_fetch_invalid_url_is_install_error() {
-        // Best-effort: git clone of an invalid host fails (no network also fails).
-        // Either way → ExtensionError::Install. Skipped if `git` not on PATH.
-        if std::process::Command::new("git")
-            .arg("--version")
-            .output()
-            .is_err()
-        {
-            eprintln!("git not on PATH; skipping");
-            return;
-        }
-        let dir = tempfile::tempdir().unwrap();
-        let s = GitSource::new("https://install-test-invalid-host.invalid/none.git", None);
-        let r = s.fetch(dir.path());
-        assert!(matches!(r, Err(ExtensionError::Install(_))), "got {r:?}");
+        // A local directory that is no repository: `git clone` refuses it
+        // without a resolver query or a socket. The message pins the clone
+        // arm — a `git` that fails to spawn says `spawn git`.
+        assert!(
+            std::process::Command::new("git")
+                .arg("--version")
+                .output()
+                .is_ok(),
+            "git-backed test needs git on PATH"
+        );
+        let not_a_repo = tempfile::tempdir().unwrap();
+        let s = GitSource::new(not_a_repo.path().to_string_lossy().to_string(), None);
+        let dest = tempfile::tempdir().unwrap();
+        let msg = match s.fetch(dest.path()) {
+            Err(ExtensionError::Install(msg)) => msg,
+            other => {
+                panic!("git clone of a non-repository must be an Install error, got {other:?}")
+            }
+        };
+        assert!(msg.contains("git clone"), "got {msg:?}");
     }
 
     #[test]
@@ -1023,6 +1109,96 @@ mod cargo_builder_tests {
         assert!(cdylib.is_file(), "cdylib exists: {cdylib:?}");
     }
 
+    /// The artifact comes from cargo's own messages, never from counting
+    /// the `release/` directory.
+    #[test]
+    fn pick_built_cdylib_reads_cargo_artifact_messages() {
+        let release = Path::new("/t/release");
+        let dll = std::env::consts::DLL_EXTENSION;
+        let cdylib = format!(
+            r#"{{"reason":"compiler-artifact","target":{{"kind":["cdylib"]}},"filenames":["/t/release/libmine.{dll}"]}}"#
+        );
+        let rlib = r#"{"reason":"compiler-artifact","target":{"kind":["lib"]},"filenames":["/t/release/libmine.rlib"]}"#;
+        let other = r#"{"reason":"build-finished","success":true}"#;
+
+        let picked = pick_built_cdylib(&format!("{rlib}\n{cdylib}\n{other}\nnot json\n"), release)
+            .expect("the one cdylib artifact");
+        assert_eq!(picked, Path::new(&format!("/t/release/libmine.{dll}")));
+
+        let none = format!("{rlib}\n{other}\n");
+        assert!(
+            matches!(pick_built_cdylib(&none, release), Err(ExtensionError::Install(msg)) if msg.contains("no cdylib")),
+            "an rlib-only build reports no cdylib"
+        );
+        let two = format!("{cdylib}\n{}\n", cdylib.replace("libmine", "libother"));
+        assert!(
+            matches!(pick_built_cdylib(&two, release), Err(ExtensionError::Install(msg)) if msg.contains("ambiguous")),
+            "two cdylibs are ambiguous"
+        );
+    }
+
+    fn write_tiny_crate(dir: &Path, name: &str, crate_type: &str) {
+        std::fs::write(
+            dir.join("Cargo.toml"),
+            format!("[package]\nname = \"{name}\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[lib]\ncrate-type = [\"{crate_type}\"]\n"),
+        )
+        .unwrap();
+        std::fs::create_dir_all(dir.join("src")).unwrap();
+        std::fs::write(
+            dir.join("src/lib.rs"),
+            "#![allow(unused)]\npub fn exported() {}\n",
+        )
+        .unwrap();
+        // --locked needs a Cargo.lock; generate one (no-dep crate → offline-safe).
+        let _ = std::process::Command::new("cargo")
+            .arg("generate-lockfile")
+            .current_dir(dir)
+            .output();
+    }
+
+    /// Two different cdylib crates built into ONE target directory, then a
+    /// crate that produces no cdylib: each build reports its own artifact.
+    /// Counting the directory's dylibs failed the second build as
+    /// "ambiguous" and returned the first crate's stale dylib for the third.
+    /// Skips if `cargo` is not on PATH.
+    #[test]
+    fn cargo_builder_reports_this_builds_artifact_not_the_directories() {
+        if std::process::Command::new("cargo")
+            .arg("--version")
+            .output()
+            .is_err()
+        {
+            eprintln!("cargo not on PATH; skipping cargo_builder test");
+            return;
+        }
+        let a = tempfile::tempdir().expect("a src tempdir");
+        write_tiny_crate(a.path(), "ext_a", "cdylib");
+        let b = tempfile::tempdir().expect("b src tempdir");
+        write_tiny_crate(b.path(), "ext_b", "cdylib");
+        let rlib_only = tempfile::tempdir().expect("rlib src tempdir");
+        write_tiny_crate(rlib_only.path(), "ext_rlib", "rlib");
+
+        // One permanent target directory, as the REPL's install passes.
+        let target = tempfile::tempdir().expect("target tempdir");
+        let builder = CargoBuilder::new(target.path().to_path_buf());
+
+        let first = builder.build(a.path()).expect("build ext_a");
+        assert!(first.to_string_lossy().contains("ext_a"), "{first:?}");
+        let second = builder
+            .build(b.path())
+            .expect("build ext_b: ext_a's dylib left in release/ must not count");
+        assert!(second.to_string_lossy().contains("ext_b"), "{second:?}");
+        let third = builder.build(rlib_only.path());
+        assert!(
+            matches!(&third, Err(ExtensionError::Install(msg)) if msg.contains("no cdylib")),
+            "{}",
+            third
+                .as_ref()
+                .map(|p| format!("returned {}", p.display()))
+                .unwrap_or_default()
+        );
+    }
+
     #[test]
     fn cargo_builder_missing_cargo_manifest_is_install_error() {
         // Point cargo build at a dir with no Cargo.toml → fails → Install error.
@@ -1056,11 +1232,43 @@ mod placer_tests {
         assert_eq!(std::fs::read(&dest).unwrap(), b"binary", "content copied");
     }
 
+    /// A reinstall must not rewrite the installed file in place: the
+    /// backing file of a loaded dylib would change under the process mapping
+    /// it. The old file is unlinked and the copy lands on a new inode, while
+    /// the running session's open handle keeps reading the old bytes.
+    #[cfg(unix)]
     #[test]
-    fn placer_creates_id_subdir() {
+    fn placer_reinstall_lands_on_a_new_inode() {
+        use std::io::Read;
+        use std::os::unix::fs::MetadataExt;
+
         let root = tempfile::tempdir().unwrap();
-        let placer = Placer::new("ext2", root.path().to_path_buf());
-        assert_eq!(placer.dir(), root.path().join("ext2"));
+        let placer = Placer::new("reinstall", root.path().to_path_buf());
+        let first_src = tempfile::tempdir().unwrap();
+        std::fs::write(first_src.path().join("a.bin"), b"version one").unwrap();
+        let first = placer.place(&first_src.path().join("a.bin")).unwrap();
+        // The session that loaded the old file holds it open across the
+        // reinstall — the scenario the unlink exists for. Without the handle
+        // the old inode is freed, and a filesystem that hands freed inode
+        // numbers straight back can give the new file the same one.
+        let mut live = std::fs::File::open(&first).unwrap();
+        let first_inode = std::fs::metadata(&first).unwrap().ino();
+
+        let second_src = tempfile::tempdir().unwrap();
+        std::fs::write(second_src.path().join("b.bin"), b"version two").unwrap();
+        let second = placer.place(&second_src.path().join("b.bin")).unwrap();
+
+        assert_eq!(second, first, "same installed path");
+        assert_ne!(
+            std::fs::metadata(&second).unwrap().ino(),
+            first_inode,
+            "rewritten in place"
+        );
+        assert_eq!(std::fs::read(&second).unwrap(), b"version two");
+        // The open handle still reads the unlinked original.
+        let mut old_bytes = Vec::new();
+        live.read_to_end(&mut old_bytes).unwrap();
+        assert_eq!(old_bytes, b"version one", "the old mapping keeps its bytes");
     }
 
     #[test]
@@ -1154,24 +1362,22 @@ mod crates_io_source_tests {
 
     /// Build a canned `.crate` (gzipped tar) in a temp dir: creates
     /// `<name>-<vers>/Cargo.toml` then `tar -czf`. Returns `(bytes, sha256_hex)`.
-    /// Returns `None` (skips the test) if `tar` not on PATH.
-    fn make_crate_fixture(name: &str, vers: &str) -> Option<(Vec<u8>, String)> {
-        if std::process::Command::new("tar")
+    /// Fails the test, naming the step, when `tar` is not on PATH or an I/O
+    /// step fails: production extracts with `tar` too, so a host without it
+    /// cannot run the product path either — never a silent pass.
+    fn make_crate_fixture(name: &str, vers: &str) -> (Vec<u8>, String) {
+        std::process::Command::new("tar")
             .arg("--version")
             .output()
-            .is_err()
-        {
-            eprintln!("tar not on PATH; skipping");
-            return None;
-        }
-        let work = tempfile::tempdir().ok()?;
+            .expect("tar-backed test needs tar on PATH");
+        let work = tempfile::tempdir().expect("fixture tempdir");
         let inner = work.path().join(format!("{name}-{vers}"));
-        std::fs::create_dir_all(&inner).ok()?;
+        std::fs::create_dir_all(&inner).expect("create the fixture crate dir");
         std::fs::write(
             inner.join("Cargo.toml"),
             format!("[package]\nname = \"{name}\"\nversion = \"{vers}\"\nedition = \"2021\"\n"),
         )
-        .ok()?;
+        .expect("write the fixture Cargo.toml");
         let crate_file = work.path().join(format!("{name}-{vers}.crate"));
         let out = std::process::Command::new("tar")
             .arg("-czf")
@@ -1180,17 +1386,17 @@ mod crates_io_source_tests {
             .arg(work.path())
             .arg(format!("{name}-{vers}"))
             .output()
-            .ok()?;
+            .expect("spawn tar");
         assert!(
             out.status.success(),
             "tar: {}",
             String::from_utf8_lossy(&out.stderr)
         );
-        let bytes = std::fs::read(&crate_file).ok()?;
+        let bytes = std::fs::read(&crate_file).expect("read the fixture .crate");
         let mut h = sha2::Sha256::new();
         sha2::Digest::update(&mut h, &bytes);
         let cksum = format!("{:x}", h.finalize());
-        Some((bytes, cksum))
+        (bytes, cksum)
     }
 
     /// Throwaway index URL for a name (constructs a source with a no-op
@@ -1216,9 +1422,7 @@ mod crates_io_source_tests {
     fn crates_io_fetch_extracts_and_verifies_checksum() {
         let name = "fixcrate";
         let vers = "0.2.0";
-        let Some((bytes, cksum)) = make_crate_fixture(name, vers) else {
-            return;
-        };
+        let (bytes, cksum) = make_crate_fixture(name, vers);
         let idx_url = idx_url_for(name);
         // `cksum` is mandatory on IndexEntry → bake the REAL fixture cksum in.
         let idx_body = format!(
@@ -1239,12 +1443,8 @@ mod crates_io_source_tests {
     #[test]
     fn crates_io_fetch_selects_exact_version() {
         let name = "fixcrate2";
-        let Some((bytes010, cksum010)) = make_crate_fixture(name, "0.1.0") else {
-            return;
-        };
-        let Some((_bytes020, cksum020)) = make_crate_fixture(name, "0.2.0") else {
-            return;
-        };
+        let (bytes010, cksum010) = make_crate_fixture(name, "0.1.0");
+        let (_bytes020, cksum020) = make_crate_fixture(name, "0.2.0");
         let idx_url = idx_url_for(name);
         // both non-yanked; sorted by pubtime asc → latest = 0.2.0. Request
         // exact 0.1.0 → must NOT pick the latest 0.2.0.
@@ -1265,9 +1465,7 @@ mod crates_io_source_tests {
     #[test]
     fn crates_io_fetch_latest_skips_yanked() {
         let name = "fixcrate3";
-        let Some((bytes010, cksum010)) = make_crate_fixture(name, "0.1.0") else {
-            return;
-        };
+        let (bytes010, cksum010) = make_crate_fixture(name, "0.1.0");
         // 0.2.0 yanked, 0.1.0 non-yanked → latest-non-yanked = 0.1.0. The
         // yanked 0.2.0's cksum is bogus but never fetched (skipped before
         // download), so its value is irrelevant.
@@ -1292,9 +1490,7 @@ mod crates_io_source_tests {
     #[test]
     fn crates_io_fetch_checksum_mismatch_is_install_error() {
         let name = "fixcrate4";
-        let Some((bytes, _real_cksum)) = make_crate_fixture(name, "0.1.0") else {
-            return;
-        };
+        let (bytes, _real_cksum) = make_crate_fixture(name, "0.1.0");
         let idx_url = idx_url_for(name);
         // index claims a WRONG cksum ("00..00") → sha256 verify fails.
         let idx_body = format!(
@@ -1419,7 +1615,14 @@ mod prebuilt_source_tests {
         let source = LocalPathSource::new(src.path().to_path_buf());
         let dest = tempfile::tempdir().expect("tempdir");
         let artifact = source.fetch(dest.path()).expect("local fetch");
-        assert!(artifact.provenance.starts_with("path:"), "{artifact:?}");
+        // The real path, not the spelling tempdir returned (on macOS the
+        // temp dir sits behind the `/var` -> `/private/var` symlink).
+        let canon = src.path().canonicalize().expect("canonical src");
+        assert_eq!(artifact.provenance, format!("path:{}", canon.display()));
+        assert!(
+            dest.path().join("nested").join("dep.rs").is_file(),
+            "fetch copies the tree into dest"
+        );
         // copy_dir_recursive ran during the fetch chain of the installer;
         // exercise it directly for the recursive case.
         let copied = tempfile::tempdir().expect("tempdir");

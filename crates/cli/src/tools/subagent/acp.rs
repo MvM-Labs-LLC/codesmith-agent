@@ -23,8 +23,9 @@
 //!   prompt is folded into the prompt text as a leading block; the child
 //!   agent treats it as ordinary context.
 //! - No model negotiation: `request.model` is not forwarded (the child
-//!   uses its own default); `steps_taken` is unobservable and reported
-//!   as 0.
+//!   uses its own default); the outcome reports the model the child
+//!   announces in `session/new` (`models.currentModelId`), else nothing.
+//!   `steps_taken` is unobservable and reported as 0.
 //! - `session/request_permission` is auto-answered from the parent's
 //!   posture: `request.auto_approve` (the ceiling the headless provider's
 //!   `--auto` rule set) selects an allow option, anything else selects a
@@ -53,6 +54,10 @@ pub const ACP_PROVIDER_NAME: &str = "acp";
 
 /// Default child-run timeout, aligned with the headless provider's 30 min.
 const DEFAULT_ACP_TIMEOUT_SECS: u64 = 1800;
+
+/// How long a timed-out child gets to act on `session/cancel` before it is
+/// killed.
+const CANCEL_GRACE: Duration = Duration::from_secs(2);
 
 /// The ACP protocol version this client speaks (the repo's server
 /// baseline).
@@ -122,10 +127,10 @@ impl ExternalSubagentProvider for AcpSubagentProvider {
             .current_dir(&request.workspace)
             // Exported for a `codesmith` child to enforce; an opaque agent
             // ignores them (see the module's known limitations).
-            .env(
-                "CODESMITH_SUBAGENT_DEPTH",
-                request.spawn_depth.saturating_add(1).to_string(),
-            )
+            // The child's own depth: it turns the pair into a budget of
+            // `max - depth`, so one more here cost a `codesmith` child a
+            // level (the headless twin hands the depth over unchanged).
+            .env("CODESMITH_SUBAGENT_DEPTH", request.spawn_depth.to_string())
             .env(
                 "CODESMITH_MAX_SPAWN_DEPTH",
                 request.max_spawn_depth.to_string(),
@@ -190,6 +195,12 @@ impl ExternalSubagentProvider for AcpSubagentProvider {
             if let Ok(mut slot) = session_slot.lock() {
                 *slot = session_id.clone();
             }
+            // Newer agents announce the model they settled on. The request's
+            // model is not forwarded, so it is never the answer.
+            let child_model = new_session
+                .pointer("/result/models/currentModelId")
+                .and_then(Value::as_str)
+                .map(str::to_string);
 
             // --- session/prompt (collect agent_message_chunk updates) ---
             let mut prompt_text = String::new();
@@ -285,15 +296,15 @@ impl ExternalSubagentProvider for AcpSubagentProvider {
                 status,
                 output,
                 steps_taken: 0,
-                model: request.model.clone(),
+                model: child_model,
             })
         };
 
         match tokio::time::timeout(self.timeout, drive).await {
             Ok(outcome) => outcome,
             Err(_) => {
-                // Best-effort cancel before kill_on_drop tears the child
-                // down with the dropped future. `session/cancel` REQUIRES a
+                // Best-effort cancel before the teardown below sends
+                // SIGKILL. `session/cancel` REQUIRES a
                 // sessionId — empty params are a silent no-op in the repo's
                 // own server handler and any spec-conforming agent, so the
                 // id must ride the notification or nothing is cancelled.
@@ -303,6 +314,9 @@ impl ExternalSubagentProvider for AcpSubagentProvider {
                     json!({ "sessionId": session_slot.lock().map(|s| s.clone()).unwrap_or_default() }),
                 )
                 .await;
+                // The kill comes from `run` returning (the drop of `child`,
+                // `kill_on_drop`): give the cancel a moment to land first.
+                let _ = tokio::time::timeout(CANCEL_GRACE, child.wait()).await;
                 Ok(ExternalSubagentOutcome {
                     status: SubAgentStatus::Failed(format!(
                         "ACP sub-agent timed out after {}s",
@@ -310,7 +324,7 @@ impl ExternalSubagentProvider for AcpSubagentProvider {
                     )),
                     output: String::new(),
                     steps_taken: 0,
-                    model: request.model.clone(),
+                    model: None,
                 })
             }
         }
@@ -569,7 +583,39 @@ mod tests {
         let outcome = provider.run(request()).await.expect("run completes");
         assert_eq!(outcome.status, SubAgentStatus::Completed);
         assert_eq!(outcome.output, "ACP says hi.");
-        assert_eq!(outcome.model.as_deref(), Some("some-model"));
+        // The request's model is the parent's; an agent that announces
+        // nothing left it reported as the child's.
+        assert_eq!(outcome.model, None);
+    }
+
+    #[tokio::test]
+    async fn the_model_the_child_announces_is_the_one_reported() {
+        let (command, args) = scripted_acp_child(&[
+            json!({"jsonrpc": "2.0", "id": 1, "result": {"protocolVersion": 1}}),
+            json!({"jsonrpc": "2.0", "id": 2, "result": {"sessionId": "s1", "models": {"currentModelId": "vendor/default"}}}),
+            json!({"jsonrpc": "2.0", "id": 3, "result": {"stopReason": "end_turn"}}),
+        ]);
+        let provider = provider_for(command, args);
+        let outcome = provider.run(request()).await.expect("run completes");
+        assert_eq!(outcome.model.as_deref(), Some("vendor/default"));
+    }
+
+    /// A `codesmith` child enforces the pair as `max - depth`; the
+    /// provider used to export one more than the child's own depth.
+    #[tokio::test]
+    async fn a_codesmith_child_receives_its_own_depth() {
+        let script = concat!(
+            r#"printf '%s\n' '{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1}}'"#,
+            r#" '{"jsonrpc":"2.0","id":2,"result":{"sessionId":"s1"}}';"#,
+            r#" printf '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s1","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"depth=%s/%s"}}}}\n' "$CODESMITH_SUBAGENT_DEPTH" "$CODESMITH_MAX_SPAWN_DEPTH";"#,
+            r#" printf '%s\n' '{"jsonrpc":"2.0","id":3,"result":{"stopReason":"end_turn"}}'; sleep 10"#
+        );
+        let provider = provider_for(
+            "/bin/sh".to_string(),
+            vec!["-c".to_string(), script.to_string()],
+        );
+        let outcome = provider.run(request()).await.expect("run completes");
+        assert_eq!(outcome.output, "depth=1/3");
     }
 
     #[tokio::test]

@@ -21,7 +21,7 @@ use async_trait::async_trait;
 use serde_json::{Value, json};
 
 use codesmith_agent_runtime::tools::spec::{
-    ApprovalRequirement, ToolCapability, ToolContext, ToolError, ToolResult, ToolSpec,
+    ToolCapability, ToolContext, ToolError, ToolResult, ToolSpec,
 };
 use codesmith_agent_runtime::workflow::{
     MAX_WORKFLOW_AGENTS, SubAgentObjective, SubAgentRunResult, SubAgentSpawner, WorkflowEngine,
@@ -129,7 +129,7 @@ impl ToolSpec for WorkflowTool {
 
     fn description(&self) -> &'static str {
         concat!(
-            "Run a Python orchestration script on a one-shot sandboxed kernel that orchestrates sub-agents ",
+            "Run a Python orchestration script on a one-shot local Python kernel that orchestrates sub-agents ",
             "through injected helpers. Script API: run_agent(objective, *, role=None, model=None, timeout_s=None) ",
             "-> {'result': str, 'steps': int, 'status': str} runs ONE sub-agent to completion; ",
             "agents([{objective, role?, model?, timeout_s?}, ...]) fans out over a list CONCURRENTLY ",
@@ -164,20 +164,14 @@ impl ToolSpec for WorkflowTool {
         })
     }
 
+    /// `ExecutesCode` and no override: the kernel runs model-authored
+    /// Python on a local interpreter with no OS sandbox, so the default
+    /// `Required` applies — the same gate as `exec_shell`. Plan mode's
+    /// execution gate refuses the tool for the same reason; it is not
+    /// exempt like the spawn family, whose children are narrowed by their
+    /// own registries (the kernel is narrowed by nothing).
     fn capabilities(&self) -> Vec<ToolCapability> {
-        vec![
-            ToolCapability::ExecutesCode,
-            // Orchestration is session management like the spawn family —
-            // the children's own registries are what plan mode narrows.
-            ToolCapability::AllowedInPlanMode,
-        ]
-    }
-
-    fn approval_requirement(&self) -> ApprovalRequirement {
-        // Same tier as `agent_open`/`agent_run`: the spawned children
-        // inherit the parent's approval posture as their ceiling, and the
-        // kernel is orchestration logic only (no more than a repl block).
-        ApprovalRequirement::Auto
+        vec![ToolCapability::ExecutesCode]
     }
 
     async fn execute(&self, input: Value, context: &ToolContext) -> Result<ToolResult, ToolError> {
@@ -194,10 +188,9 @@ impl ToolSpec for WorkflowTool {
                     .as_u64()
                     .and_then(|raw| u32::try_from(raw).ok())
                     .ok_or_else(|| {
-                        ToolError::invalid_input(
-                            "max_agents must be an integer between 1 and \
-                             {MAX_WORKFLOW_AGENTS}",
-                        )
+                        ToolError::invalid_input(format!(
+                            "max_agents must be an integer between 1 and {MAX_WORKFLOW_AGENTS}"
+                        ))
                     })?;
                 if requested == 0 || requested > MAX_WORKFLOW_AGENTS {
                     return Err(ToolError::invalid_input(format!(
@@ -420,6 +413,7 @@ impl SubAgentSpawner for CliSubAgentSpawner {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use codesmith_agent_runtime::tools::spec::ApprovalRequirement;
     use std::sync::Mutex;
     use std::time::Instant;
 
@@ -543,6 +537,57 @@ mod tests {
                 "error must name max_agents, got {err}"
             );
         }
+
+        // A wrong type or size takes the other arm, whose message used to
+        // ship the literal `{MAX_WORKFLOW_AGENTS}`.
+        for bad in [
+            json!("5"),
+            json!(-1),
+            json!(2.5),
+            json!(u64::from(u32::MAX) + 1),
+        ] {
+            let err = tool
+                .execute(json!({"script": "pass", "max_agents": bad}), &context)
+                .await
+                .expect_err("a non-integer max_agents must be rejected");
+            let message = err.to_string();
+            assert!(
+                message.contains(&format!("between 1 and {MAX_WORKFLOW_AGENTS}")),
+                "the bound must be rendered, got {message}"
+            );
+            assert!(!message.contains("{MAX"), "{message}");
+        }
+    }
+
+    /// The kernel is a plain local interpreter; the description used to
+    /// call it "sandboxed".
+    #[test]
+    fn description_does_not_call_the_kernel_sandboxed() {
+        let (tool, _context) = tool_with(Arc::new(RecordedSpawner {
+            calls: Mutex::new(Vec::new()),
+        }));
+        let description = tool.description();
+        assert!(
+            !description.contains("sandboxed"),
+            "the workflow kernel is not sandboxed: {description}"
+        );
+    }
+
+    /// The kernel runs model-authored Python on a local interpreter with no
+    /// sandbox: gated like `exec_shell` (`ExecutesCode` ⇒ `Required`), and
+    /// plan mode — which refuses code-executing tools — does not exempt it.
+    #[test]
+    fn requires_approval_and_plan_mode_does_not_exempt_it() {
+        let (tool, _context) = tool_with(Arc::new(RecordedSpawner {
+            calls: Mutex::new(Vec::new()),
+        }));
+        assert_eq!(tool.approval_requirement(), ApprovalRequirement::Required);
+        assert!(
+            !tool
+                .capabilities()
+                .contains(&ToolCapability::AllowedInPlanMode),
+            "plan mode refuses code-executing tools; the kernel is one"
+        );
     }
 
     #[tokio::test]

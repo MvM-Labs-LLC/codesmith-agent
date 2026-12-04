@@ -101,7 +101,8 @@ pub fn timing_to_rrule(timing: &Value) -> Result<String> {
             ))
         }
         "after" | "at" => bail!(
-            "CodeSmith automations are recurring (hourly or weekly); a one-shot              timing has no equivalent"
+            "CodeSmith automations are recurring (hourly or weekly); a one-shot \
+             timing has no equivalent"
         ),
         "cron" => cron_to_rule(timing),
         other => bail!("unsupported timing kind {other:?}"),
@@ -111,11 +112,10 @@ pub fn timing_to_rrule(timing: &Value) -> Result<String> {
 /// The rule's clock fields, accepted only in the machine's own zone (the
 /// scheduler evaluates BYHOUR/BYMINUTE locally; a foreign zone would drift
 /// with its DST). Seconds truncate to the minute — the grammar has none.
-fn local_time(timing: &Value, pointer: &str) -> Result<(u32, u32)> {
-    let time = timing
-        .pointer(&format!("{pointer}/time"))
-        .and_then(Value::as_str)
-        .unwrap_or("00:00");
+/// A timing's named zone must keep the machine's clock (the scheduler
+/// evaluates BYHOUR/BYMINUTE locally; a foreign zone would drift with its
+/// DST). An absent or empty zone is the machine's own.
+fn check_zone(timing: &Value, pointer: &str) -> Result<()> {
     let zone = timing
         .pointer(&format!("{pointer}/time_zone"))
         .and_then(Value::as_str)
@@ -131,6 +131,15 @@ fn local_time(timing: &Value, pointer: &str) -> Result<(u32, u32)> {
             );
         }
     }
+    Ok(())
+}
+
+fn local_time(timing: &Value, pointer: &str) -> Result<(u32, u32)> {
+    let time = timing
+        .pointer(&format!("{pointer}/time"))
+        .and_then(Value::as_str)
+        .unwrap_or("00:00");
+    check_zone(timing, pointer)?;
     let (hour, minute, second) = parse_hms(time)?;
     if second != 0 {
         // Truncate rather than shift: 09:30:30 fires at 09:30.
@@ -142,16 +151,40 @@ fn local_time(timing: &Value, pointer: &str) -> Result<(u32, u32)> {
     Ok((hour, minute))
 }
 
-/// Whether a zone keeps the machine's wall clock right now — the scheduler
-/// evaluates BYHOUR/BYMINUTE in `Local`, so a zone with the same current
-/// offset fires at the requested time; a different offset would not.
+/// Whether a zone keeps the machine's wall clock — the scheduler evaluates
+/// BYHOUR/BYMINUTE in `Local`, so any other clock would drift.
 fn zone_matches_system(tz: chrono_tz::Tz) -> bool {
-    let now = chrono::Utc::now();
-    now.with_timezone(&chrono::Local)
-        .offset()
-        .fix()
-        .local_minus_utc()
-        == now.with_timezone(&tz).offset().fix().local_minus_utc()
+    let machine = machine_zone().and_then(|zone| zone.parse::<chrono_tz::Tz>().ok());
+    zone_keeps_clock(tz, machine, chrono::Utc::now())
+}
+
+/// The machine's own zone always does. Another one must share the offset now
+/// AND half a year on: a winter-only match (Berlin and Lagos — found in the
+/// desktop: it was accepted in winter and ran an hour off after the March
+/// changeover) or a southern-hemisphere match comes apart at the second
+/// instant, while zones with the same rules keep passing. Two zones whose
+/// rules differ only by a week or two of transition dates are not told
+/// apart. A machine that names no zone has only `Local`'s offset to offer.
+fn zone_keeps_clock(
+    tz: chrono_tz::Tz,
+    machine: Option<chrono_tz::Tz>,
+    now: chrono::DateTime<chrono::Utc>,
+) -> bool {
+    if machine == Some(tz) {
+        return true;
+    }
+    [0, 182].into_iter().all(|days| {
+        let at = now + chrono::Duration::days(days);
+        let local = match machine {
+            Some(machine) => at.with_timezone(&machine).offset().fix().local_minus_utc(),
+            None => at
+                .with_timezone(&chrono::Local)
+                .offset()
+                .fix()
+                .local_minus_utc(),
+        };
+        local == at.with_timezone(&tz).offset().fix().local_minus_utc()
+    })
 }
 
 /// Split `HH:mm[:ss]` (optional fractional tail) into its parts.
@@ -207,16 +240,39 @@ fn validate_automation_rule(rule: &str) -> Result<String> {
             Ok(joined)
         }
         "WEEKLY" => {
-            if keys
-                .iter()
-                .any(|key| !["FREQ", "BYDAY", "BYHOUR", "BYMINUTE"].contains(&key.as_str()))
-            {
-                bail!("CodeSmith WEEKLY automations allow only FREQ,BYDAY,BYHOUR,BYMINUTE");
+            if keys.iter().any(|key| {
+                !["FREQ", "INTERVAL", "BYDAY", "BYHOUR", "BYMINUTE"].contains(&key.as_str())
+            }) {
+                bail!(
+                    "CodeSmith WEEKLY automations allow only FREQ,INTERVAL,BYDAY,BYHOUR,BYMINUTE"
+                );
             }
-            if !keys.iter().any(|key| key == "BYDAY") {
-                bail!("CodeSmith WEEKLY automations require BYDAY");
+            let field = |name: &str| {
+                joined
+                    .split(';')
+                    .find_map(|part| part.strip_prefix(&format!("{name}=")))
+            };
+            let days = field("BYDAY").context("CodeSmith WEEKLY automations require BYDAY")?;
+            // The task page's guided Weekly/Weekdays presets (found failing in
+            // the desktop) post an INTERVAL and keep their clock on the
+            // DTSTART stamp alone. A step of one is every week and is
+            // dropped; another step has no equivalent.
+            match field("INTERVAL") {
+                None | Some("1") => {}
+                Some(step) => bail!(
+                    "CodeSmith WEEKLY automations run every week; every {step} weeks has no equivalent"
+                ),
             }
-            Ok(joined)
+            match (field("BYHOUR"), field("BYMINUTE")) {
+                (Some(hour), Some(minute)) => Ok(format!(
+                    "FREQ=WEEKLY;BYDAY={days};BYHOUR={hour};BYMINUTE={minute}"
+                )),
+                (None, None) => {
+                    let (hour, minute) = dtstart_clock(rule)?;
+                    Ok(format!("FREQ=WEEKLY;BYDAY={days};BYHOUR={hour};BYMINUTE={minute}"))
+                }
+                _ => bail!("CodeSmith WEEKLY automations need both BYHOUR and BYMINUTE, or a DTSTART clock"),
+            }
         }
         // The task page's "every day" arrives as FREQ=DAILY;INTERVAL=1 at a
         // fixed clock — the same schedule as every weekday at that clock.
@@ -247,6 +303,24 @@ fn validate_automation_rule(rule: &str) -> Result<String> {
             bail!("CodeSmith automations support FREQ=HOURLY and FREQ=WEEKLY only (got {other:?})")
         }
     }
+}
+
+/// The clock of a rule's `DTSTART…:YYYYMMDDTHHMMSS[Z]` stamp, where the
+/// task page's guided Weekly preset keeps it (its RRULE carries no
+/// BYHOUR/BYMINUTE). Seconds truncate to the minute, as the grammar has none.
+fn dtstart_clock(rule: &str) -> Result<(u32, u32)> {
+    let time = rule
+        .lines()
+        .map(str::trim)
+        .find(|line| line.starts_with("DTSTART"))
+        .and_then(|line| line.rsplit_once(':'))
+        .map(|(_, stamp)| stamp.trim_end_matches('Z'))
+        .and_then(|stamp| stamp.split_once('T'))
+        .map(|(_, time)| time)
+        .filter(|time| time.len() == 6 && time.bytes().all(|byte| byte.is_ascii_digit()))
+        .context("CodeSmith WEEKLY automations need a clock: BYHOUR/BYMINUTE or a DTSTART stamp")?;
+    let (hour, minute, _) = parse_hms(&format!("{}:{}:{}", &time[..2], &time[2..4], &time[4..]))?;
+    Ok((hour, minute))
 }
 
 /// A `DTSTART;TZID=<zone>:…` line must keep the machine's clock, and a `…Z`
@@ -282,6 +356,11 @@ fn check_dtstart_zone(rule: &str) -> Result<()> {
 /// fixed clock on chosen weekdays becomes WEEKLY, a whole-hour cadence
 /// becomes HOURLY, anything else fails loud.
 fn cron_to_rule(timing: &Value) -> Result<String> {
+    // The page shows a zone row for a custom cron expression; the compile
+    // reads the machine's clock, so a named zone must keep it (found in the
+    // desktop: it was ignored, and the task ran at its wall clock in the
+    // machine's zone instead — hours off — with a success reply).
+    check_zone(timing, "/cron")?;
     let expression = timing
         .pointer("/cron/expression")
         .and_then(Value::as_str)
@@ -727,6 +806,11 @@ pub async fn history(host: &HostState, request: &Value) -> Result<Value> {
         .get(&format!("/v1/automations/{id}/runs?limit=100"))
         .await
         .with_context(|| format!("runs of automation {id}"))?;
+    // A run record carries no prompt (it belongs to the automation, which an
+    // edit can change after a run), so the optional `prompt` is left out —
+    // never answered `null`, which the page rendered as an empty saved
+    // prompt. The session a run posted in is its `thread_id` (found in the
+    // desktop: a hard-coded empty id left "open session" disabled).
     let records: Vec<Value> = runs
         .iter()
         .map(|run| {
@@ -735,8 +819,7 @@ pub async fn history(host: &HostState, request: &Value) -> Result<Value> {
                 "deliveredAt": run.get("ended_at").or_else(|| run.get("started_at")).cloned()
                     .unwrap_or_else(|| run.get("created_at").cloned().unwrap_or_default()),
                 "messageId": run.get("id").cloned().unwrap_or_default(),
-                "targetSessionId": "",
-                "prompt": run.get("prompt").cloned().unwrap_or_default(),
+                "targetSessionId": run.get("thread_id").and_then(Value::as_str).unwrap_or_default(),
             })
         })
         .collect();
@@ -892,6 +975,31 @@ mod tests {
         assert!(named.is_err(), "named cron expressions fail loud");
     }
 
+    /// Found in the desktop: a cron picked with a foreign zone compiled into
+    /// a machine-local clock — hours off the requested one — with a success
+    /// reply, while every other timing kind refused it.
+    #[test]
+    fn cron_timing_refuses_a_foreign_zone() {
+        let cron = |zone: &str| {
+            timing_to_rrule(&json!({
+                "kind": "cron",
+                "cron": { "expression": "0 9 * * 1-5", "time_zone": zone },
+            }))
+        };
+        let refused =
+            cron(&zone_offset_apart_from_local()).expect_err("a foreign clock must fail loud");
+        assert!(refused.to_string().contains("local zone"), "{refused:#}");
+        assert!(
+            cron("Mars/Olympus").is_err(),
+            "an unknown zone must fail loud"
+        );
+        assert_eq!(
+            cron("").unwrap(),
+            "FREQ=WEEKLY;BYDAY=MO,TU,WE,TH,FR;BYHOUR=9;BYMINUTE=0",
+            "the machine's own zone still compiles"
+        );
+    }
+
     #[test]
     fn rrule_passthrough_accepts_only_the_automation_grammar() {
         let weekly = timing_to_rrule(&json!({
@@ -920,6 +1028,30 @@ mod tests {
         assert!(stepped.is_err(), "every other day has no equivalent");
         let daily = timing_to_rrule(&json!({ "kind": "rrule", "rrule": "FREQ=DAILY" }));
         assert!(daily.is_err(), "DAILY is outside the automation grammar");
+        // The task page's guided Weekly/Weekdays presets (found failing in
+        // the desktop): the clock rides the DTSTART stamp and the rule posts
+        // INTERVAL. A step of one compiles; another one has no equivalent.
+        let preset = timing_to_rrule(&json!({
+            "kind": "rrule",
+            "rrule": "DTSTART:20261127T093045\nRRULE:FREQ=WEEKLY;INTERVAL=1;BYDAY=MO,TU,WE,TH,FR",
+        }))
+        .unwrap();
+        assert_eq!(
+            preset,
+            "FREQ=WEEKLY;BYDAY=MO,TU,WE,TH,FR;BYHOUR=9;BYMINUTE=30"
+        );
+        let stepped = timing_to_rrule(&json!({
+            "kind": "rrule",
+            "rrule": "DTSTART:20261127T093000\nRRULE:FREQ=WEEKLY;INTERVAL=2;BYDAY=MO",
+        }));
+        assert!(stepped.is_err(), "every other week has no equivalent");
+        let clockless = timing_to_rrule(&json!({
+            "kind": "rrule", "rrule": "RRULE:FREQ=WEEKLY;BYDAY=MO",
+        }));
+        assert!(
+            clockless.is_err(),
+            "a weekly rule without a clock must not reach the runtime"
+        );
         let with_seconds = timing_to_rrule(&json!({
             "kind": "rrule", "rrule": "FREQ=WEEKLY;BYDAY=MO;BYSECOND=30"
         }));
@@ -951,6 +1083,27 @@ mod tests {
             rule("DTSTART:20261124T093800").unwrap(),
             "FREQ=WEEKLY;BYDAY=MO;BYHOUR=9;BYMINUTE=38",
             "a floating local stamp passes"
+        );
+    }
+
+    /// Found in the desktop: the check compared only today's offset, so a
+    /// zone that merely shares it this season passed.
+    #[test]
+    fn a_zone_that_only_shares_the_present_offset_is_refused() {
+        let winter = "2027-01-15T12:00:00Z".parse().expect("instant");
+        let zone = |name: &str| name.parse::<chrono_tz::Tz>().expect("zone");
+        let berlin = zone("Europe/Berlin");
+        assert!(
+            zone_keeps_clock(berlin, Some(berlin), winter),
+            "the machine's own zone"
+        );
+        assert!(
+            zone_keeps_clock(zone("Europe/Paris"), Some(berlin), winter),
+            "same rules, another city"
+        );
+        assert!(
+            !zone_keeps_clock(zone("Africa/Lagos"), Some(berlin), winter),
+            "a winter-only match drifts after the changeover"
         );
     }
 

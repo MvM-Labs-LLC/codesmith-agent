@@ -80,7 +80,6 @@ pub use codesmith_prompts::prefix_cache;
 pub mod pricing;
 pub use codesmith_context::project_docs as project_context;
 pub use codesmith_prompts::assembly as prompts;
-pub use codesmith_prompts::inspect as prompt_inspect;
 pub use codesmith_prompts::runtime as prompt_runtime;
 pub use codesmith_prompts::sources as prompt_sources;
 pub mod purge;

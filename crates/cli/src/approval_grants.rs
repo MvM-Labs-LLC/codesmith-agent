@@ -39,6 +39,10 @@ pub struct ApprovalGrants {
     /// [`ApprovalGrants::save`] so the union merge can never resurrect a
     /// grant the user explicitly removed.
     removed: BTreeMap<String, BTreeSet<String>>,
+    /// Grants added this session: the only thing [`ApprovalGrants::save`]
+    /// merges onto the on-disk state. Re-inserting the whole in-memory view
+    /// wrote back a grant another open session had just revoked.
+    added: BTreeMap<String, BTreeSet<String>>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -100,6 +104,7 @@ impl ApprovalGrants {
                 .map(|(key, project)| (key, project.grants))
                 .collect(),
             removed: BTreeMap::new(),
+            added: BTreeMap::new(),
         }
     }
 
@@ -131,6 +136,10 @@ impl ApprovalGrants {
             .entry(workspace_key.to_string())
             .or_default()
             .insert(grouping_key.to_string());
+        self.added
+            .entry(workspace_key.to_string())
+            .or_default()
+            .insert(grouping_key.to_string());
         // A re-granted key must not stay in the removed set, or the union
         // merge in `save` would drop it again.
         if let Some(removed) = self.removed.get_mut(workspace_key) {
@@ -149,13 +158,18 @@ impl ApprovalGrants {
             .entry(workspace_key.to_string())
             .or_default()
             .insert(grouping_key.to_string());
+        if let Some(added) = self.added.get_mut(workspace_key) {
+            added.remove(grouping_key);
+        }
         had
     }
 
-    /// Write the store back, union-merging with what is on disk minus
-    /// anything [`Self::revoke`] removed this session — so a second
-    /// codesmith running in the same workspace cannot lose its grants to
-    /// this process's snapshot.
+    /// Write the store back: this session's additions merged onto what is
+    /// on disk, minus anything [`Self::revoke`] removed this session — so a
+    /// second codesmith running in the same workspace cannot lose its
+    /// grants to this process's snapshot, and a grant that session revoked
+    /// is not written back from this one's stale view. The delta is cleared
+    /// only after a successful write.
     ///
     /// The whole load-merge-write cycle runs under the runtime's shared
     /// fd-lock helper (sibling `approvals.toml.lock`): without it, two
@@ -164,7 +178,7 @@ impl ApprovalGrants {
     /// helps when both processes read before either writes. Callers are
     /// sync REPL handlers on an async dispatch chain (pre-existing
     /// posture); the lock waits at most 10 s under contention.
-    pub fn save(&self, path: &Path) -> std::io::Result<()> {
+    pub fn save(&mut self, path: &Path) -> std::io::Result<()> {
         codesmith_agent_runtime::settings_file::with_settings_lock(
             path,
             || -> anyhow::Result<()> {
@@ -172,7 +186,7 @@ impl ApprovalGrants {
                 // empty view would rewrite it with only this session's
                 // grants and destroy every other workspace's history.
                 let mut doc = load_doc(path)?;
-                for (key, grants) in &self.projects {
+                for (key, grants) in &self.added {
                     let project = doc.projects.entry(key.clone()).or_default();
                     for grant in grants {
                         project.grants.insert(grant.clone());
@@ -187,7 +201,7 @@ impl ApprovalGrants {
                 }
                 doc.projects.retain(|_, project| !project.grants.is_empty());
                 for (key, project) in doc.projects.iter_mut() {
-                    if self.projects.contains_key(key) {
+                    if self.added.contains_key(key) || self.removed.contains_key(key) {
                         project.updated_at = Some(chrono::Utc::now().to_rfc3339());
                     }
                 }
@@ -205,7 +219,12 @@ impl ApprovalGrants {
                 )?)
             },
         )
-        .map_err(|err| std::io::Error::other(format!("grants save under lock failed: {err:#}")))
+        .map_err(|err| std::io::Error::other(format!("grants save under lock failed: {err:#}")))?;
+        // The delta is on disk now. A failed save leaves it, so the next
+        // one retries it.
+        self.added.clear();
+        self.removed.clear();
+        Ok(())
     }
 }
 
@@ -270,7 +289,7 @@ mod tests {
         std::fs::write(&path, "[projects]\n").unwrap();
         let original = std::fs::metadata(&path).unwrap().permissions();
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o200)).unwrap();
-        let grants = ApprovalGrants::default();
+        let mut grants = ApprovalGrants::default();
         let res = grants.save(&path);
         std::fs::set_permissions(&path, original).unwrap();
         assert!(res.is_err(), "save must refuse when the file is unreadable");
@@ -286,14 +305,38 @@ mod tests {
         assert_eq!(grants, ApprovalGrants::default());
     }
 
+    /// Session A loaded the store with grant X, session B revoked X and
+    /// saved, then A saved a new grant: A's save wrote its whole in-memory
+    /// view back and resurrected the grant the user had removed.
     #[test]
-    fn concurrent_savers_do_not_lose_each_others_grants() {
-        // Session B holds a snapshot taken before A saved (the stale
-        // in-memory half of the read-merge-write). B's save must still
-        // keep A's on-disk grant — the load-merge-write runs as one locked
-        // critical section, so B's merge reads a state that already
-        // includes A's write.
-        let path = temp_path("concurrent.toml");
+    fn a_stale_session_saves_only_its_own_delta() {
+        let path = temp_path("stale-delta.toml");
+        let mut seed = ApprovalGrants::default();
+        seed.grant("/w/a", "shell:cargo test");
+        seed.save(&path).expect("seed saves");
+
+        let mut a = ApprovalGrants::load(&path);
+        let mut b = ApprovalGrants::load(&path);
+        b.revoke("/w/a", "shell:cargo test");
+        b.save(&path).expect("B saves the removal");
+        a.grant("/w/a", "shell:npm test");
+        a.save(&path).expect("A saves with a pre-removal snapshot");
+
+        let reloaded = ApprovalGrants::load(&path);
+        assert!(
+            !reloaded.is_granted("/w/a", "shell:cargo test"),
+            "a revoked grant came back"
+        );
+        assert!(reloaded.is_granted("/w/a", "shell:npm test"));
+    }
+
+    #[test]
+    fn a_store_that_never_loaded_the_file_preserves_on_disk_grants() {
+        // B never read the file: its save merges only its own delta onto
+        // whatever is on disk at that moment, so A's earlier grant survives.
+        // Sequential on purpose; the lock that keeps a concurrent saver out
+        // of the merge is `a_save_waits_for_the_lock_another_writer_holds`.
+        let path = temp_path("unloaded-store.toml");
         let mut a = ApprovalGrants::default();
         a.grant("/w/a", "shell:cargo build");
         a.save(&path).expect("A saves");
@@ -302,6 +345,61 @@ mod tests {
         stale.grant("/w/b", "shell:npm test");
         stale.save(&path).expect("B saves with a pre-A snapshot");
 
+        let reloaded = ApprovalGrants::load(&path);
+        assert!(reloaded.is_granted("/w/a", "shell:cargo build"));
+        assert!(reloaded.is_granted("/w/b", "shell:npm test"));
+    }
+
+    /// The load-merge-write in `save` is one critical section: while another
+    /// writer holds the grants file's lock, a save waits for it. Without the
+    /// lock the waiter merged onto the pre-holder state and its rename then
+    /// dropped whatever the holder wrote.
+    #[test]
+    fn a_save_waits_for_the_lock_another_writer_holds() {
+        let path = temp_path("held-lock.toml");
+        let mut a = ApprovalGrants::default();
+        a.grant("/w/a", "shell:cargo build");
+        a.save(&path).expect("A saves");
+
+        // Another writer holds the lock until this test lets go.
+        let (held_tx, held_rx) = std::sync::mpsc::channel::<()>();
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        let lock_path = path.clone();
+        let holder = std::thread::spawn(move || {
+            codesmith_agent_runtime::settings_file::with_settings_lock(&lock_path, || {
+                held_tx.send(()).expect("the test is listening");
+                release_rx.recv().expect("the test releases the holder");
+                Ok(())
+            })
+            .expect("the holder takes the lock");
+        });
+        held_rx.recv().expect("the holder reports the lock is held");
+
+        let mut b = ApprovalGrants::default();
+        b.grant("/w/b", "shell:npm test");
+        let saving = {
+            let path = path.clone();
+            std::thread::spawn(move || b.save(&path))
+        };
+
+        // The waiter polls the lock every 50 ms: several polls on, none of
+        // B's grant has reached the file.
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        assert!(
+            !saving.is_finished(),
+            "a save must wait while another writer holds the lock"
+        );
+        assert!(
+            !ApprovalGrants::load(&path).is_granted("/w/b", "shell:npm test"),
+            "B's save wrote past the lock"
+        );
+
+        release_tx.send(()).expect("the holder is listening");
+        holder.join().expect("the holder thread ends");
+        saving
+            .join()
+            .expect("the saving thread ends")
+            .expect("B's save completes once the lock is free");
         let reloaded = ApprovalGrants::load(&path);
         assert!(reloaded.is_granted("/w/a", "shell:cargo build"));
         assert!(reloaded.is_granted("/w/b", "shell:npm test"));

@@ -114,17 +114,16 @@ pub enum ShellChild {
     Pty(Box<dyn portable_pty::Child + Send>),
 }
 
-/// Kill the process group led by `pid` (the child must have been spawned
-/// with `process_group(0)`). ESRCH is tolerated — the group may already
-/// be gone. Unlike [`kill_child_process_group`] there is no child handle
-/// to fall back to, so other errors propagate to the caller.
+/// Send `signal` to the process group led by `pid` (the child must have
+/// been spawned with `process_group(0)`). ESRCH is tolerated — the group
+/// may already be gone; other errors propagate to the caller.
 #[cfg(unix)]
-pub fn kill_process_group_of(pid: u32) -> std::io::Result<()> {
+pub fn signal_process_group_of(pid: u32, signal: libc::c_int) -> std::io::Result<()> {
     let pgid = pid as libc::pid_t;
     if pgid <= 0 {
         return Ok(());
     }
-    let result = unsafe { libc::kill(-pgid, libc::SIGKILL) };
+    let result = unsafe { libc::kill(-pgid, signal) };
     if result == 0 {
         Ok(())
     } else {
@@ -135,6 +134,29 @@ pub fn kill_process_group_of(pid: u32) -> std::io::Result<()> {
             Err(err)
         }
     }
+}
+
+/// Kill the process group led by `pid` (the child must have been spawned
+/// with `process_group(0)`). ESRCH is tolerated — the group may already
+/// be gone. Unlike [`kill_child_process_group`] there is no child handle
+/// to fall back to, so other errors propagate to the caller.
+#[cfg(unix)]
+pub fn kill_process_group_of(pid: u32) -> std::io::Result<()> {
+    signal_process_group_of(pid, libc::SIGKILL)
+}
+
+/// Ask the process group led by `pid` to terminate (`SIGTERM`): what a
+/// program waiting on the user needs in order to release what it holds — a
+/// lock file, an editor session — before a kill is escalated to. ESRCH is
+/// tolerated and errors ignored (best effort). Non-unix no-op: only the
+/// direct child can be signalled there.
+pub fn terminate_process_group_of_opt(pid: Option<u32>) {
+    #[cfg(unix)]
+    if let Some(pid) = pid {
+        let _ = signal_process_group_of(pid, libc::SIGTERM);
+    }
+    #[cfg(not(unix))]
+    let _ = pid;
 }
 
 /// Grace period a sync reader thread gets to finish after the child has
@@ -469,6 +491,8 @@ pub struct BackgroundShell {
     pub sandbox_type: SandboxType,
     pub sandbox_decision: SandboxDecision,
     pub linked_task_id: Option<String>,
+    /// Set while a foreground wait owns the job (`set_foreground_wait`).
+    foreground_wait: bool,
     stdout_buffer: Arc<Mutex<Vec<u8>>>,
     stderr_buffer: Option<Arc<Mutex<Vec<u8>>>>,
     stdout_cursor: usize,
@@ -818,6 +842,7 @@ impl BackgroundShell {
             stdin_available: self.stdin.is_some() && self.status == ShellStatus::Running,
             stale: false,
             linked_task_id: self.linked_task_id.clone(),
+            foreground: self.foreground_wait,
         }
     }
 
@@ -1575,6 +1600,7 @@ impl ShellManager {
                 task: spawned.task,
             }),
             backend_denial: None,
+            foreground_wait: false,
         };
         self.processes.insert(task_id.clone(), bg_shell);
 
@@ -1760,8 +1786,16 @@ impl ShellManager {
         install_parent_death_signal(&mut cmd);
         install_sandbox_preexec(exec_env, &mut cmd);
 
-        if stdin_data.is_some() {
-            cmd.stdin(Stdio::piped());
+        match stdin_data {
+            Some(_) => {
+                cmd.stdin(Stdio::piped());
+            }
+            // Never the caller's terminal: the child runs in a group of its
+            // own (a timeout then takes the whole tree), and a background
+            // group is stopped by SIGTTIN the moment it reads the terminal.
+            None => {
+                cmd.stdin(Stdio::null());
+            }
         }
 
         child_env::apply_to_command(&mut cmd, child_env::string_map_env(&exec_env.env));
@@ -1790,32 +1824,19 @@ impl ShellManager {
         let stdout_handle = child.stdout.take().context("Failed to capture stdout")?;
         let stderr_handle = child.stderr.take().context("Failed to capture stderr")?;
 
-        // Reader threads write into Arc-shared buffers and are joined with
-        // a bounded deadline below: a grandchild that escaped the process
-        // group (setsid, `nohup job &`) keeps the pipe write-ends open
-        // past the child's exit, so read_to_end never EOFs and an
-        // unbounded join would freeze the manager mutex forever — the
-        // same failure `BackgroundShell::collect_output` detaches for.
+        // The incremental readers publish every chunk as it arrives and are
+        // joined with a bounded deadline below: a grandchild that escaped the
+        // process group (setsid, `nohup job &`) keeps the pipe write-ends
+        // open past the child's exit, so the read never EOFs and an unbounded
+        // join would freeze the manager mutex forever — the same failure
+        // `BackgroundShell::collect_output` detaches for. What the child
+        // wrote before it exited is in the buffer either way; the
+        // publish-at-EOF readers this replaced had contributed nothing when
+        // they were detached.
         let stdout_buffer = Arc::new(std::sync::Mutex::new(Vec::new()));
         let stderr_buffer = Arc::new(std::sync::Mutex::new(Vec::new()));
-        let stdout_sink = Arc::clone(&stdout_buffer);
-        let stdout_thread = std::thread::spawn(move || {
-            let mut reader = stdout_handle;
-            let mut buf = Vec::new();
-            let _ = reader.read_to_end(&mut buf);
-            if let Ok(mut sink) = stdout_sink.lock() {
-                *sink = buf;
-            }
-        });
-        let stderr_sink = Arc::clone(&stderr_buffer);
-        let stderr_thread = std::thread::spawn(move || {
-            let mut reader = stderr_handle;
-            let mut buf = Vec::new();
-            let _ = reader.read_to_end(&mut buf);
-            if let Ok(mut sink) = stderr_sink.lock() {
-                *sink = buf;
-            }
-        });
+        let stdout_thread = spawn_reader_thread(stdout_handle, Arc::clone(&stdout_buffer));
+        let stderr_thread = spawn_reader_thread(stderr_handle, Arc::clone(&stderr_buffer));
 
         if let Some(input) = stdin_data
             && let Some(mut stdin) = child.stdin.take()
@@ -1947,10 +1968,12 @@ impl ShellManager {
             .stdin(Stdio::inherit())
             .stdout(Stdio::inherit())
             .stderr(Stdio::inherit());
-        #[cfg(unix)]
-        {
-            cmd.process_group(0);
-        }
+        // No process group of its own: the child has to sit in the caller's
+        // foreground group to read the terminal. In a group of its own the
+        // kernel stopped it with SIGTTIN on its first read, and the call ran
+        // on to its timeout. Taken with it: a terminal Ctrl-C now reaches the
+        // child together with the REPL, as it reaches any foreground program,
+        // and the timeout below ends the child alone.
         install_parent_death_signal(&mut cmd);
         install_sandbox_preexec(exec_env, &mut cmd);
 
@@ -2009,9 +2032,8 @@ impl ShellManager {
             apply_shell_result_decision_metadata(&mut result, decision);
             Ok(result)
         } else {
-            #[cfg(unix)]
-            let _ = kill_child_process_group(&mut child);
-            #[cfg(not(unix))]
+            // The child shares the caller's process group (see the spawn):
+            // only the child itself is signalled.
             let _ = child.kill();
             let status = child.wait().ok();
 
@@ -2192,6 +2214,7 @@ impl ShellManager {
             stderr_thread,
             backend_task: None,
             backend_denial: None,
+            foreground_wait: false,
         };
 
         if let Some(input) = stdin_data {
@@ -2423,6 +2446,17 @@ impl ShellManager {
         Ok(())
     }
 
+    /// Mark (or unmark) a job as owned by a foreground wait. The engine's
+    /// shell-job watcher skips such a job: its completion is the calling
+    /// tool's result, not a background event. Unmarking — a foreground wait
+    /// that detached with Ctrl+B — lets the real background completion
+    /// bridge. An unknown id is a no-op (the job was already evicted).
+    pub fn set_foreground_wait(&mut self, task_id: &str, foreground: bool) {
+        if let Some(shell) = self.processes.get_mut(task_id) {
+            shell.foreground_wait = foreground;
+        }
+    }
+
     /// Inspect full output for a live or stale job.
     pub fn inspect_job(&mut self, task_id: &str) -> Result<ShellJobDetail> {
         if let Some(shell) = self.processes.get_mut(task_id) {
@@ -2441,11 +2475,16 @@ impl ShellManager {
 
     /// List all live and known-stale background shell jobs for the host UI.
     pub fn list_jobs(&mut self) -> Vec<ShellJobSnapshot> {
+        self.list_jobs_at(Instant::now())
+    }
+
+    /// [`Self::list_jobs`] against an explicit `now`, for the retention sweep.
+    fn list_jobs_at(&mut self, now: Instant) -> Vec<ShellJobSnapshot> {
         for shell in self.processes.values_mut() {
             shell.poll();
         }
         // Evict completed processes older than 1 hour to bound memory growth.
-        self.cleanup(Duration::from_secs(3600));
+        self.cleanup_at(now, Duration::from_secs(3600));
 
         let mut jobs = self
             .processes
@@ -2488,17 +2527,27 @@ impl ShellManager {
                 stdin_available: false,
                 stale: true,
                 linked_task_id,
+                foreground: false,
             },
         );
     }
 
     /// Clean up completed processes older than the given duration
     pub fn cleanup(&mut self, max_age: Duration) {
+        self.cleanup_at(Instant::now(), max_age);
+    }
+
+    /// [`Self::cleanup`] against an explicit `now`. A test cannot build an
+    /// `Instant` from before the monotonic clock's epoch (boot), so it moves
+    /// `now` forward rather than a finish time backward.
+    fn cleanup_at(&mut self, now: Instant, max_age: Duration) {
         self.processes.retain(|_, shell| {
             if shell.status == ShellStatus::Running {
                 true
             } else {
-                shell.finished_at.is_none_or(|t| t.elapsed() < max_age)
+                shell
+                    .finished_at
+                    .is_none_or(|t| now.saturating_duration_since(t) < max_age)
             }
         });
     }
@@ -2511,8 +2560,16 @@ fn take_delta_from_buffer(buffer: &Arc<Mutex<Vec<u8>>>, cursor: &mut usize) -> (
     // Clone only the unread portion (the delta), not the entire accumulated buffer.
     // Long-running processes can produce megabytes of output; cloning the full
     // buffer on every poll held the ShellManager mutex for O(total_bytes) time.
-    let delta = guard[start..].to_vec();
-    *cursor = total;
+    let mut end = total;
+    // A multi-byte character cut in half at the buffer's end waits for its
+    // other half: decoded alone, each half turns into U+FFFD.
+    if let Err(err) = std::str::from_utf8(&guard[start..])
+        && err.error_len().is_none()
+    {
+        end = start + err.valid_up_to();
+    }
+    let delta = guard[start..end].to_vec();
+    *cursor = end;
     (delta, total)
 }
 
@@ -2707,6 +2764,11 @@ impl ShellManagerApi for ShellManagerHost {
     fn tag_linked_task(&self, task_id: &str, linked_task_id: Option<String>) -> anyhow::Result<()> {
         let mut guard = self.0.lock().unwrap_or_else(|p| p.into_inner());
         guard.tag_linked_task(task_id, linked_task_id)
+    }
+
+    fn set_foreground_wait(&self, task_id: &str, foreground: bool) {
+        let mut guard = self.0.lock().unwrap_or_else(|p| p.into_inner());
+        guard.set_foreground_wait(task_id, foreground)
     }
 
     fn list_jobs(&self) -> Vec<ShellJobSnapshot> {
@@ -3096,6 +3158,12 @@ mod manager_tests {
             started.elapsed() < Duration::from_secs(20),
             "the timeout must not wait for the child"
         );
+        // The other side of the clamp: the kill never comes before the
+        // clamped deadline, and sleeping only ever over-waits.
+        assert!(
+            started.elapsed() >= Duration::from_millis(1000),
+            "a 1 ms request is clamped up to the 1 s floor"
+        );
     }
 
     #[cfg(unix)] // unix command string
@@ -3110,6 +3178,19 @@ mod manager_tests {
             err.to_string().contains("TTY mode requires background"),
             "got: {err:#}"
         );
+    }
+
+    /// A grandchild that keeps the pipes open must not cost the child its own
+    /// output: the readers publish as they read, not at EOF.
+    #[cfg(unix)] // unix command string
+    #[test]
+    fn sync_output_survives_a_grandchild_holding_the_pipes() {
+        let (_tmp, mut manager) = temp_manager();
+        let result = manager
+            .execute("echo parent-output; sleep 5 &", None, 10_000, false)
+            .expect("execute");
+        assert_eq!(result.status, ShellStatus::Completed, "{result:?}");
+        assert!(result.stdout.contains("parent-output"), "{result:?}");
     }
 
     /// Interactive execution inherits the test process's stdio — a command
@@ -3186,6 +3267,52 @@ mod manager_tests {
         assert!(err.to_string().contains("not found"), "{err:#}");
     }
 
+    /// `list_jobs` is the host UI's poll, and where a completed job older
+    /// than an hour is evicted. The sweep's `now` is moved forward instead of
+    /// the finish time backward: an `Instant` from before the monotonic
+    /// clock's epoch (boot) cannot be built, so a back-dated finish time
+    /// needs a host that has been up for an hour. The job keeps its real one.
+    #[cfg(unix)] // spawns /bin/echo; `settle` is unix-only
+    #[test]
+    fn list_jobs_evicts_a_completed_job_older_than_an_hour() {
+        let (_tmp, mut manager) = temp_manager();
+
+        let started = manager
+            .execute("/bin/echo finished-long-ago", None, 10_000, true)
+            .expect("spawn background");
+        let task_id = started.task_id.expect("background run has an id");
+        settle(&mut manager, &task_id, 10_000);
+
+        // Just finished: still listed.
+        assert!(
+            manager.list_jobs().iter().any(|job| job.id == task_id),
+            "a job that has just finished is still listed"
+        );
+        assert!(
+            manager
+                .processes
+                .get(&task_id)
+                .and_then(|shell| shell.finished_at)
+                .is_some(),
+            "a finished job carries its finish time"
+        );
+        let hour = Duration::from_secs(3600);
+        let just_inside = Instant::now() + hour - Duration::from_secs(1);
+        assert!(
+            manager
+                .list_jobs_at(just_inside)
+                .iter()
+                .any(|job| job.id == task_id),
+            "an hour minus one second is still inside the retention"
+        );
+        assert!(
+            manager
+                .list_jobs_at(just_inside + Duration::from_secs(2))
+                .is_empty(),
+            "a completed job older than an hour is evicted by the list_jobs sweep"
+        );
+    }
+
     #[cfg(unix)] // spawns cat
     #[test]
     fn write_stdin_streams_into_a_running_job_and_kill_stops_it() {
@@ -3199,11 +3326,19 @@ mod manager_tests {
         manager
             .write_stdin(&task_id, "abc", false)
             .expect("write stdin");
-        let delta = manager.get_output_delta(&task_id, false, 0).expect("delta");
-        assert!(
-            delta.result.stdout.contains("abc") || delta.result.status == ShellStatus::Running,
-            "echoed input or still draining: {delta:?}"
-        );
+        // `cat` echoes a partial read at once. The job is Running until its
+        // stdin closes, so "still running" says nothing about the write:
+        // poll the deltas, bounded, until the written bytes come back.
+        let mut echoed = false;
+        for _ in 0..250 {
+            let delta = manager.get_output_delta(&task_id, false, 0).expect("delta");
+            if delta.result.stdout.contains("abc") {
+                echoed = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(echoed, "the stdin write must reach the job and come back");
 
         let err = manager
             .write_stdin("shell_missing", "x", false)
@@ -3280,6 +3415,19 @@ mod manager_tests {
         let (delta, total) = take_delta_from_buffer(&buffer, &mut cursor);
         assert_eq!(String::from_utf8_lossy(&delta), "gh");
         assert_eq!(total, 8);
+
+        // A multi-byte character cut in half waits for its other half: the
+        // first delta stops before it, the next starts with it.
+        let han = "汉".as_bytes();
+        let split: Arc<Mutex<Vec<u8>>> = Arc::new(Mutex::new(b"ab".to_vec()));
+        split.lock().unwrap().extend_from_slice(&han[..2]);
+        let mut split_cursor = 0;
+        let (delta, _) = take_delta_from_buffer(&split, &mut split_cursor);
+        assert_eq!(String::from_utf8_lossy(&delta), "ab");
+        assert_eq!(split_cursor, 2);
+        split.lock().unwrap().extend_from_slice(&han[2..]);
+        let (delta, _) = take_delta_from_buffer(&split, &mut split_cursor);
+        assert_eq!(String::from_utf8_lossy(&delta), "汉");
 
         // A cursor past the end clamps instead of panicking.
         let mut over = 100;

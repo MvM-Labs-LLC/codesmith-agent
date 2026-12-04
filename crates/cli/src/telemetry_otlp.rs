@@ -77,22 +77,25 @@ impl OtlpHttpSink {
     /// `https://collector:4318`); `events` / `session_log` are the two
     /// channel switches from `[telemetry_otlp]`. Constructing the sink
     /// performs **no** network I/O; sending starts only after
-    /// [`attach`](TelemetrySink::attach) (workspace trust).
+    /// [`attach`](TelemetrySink::attach) (workspace trust). `None` when
+    /// the HTTP client cannot be built (no TLS backend, no system
+    /// resolver): there is no exporter then, and nothing panics.
     #[must_use]
-    pub fn new(url: String, events: bool, session_log: bool) -> Self {
-        Self {
+    pub fn new(url: String, events: bool, session_log: bool) -> Option<Self> {
+        let client = reqwest::Client::builder()
+            .timeout(std::time::Duration::from_secs(5))
+            .build()
+            .ok()?;
+        Some(Self {
             url,
-            client: reqwest::Client::builder()
-                .timeout(std::time::Duration::from_secs(5))
-                .build()
-                .unwrap_or_default(),
+            client,
             events,
             session_log,
             attached: Arc::new(AtomicBool::new(false)),
             session_log_bytes: Arc::new(AtomicU64::new(0)),
             anonymous_id: Arc::from(anonymous_id()),
             queue: Arc::new(Mutex::new(VecDeque::new())),
-        }
+        })
     }
 
     /// Whether the exporter has been attached (post-trust).
@@ -251,9 +254,13 @@ fn anonymous_id() -> String {
 
 #[cfg(test)]
 mod tests {
+    // Async tests hold the test-env mutex across awaits.
+    #![allow(clippy::await_holding_lock)]
+
     use super::*;
     use axum::Router;
     use axum::routing::post;
+    use codesmith_agent_runtime::test_support::{EnvVarGuard, HermeticEnv, lock_test_env};
     use std::sync::atomic::AtomicUsize;
 
     /// A local OTLP mock collector: counts POSTs, keeps the last body.
@@ -297,10 +304,15 @@ mod tests {
         serde_json::json!({ "type": "capacity_decision", "n": n })
     }
 
+    /// Every test here builds the sink, which reads — and on a fresh
+    /// machine mints — `anonymous-id` under `CODESMITH_HOME`: scoped to a
+    /// tempdir under the env lock, never the user's real home.
     #[tokio::test]
     async fn disabled_channels_make_zero_network_calls() {
+        let _env = HermeticEnv::new();
         let (addr, count, _bodies) = spawn_collector().await;
-        let sink = OtlpHttpSink::new(format!("http://{addr}"), false, false);
+        let sink = OtlpHttpSink::new(format!("http://{addr}"), false, false)
+            .expect("collector client builds");
         sink.attach();
         sink.emit_event(record(1));
         sink.emit_session_log(record(2));
@@ -315,8 +327,10 @@ mod tests {
 
     #[tokio::test]
     async fn pre_attach_records_never_hit_the_network() {
+        let _env = HermeticEnv::new();
         let (addr, count, _bodies) = spawn_collector().await;
-        let sink = OtlpHttpSink::new(format!("http://{addr}"), true, true);
+        let sink = OtlpHttpSink::new(format!("http://{addr}"), true, true)
+            .expect("collector client builds");
         sink.emit_event(record(1));
         tokio::time::sleep(std::time::Duration::from_millis(100)).await;
         assert_eq!(
@@ -332,8 +346,10 @@ mod tests {
 
     #[tokio::test]
     async fn enabled_exporter_posts_otlp_records_with_the_anonymous_id() {
+        let _env = HermeticEnv::new();
         let (addr, count, bodies) = spawn_collector().await;
-        let sink = OtlpHttpSink::new(format!("http://{addr}"), true, false);
+        let sink = OtlpHttpSink::new(format!("http://{addr}"), true, false)
+            .expect("collector client builds");
         sink.attach();
         sink.emit_event(record(7));
         wait_for(&count, 1).await;
@@ -355,8 +371,10 @@ mod tests {
 
     #[tokio::test]
     async fn session_log_channel_is_byte_capped() {
+        let _env = HermeticEnv::new();
         let (addr, count, _bodies) = spawn_collector().await;
-        let sink = OtlpHttpSink::new(format!("http://{addr}"), false, true);
+        let sink = OtlpHttpSink::new(format!("http://{addr}"), false, true)
+            .expect("collector client builds");
         sink.attach();
         let big = "x".repeat(1024);
         let mut budgeted = 0usize;
@@ -398,12 +416,28 @@ mod tests {
 
     #[test]
     fn anonymous_id_is_stable_across_calls() {
-        // No CODESMITH_HOME scoping here: the function reads the user home.
-        // Stability is the property under test — two calls agree and are
-        // UUID-shaped, whatever the first call minted or read.
+        // A fresh home, so "stable" is minted once then read back — never
+        // an id the user's real `~/.codesmith` happened to hold. Bound in
+        // this order: the variable is restored before the lock is released,
+        // and the directory outlives both.
+        let home = tempfile::tempdir().expect("temp home");
+        let _lock = lock_test_env();
+        let _home = EnvVarGuard::set("CODESMITH_HOME", home.path());
+        let id_file = home.path().join("anonymous-id");
+        assert!(!id_file.exists(), "a fresh home has no id yet");
+
         let a = anonymous_id();
+        assert!(
+            id_file.exists(),
+            "the first call persists the id under CODESMITH_HOME"
+        );
         let b = anonymous_id();
         assert_eq!(a, b, "second call reads the same durable id");
+        assert_eq!(
+            std::fs::read_to_string(&id_file).expect("read the id back"),
+            a,
+            "the file holds exactly the id both calls returned"
+        );
         assert!(uuid::Uuid::parse_str(&a).is_ok(), "uuid-shaped: {a}");
     }
 }

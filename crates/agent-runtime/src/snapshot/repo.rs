@@ -1045,7 +1045,9 @@ mod tests {
 
     /// Holds the home directory pinned to a tempdir for the lifetime of a test. Also
     /// owns the process-wide env-var mutex so tests across modules
-    /// don't trample each other's home env vars.
+    /// don't trample each other's home env vars. `CODESMITH_HOME` is pinned
+    /// with it: the side repo resolves through `codesmith_home()`, which
+    /// prefers that variable over `HOME`.
     pub(super) struct ScopedHome {
         prev_vars: Vec<(&'static str, Option<std::ffi::OsString>)>,
         _guard: MutexGuard<'static, ()>,
@@ -1065,14 +1067,21 @@ mod tests {
     }
     pub(super) fn scoped_home(home: &Path) -> ScopedHome {
         let guard = lock_test_env();
-        let prev_vars = ["HOME", "USERPROFILE", "HOMEDRIVE", "HOMEPATH"]
-            .into_iter()
-            .map(|key| (key, std::env::var_os(key)))
-            .collect();
+        let prev_vars = [
+            "HOME",
+            "USERPROFILE",
+            "HOMEDRIVE",
+            "HOMEPATH",
+            "CODESMITH_HOME",
+        ]
+        .into_iter()
+        .map(|key| (key, std::env::var_os(key)))
+        .collect();
         // SAFETY: serialised by the global env lock.
         unsafe {
             std::env::set_var("HOME", home);
             std::env::set_var("USERPROFILE", home);
+            std::env::set_var("CODESMITH_HOME", home);
             std::env::remove_var("HOMEDRIVE");
             std::env::remove_var("HOMEPATH");
         }
@@ -1082,10 +1091,10 @@ mod tests {
         }
     }
 
-    /// Build a side-repo whose snapshot dir lives under the same
-    /// tempdir we're using for `HOME` — so the inner `dirs::home_dir()`
-    /// lookup stays inside our sandbox. Returns the guard alongside so
-    /// the caller can keep HOME pinned for the rest of the test.
+    /// Build a side-repo whose snapshot dir lives under the tempdir that
+    /// `HOME` and `CODESMITH_HOME` are pinned to — so the inner
+    /// `codesmith_home()` lookup stays inside our sandbox. Returns the guard
+    /// alongside so the caller can keep them pinned for the rest of the test.
     fn make_repo(tmp: &Path) -> (SnapshotRepo, ScopedHome) {
         let workspace = tmp.join("workspace");
         std::fs::create_dir_all(&workspace).unwrap();
@@ -1147,50 +1156,50 @@ mod tests {
         assert!(!added.exists(), "restore must remove tracked added files");
     }
 
+    /// Runs `git -C <dir> <args>` and fails the test unless it exits 0.
+    fn git_ok(dir: &Path, args: &[&str]) -> std::process::Output {
+        let out = crate::dependencies::Git::command()
+            .expect("git not found")
+            .arg("-C")
+            .arg(dir)
+            .args(args)
+            .output()
+            .expect("git spawn");
+        assert!(
+            out.status.success(),
+            "fixture `git {}` in {} failed: {}",
+            args.join(" "),
+            dir.display(),
+            String::from_utf8_lossy(&out.stderr).trim()
+        );
+        out
+    }
+
     #[test]
     fn snapshot_and_restore_do_not_move_user_git_head() {
         let tmp = tempdir().unwrap();
         let workspace = tmp.path().join("workspace");
         std::fs::create_dir_all(&workspace).unwrap();
-        crate::dependencies::Git::command()
-            .expect("git not found")
-            .arg("-C")
-            .arg(&workspace)
-            .arg("init")
-            .arg("--quiet")
-            .status()
-            .unwrap();
+        git_ok(&workspace, &["init", "--quiet"]);
         std::fs::write(workspace.join("tracked.txt"), b"committed").unwrap();
-        crate::dependencies::Git::command()
-            .expect("git not found")
-            .arg("-C")
-            .arg(&workspace)
-            .arg("add")
-            .arg("tracked.txt")
-            .status()
-            .unwrap();
-        crate::dependencies::Git::command()
-            .expect("git not found")
-            .arg("-C")
-            .arg(&workspace)
-            .arg("-c")
-            .arg("user.name=user")
-            .arg("-c")
-            .arg("user.email=user@example.test")
-            .arg("commit")
-            .arg("--quiet")
-            .arg("-m")
-            .arg("init")
-            .status()
-            .unwrap();
-        let user_head_before = crate::dependencies::Git::command()
-            .expect("git not found")
-            .arg("-C")
-            .arg(&workspace)
-            .args(["rev-parse", "HEAD"])
-            .output()
-            .unwrap()
-            .stdout;
+        git_ok(&workspace, &["add", "tracked.txt"]);
+        git_ok(
+            &workspace,
+            &[
+                "-c",
+                "user.name=user",
+                "-c",
+                "user.email=user@example.test",
+                "commit",
+                "--quiet",
+                "-m",
+                "init",
+            ],
+        );
+        // `rev-parse HEAD` must succeed: an unborn HEAD — a fixture whose
+        // commit failed, say on a signing or hook setting in the user's
+        // global config — prints nothing, and "unchanged" would be `"" == ""`.
+        let user_head_before = git_ok(&workspace, &["rev-parse", "HEAD"]).stdout;
 
         let _home = scoped_home(tmp.path());
         let repo = SnapshotRepo::open_or_init(&workspace).unwrap();
@@ -1200,14 +1209,7 @@ mod tests {
         repo.snapshot("post-turn:1").unwrap();
         repo.restore(&id).unwrap();
 
-        let user_head_after = crate::dependencies::Git::command()
-            .expect("git not found")
-            .arg("-C")
-            .arg(&workspace)
-            .args(["rev-parse", "HEAD"])
-            .output()
-            .unwrap()
-            .stdout;
+        let user_head_after = git_ok(&workspace, &["rev-parse", "HEAD"]).stdout;
         assert_eq!(user_head_after, user_head_before);
         assert_eq!(
             std::fs::read_to_string(workspace.join("tracked.txt")).unwrap(),
@@ -1460,12 +1462,18 @@ mod tests {
     #[test]
     fn open_or_init_is_idempotent() {
         let tmp = tempdir().unwrap();
-        let (_r, _h) = make_repo(tmp.path());
-        // Second open should not panic and should reuse the existing
-        // `.git`. We re-open via the public API rather than make_repo to
-        // avoid double-acquiring HOME (the guard would deadlock).
-        drop((_r, _h));
-        let (_r2, _h2) = make_repo(tmp.path());
+        let (repo, home) = make_repo(tmp.path());
+        std::fs::write(repo.work_tree().join("f.txt"), "v").unwrap();
+        let id = repo.snapshot("turn:0").expect("snapshot");
+        let git_dir = repo.git_dir().to_path_buf();
+        drop((repo, home));
+        // A second open lands on the same side repo with its history intact —
+        // not a fresh init that quietly discards the snapshots taken before.
+        let (repo, _home) = make_repo(tmp.path());
+        assert_eq!(repo.git_dir(), git_dir, "the second open reuses the .git");
+        let list = repo.list(10).expect("list");
+        assert_eq!(list.len(), 1, "the earlier snapshot survives the reopen");
+        assert_eq!(list[0].id, id);
     }
 
     #[test]

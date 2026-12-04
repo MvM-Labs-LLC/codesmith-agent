@@ -48,6 +48,13 @@ The prompt prefix loads automatically when the
 child agent boots; the parent's assignment prompt becomes the first
 turn's user message.
 
+A teammate the lead spawns into a tmux / iTerm2 pane runs as a headless
+main agent (`codesmith team-teammate --agent-type <role>`), so it keeps the
+full base prompt — team-tool instructions included — and the role's prompt
+(`SubAgentType::system_prompt()`) is appended after it. The default `team`
+appends nothing. Only the prompt follows the role: the tool surface stays the
+headless set, narrowed by `--allowed-tools` alone.
+
 ## Read-only roles and Plan mode
 
 `explore` is enforced read-only, not merely prompted that way: the child's tool

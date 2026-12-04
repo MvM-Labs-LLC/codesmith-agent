@@ -60,9 +60,9 @@ pub fn write_atomic(path: &Path, contents: &[u8]) -> std::io::Result<()> {
 
 /// Compute the SHA-256 hex digest of a byte slice.
 ///
-/// Single source for the prompt-cache / inspect / rlm paths (ROADMAP §A
-/// slice 42) — previously byte-duplicated across `prefix_cache`,
-/// `prompt_zones`, `tools/handle`, `rlm/session`, and `prompt_inspect`.
+/// Single source for the prompt-cache / rlm paths (ROADMAP §A slice 42) —
+/// previously byte-duplicated across `prefix_cache`, `prompt_zones`,
+/// `tools/handle`, `rlm/session`, and `prompt_inspect` (since removed).
 pub fn sha256_hex(bytes: &[u8]) -> String {
     let mut hasher = Sha256::new();
     hasher.update(bytes);

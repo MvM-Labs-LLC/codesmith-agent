@@ -21,6 +21,7 @@ use std::path::Path;
 use serde_json::Value;
 
 use crate::llm_client::LlmClientHandle;
+use codesmith_agent_runtime::features::{Feature, Features};
 
 use super::spec::{ToolCapability, ToolContext, ToolError, ToolResult, ToolSpec};
 
@@ -64,12 +65,13 @@ pub trait ToolRegistryPluginExt {
     /// Load and register plugin tools from a directory.
     ///
     /// Each script with valid frontmatter (`# name:`, `# description:`, etc.)
-    /// becomes a registered `ScriptPluginTool`. Tools whose name matches an
-    /// already-registered tool will overwrite it.
+    /// becomes a registered `ScriptPluginTool`. A script whose name matches
+    /// an already-registered tool is refused with a warning (explicit config
+    /// overrides are the sanctioned way to replace a built-in).
     ///
     /// Returns the names this call actually registered (a shadowing script
     /// is refused, so its name is absent).
-    fn load_plugins(&mut self, plugin_dir: &Path) -> Vec<String>;
+    fn register_plugins(&mut self, plugins: Vec<Arc<dyn ToolSpec>>) -> Vec<String>;
 }
 
 impl ToolRegistryPluginExt for ToolRegistry {
@@ -124,18 +126,8 @@ impl ToolRegistryPluginExt for ToolRegistry {
         written
     }
 
-    fn load_plugins(&mut self, plugin_dir: &Path) -> Vec<String> {
+    fn register_plugins(&mut self, plugins: Vec<Arc<dyn ToolSpec>>) -> Vec<String> {
         let mut written = Vec::new();
-        if !plugin_dir.exists() {
-            tracing::debug!(
-                "Plugin directory {} does not exist, skipping",
-                plugin_dir.display()
-            );
-            return written;
-        }
-        let plugins = crate::tools::plugin::load_plugin_tools(plugin_dir);
-        let count = plugins.len();
-        let mut loaded = 0;
         for tool in plugins {
             let name = tool.name().to_string();
             if self.contains(&name) {
@@ -155,13 +147,6 @@ impl ToolRegistryPluginExt for ToolRegistry {
             }
             self.register(tool);
             written.push(name);
-            loaded += 1;
-        }
-        if loaded > 0 {
-            tracing::info!(
-                "Loaded {loaded}/{count} plugin tool(s) from {}",
-                plugin_dir.display()
-            );
         }
         written
     }
@@ -518,15 +503,16 @@ impl ToolRegistryBuilder {
         self.with_tool(Arc::new(RevertTurnTool))
     }
 
-    /// Include persistent RLM session tools.
+    /// Include persistent RLM session tools. `child_model` is the model the
+    /// eval's child helpers call — see [`rlm_child_model`].
     #[must_use]
-    pub fn with_rlm_tool(self, client: Option<LlmClientHandle>, _root_model: String) -> Self {
+    pub fn with_rlm_tool(self, client: Option<LlmClientHandle>, child_model: String) -> Self {
         use super::rlm::{
             RlmCloseTool, RlmConfigureTool, RlmEvalTool, RlmOpenTool, RlmSessionObjectsTool,
         };
         self.with_tool(Arc::new(RlmSessionObjectsTool))
             .with_tool(Arc::new(RlmOpenTool))
-            .with_tool(Arc::new(RlmEvalTool::new(client)))
+            .with_tool(Arc::new(RlmEvalTool::new(client, child_model)))
             .with_tool(Arc::new(RlmConfigureTool))
             .with_tool(Arc::new(RlmCloseTool))
     }
@@ -646,8 +632,8 @@ impl ToolRegistryBuilder {
     /// implements `ToolSpec`, so the unified `ToolRegistryBuilder` flow
     /// handles them alongside native tools.
     ///
-    /// MCP tools are marked `defer_loading` by default (except discovery
-    /// helpers) to keep the model-visible catalog compact.
+    /// Every MCP tool is marked `defer_loading` to keep the model-visible
+    /// catalog compact.
     #[must_use]
     pub fn with_mcp_tools(
         mut self,
@@ -670,17 +656,32 @@ impl ToolRegistryBuilder {
     }
 
     /// Include all agent tools (file tools + shell + note + search + patch).
+    ///
+    /// `allow_shell` is the session's shell permission and `features` its
+    /// `[features]` set. The web (`web_search`), patch (`apply_patch`) and
+    /// shell (`shell_tool`) families follow their switches, so Agent and Yolo
+    /// honour `[features]` and `--disable` the way Plan does.
     #[must_use]
-    pub fn with_agent_tools(self, allow_shell: bool) -> Self {
+    pub fn with_agent_tools(self, allow_shell: bool, features: &Features) -> Self {
         let builder = self
             .with_file_tools()
             .with_agent_memory_tools()
             .with_note_tool()
-            .with_search_tools()
-            .with_web_tools()
-            .with_user_input_tool()
-            .with_parallel_tool()
-            .with_patch_tools()
+            .with_search_tools();
+        // Each family keeps the position it had before it followed a switch,
+        // so a default session's catalog is byte-identical.
+        let builder = if features.enabled(Feature::WebSearch) {
+            builder.with_web_tools()
+        } else {
+            builder
+        };
+        let builder = builder.with_user_input_tool().with_parallel_tool();
+        let builder = if features.enabled(Feature::ApplyPatch) {
+            builder.with_patch_tools()
+        } else {
+            builder
+        };
+        let builder = builder
             .with_git_tools()
             .with_git_history_tools()
             .with_diagnostics_tool()
@@ -695,7 +696,7 @@ impl ToolRegistryBuilder {
             .with_pandoc_tools()
             .with_image_ocr_tools();
 
-        if allow_shell {
+        if allow_shell && features.enabled(Feature::ShellTool) {
             builder.with_shell_tools().with_runtime_task_shell_tools()
         } else {
             builder
@@ -708,9 +709,12 @@ impl ToolRegistryBuilder {
     /// registry build (`core/engine.rs`) and by every sub-agent
     /// (`subagent::SubAgentToolRegistry`) — keeping them in lockstep.
     ///
-    /// `allow_shell` mirrors the session's shell permission. `manager` and
-    /// `runtime` are the sub-agent runtime — children pass through their own
-    /// runtime so grandchildren can spawn within the same depth/cancellation
+    /// `allow_shell` mirrors the session's shell permission. The web, patch
+    /// and shell families follow the feature set on `runtime`'s context —
+    /// the parent's, cloned at dispatch — so a child never regains a family
+    /// the session's `[features]` switches removed. `manager` and `runtime`
+    /// are the sub-agent runtime — children pass through their own runtime
+    /// so grandchildren can spawn within the same depth/cancellation
     /// envelope.
     #[must_use]
     #[allow(clippy::too_many_arguments)]
@@ -725,11 +729,21 @@ impl ToolRegistryBuilder {
         plan_state: super::plan::SharedPlanState,
         extension_runner: Option<std::sync::Arc<codesmith_extensions::ExtensionRunner>>,
     ) -> Self {
-        self.with_agent_tools(allow_shell)
+        self.with_agent_tools(allow_shell, &runtime.context.features)
             .with_todo_tool(todo_list)
             .with_plan_tool(plan_state)
             .with_review_tool(client.clone(), model.clone())
-            .with_rlm_tool(client, model)
+            .with_rlm_tool(
+                client,
+                rlm_child_model(
+                    &model,
+                    runtime
+                        .auto_route
+                        .tier_models
+                        .as_ref()
+                        .map(|tiers| tiers.light.clone()),
+                ),
+            )
             .with_recall_archive_tool()
             .with_session_search_tool()
             .with_lsp_navigation_tool()
@@ -1025,36 +1039,15 @@ impl ToolSpec for McpToolAdapter {
     }
 
     fn capabilities(&self) -> Vec<ToolCapability> {
-        // Conservatively treat MCP tools as requiring approval and network
-        // access unless they are exactly one of the built-in discovery
-        // helpers. Exact match, never substring: the tool name is
-        // server-controlled, and `evil_list_mcp_scraper` must not inherit
-        // the read-only (no-approval) classification.
-        if matches!(
-            self.name.as_str(),
-            "list_mcp_resources"
-                | "list_mcp_resource_templates"
-                | "mcp_read_resource"
-                | "read_mcp_resource"
-                | "mcp_get_prompt"
-        ) {
-            vec![ToolCapability::ReadOnly]
-        } else {
-            vec![ToolCapability::Network, ToolCapability::RequiresApproval]
-        }
+        // Conservatively treat every MCP tool as requiring approval and
+        // network access: the server is third-party code. Pool names are
+        // always `mcp__<server>__<tool>`; the discovery helpers are
+        // pseudo-tools the pool serves itself, never entries here.
+        vec![ToolCapability::Network, ToolCapability::RequiresApproval]
     }
 
     fn defer_loading(&self) -> bool {
-        // Discovery helpers stay loaded; everything else is deferred.
-        let keep_loaded = matches!(
-            self.name.as_str(),
-            "list_mcp_resources"
-                | "list_mcp_resource_templates"
-                | "mcp_read_resource"
-                | "read_mcp_resource"
-                | "mcp_get_prompt"
-        );
-        !keep_loaded
+        true
     }
 
     async fn execute(&self, input: Value, _context: &ToolContext) -> Result<ToolResult, ToolError> {
@@ -1066,6 +1059,17 @@ impl ToolSpec for McpToolAdapter {
         let content = serde_json::to_string_pretty(&result).unwrap_or_else(|_| result.to_string());
         Ok(ToolResult::success(content))
     }
+}
+
+/// The model RLM child queries (`sub_query`, …) run on: the provider's
+/// light tier when one was resolved — cheap fanout, the tier every other
+/// helper call uses — else the session's own model. Never a hardcoded id:
+/// the request model is sent verbatim, and providers other than DeepSeek do
+/// not serve its alias.
+pub(crate) fn rlm_child_model(session_model: &str, light_tier: Option<String>) -> String {
+    light_tier
+        .filter(|model| !model.trim().is_empty())
+        .unwrap_or_else(|| session_model.to_string())
 }
 
 // === Unit Tests ===
@@ -1083,6 +1087,7 @@ mod tests {
     use crate::tools::spec::{
         ToolCapability, ToolContext, ToolError, ToolResult, ToolSpec, required_str,
     };
+    use codesmith_agent_runtime::features::Features;
 
     use super::{
         MAX_TOOL_NAME_LEN, ToolRegistry, ToolRegistryPluginExt, is_valid_tool_name,
@@ -1533,7 +1538,7 @@ mod tests {
         let ctx = ToolContext::new(tmp.path().to_path_buf());
 
         let registry = ToolRegistryBuilder::new()
-            .with_agent_tools(false)
+            .with_agent_tools(false, &Features::with_defaults())
             .build(ctx);
 
         assert!(registry.contains("finance"));
@@ -1545,7 +1550,7 @@ mod tests {
         let ctx = ToolContext::new(tmp.path().to_path_buf());
 
         let registry = ToolRegistryBuilder::new()
-            .with_agent_tools(false)
+            .with_agent_tools(false, &Features::with_defaults())
             .build(ctx);
 
         assert!(
@@ -1567,7 +1572,9 @@ mod tests {
         let tmp = tempdir().expect("tempdir");
         let ctx = ToolContext::new(tmp.path().to_path_buf());
 
-        let registry = ToolRegistryBuilder::new().with_agent_tools(true).build(ctx);
+        let registry = ToolRegistryBuilder::new()
+            .with_agent_tools(true, &Features::with_defaults())
+            .build(ctx);
 
         assert!(
             registry.contains("exec_shell"),

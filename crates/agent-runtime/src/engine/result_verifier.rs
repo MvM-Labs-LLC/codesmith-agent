@@ -29,7 +29,8 @@
 //!   execution, not a second unattended one); the call is
 //!   bracketed with [`Callback::on_tool_start`](codesmith_agent::callback::Callback::on_tool_start)
 //!   / `on_tool_end` so hooks and the UI observe it, and it aborts on the
-//!   session cancel token. The replay is also duration-bounded: a command
+//!   cancel token of the turn that produced the claim. The replay is also
+//!   duration-bounded: a command
 //!   whose original run exceeded
 //!   [`REPLAY_SOURCE_DURATION_LIMIT_MS`](self::REPLAY_SOURCE_DURATION_LIMIT_MS "const")
 //!   is skipped as a `verify-error` — re-running it would double that
@@ -96,10 +97,11 @@ const BUILD_CLAIM_PHRASES: &[&str] = &[
 ];
 
 /// Command prefixes that make an `exec_shell` call eligible as a *test*
-/// verification command. A command is eligible when any `&&`/`;`-separated
-/// segment (after stripping leading `VAR=value` assignments) starts with one
-/// of these prefixes — so `cd crate && cargo test` qualifies, as does
-/// `cargo test -- --version`.
+/// verification command. A command is eligible when its last segment (after
+/// stripping leading `VAR=value` assignments) starts with one of these
+/// prefixes — so `cd crate && cargo test` qualifies, as does
+/// `cargo test -- --version`. See `command_matches_kind` for why only the
+/// last segment counts.
 const TEST_COMMAND_PREFIXES: &[&str] = &[
     "cargo test",
     "cargo nextest",
@@ -367,25 +369,54 @@ fn reconstruct_run_tests_command(input: &serde_json::Value) -> Option<String> {
     Some(command)
 }
 
-/// Whether any `&&`/`;`-separated segment of `command` starts with a prefix
-/// of the claimed kind, after stripping leading `VAR=value` assignments.
+/// The text after the line's last command separator (`;`, `|`, `||`, `&&`).
+/// An `&` that is part of a file-descriptor redirect (`2>&1`, `&>`) does not
+/// separate.
+fn after_last_separator(command: &str) -> &str {
+    let bytes = command.as_bytes();
+    let mut start = 0;
+    for (index, byte) in bytes.iter().enumerate() {
+        let separates = match byte {
+            b';' | b'|' => true,
+            b'&' => {
+                let redirects = index > 0 && matches!(bytes[index - 1], b'>' | b'<');
+                let bash_both = bytes.get(index + 1) == Some(&b'>');
+                !redirects && !bash_both
+            }
+            _ => false,
+        };
+        if separates {
+            start = index + 1;
+        }
+    }
+    // Every cut lands right after an ASCII byte, i.e. on a char boundary.
+    command[start..].trim_start()
+}
+
+/// Whether the command's exit status is a verification command's own. The
+/// replay runs through `sh -c`, which reports the status of the line's LAST
+/// command — so only that segment counts: `cd crate && cargo test` qualifies,
+/// while `cargo test 2>&1 | tail -40`, `cargo test; echo done` and
+/// `cargo test && cargo clippy` report `tail`'s / `echo`'s / `clippy`'s status
+/// and would grade something the claim is not about.
 fn command_matches_kind(command: &str, kind: ClaimKind) -> bool {
     let prefixes = match kind {
         ClaimKind::Test => TEST_COMMAND_PREFIXES,
         ClaimKind::Build => BUILD_COMMAND_PREFIXES,
     };
     let lower = command.to_lowercase();
-    lower
-        .split("&&")
-        .flat_map(|seg| seg.split(';'))
-        .any(|segment| {
-            let mut segment = segment.trim();
-            // Strip leading env assignments: `RUSTFLAGS="..." cargo test`.
-            while let Some(rest) = strip_env_assignment(segment) {
-                segment = rest;
-            }
-            prefixes.iter().any(|prefix| segment.starts_with(prefix))
-        })
+    let mut segment = after_last_separator(&lower).trim();
+    // Strip leading env assignments: `RUSTFLAGS="..." cargo test`.
+    while let Some(rest) = strip_env_assignment(segment) {
+        segment = rest;
+    }
+    // A prefix ends at a word boundary: `cargo t` is the `cargo test` alias,
+    // so `cargo tree -i serde` is not a test run.
+    prefixes.iter().any(|prefix| {
+        segment
+            .strip_prefix(prefix)
+            .is_some_and(|rest| rest.is_empty() || rest.starts_with(char::is_whitespace))
+    })
 }
 
 /// Strip one leading `NAME=value` token (quoted or bare); `None` when the
@@ -510,10 +541,12 @@ nothing to re-run\n",
 /// to engine state — the caller decides what to do with the returned block
 /// (push to the pending buffer, emit the event).
 ///
-/// `cancel` aborts an in-flight replay (the session token — a detached
-/// background re-run must die with the session); `callback` brackets the
-/// replay with `on_tool_start`/`on_tool_end` so hooks, extensions, and the
-/// UI observe exactly what the verifier executed.
+/// `cancel` aborts an in-flight replay: the token of the turn that produced
+/// the claim, so an Esc on that turn stops it (a later turn's Esc does not
+/// reach it; the engine's lifetime token covers shutdown at the call site).
+/// Dropping the replay future kills the process it re-ran. `callback`
+/// brackets the replay with `on_tool_start`/`on_tool_end` so hooks,
+/// extensions, and the UI observe exactly what the verifier executed.
 pub(crate) async fn verify_claim(
     dispatcher: Option<Arc<dyn crate::tool_dispatch::ToolDispatcher>>,
     callback: Option<Arc<dyn Callback>>,
@@ -643,13 +676,16 @@ fn verdict_from_tool_result(
 
     let kind = if sandbox_denied {
         ResultVerdict::VerifyError
-    } else if status == "timedout" || status == "killed" {
+    } else if matches!(status.as_str(), "timedout" | "killed" | "running") {
         // `{:?}` of `ShellStatus`, lowercased: "timedout" does not contain
         // "timeout" — an exact match. Checked BEFORE the exit-code arms:
         // killed/timed-out re-runs often still carry an exit code (SIGKILL
         // → 137, SIGTERM → 143, GNU timeout → 124), which would otherwise
         // masquerade as `VerifiedFail` ("claim mismatch") instead of
-        // `VerifyError`.
+        // `VerifyError`. A `Running` status (Ctrl+B moved the re-run to the
+        // background) carries `exit_code: null` and `success: true` — the
+        // fallbacks below would grade a run that has not finished as
+        // `VerifiedPass`.
         ResultVerdict::VerifyError
     } else if exit_code == Some(0) {
         ResultVerdict::VerifiedPass
@@ -666,7 +702,9 @@ fn verdict_from_tool_result(
         ResultVerdict::VerifyError if sandbox_denied => {
             Some("sandbox denied the replayed command".to_string())
         }
-        ResultVerdict::VerifyError if status == "timedout" || status == "killed" => {
+        ResultVerdict::VerifyError
+            if matches!(status.as_str(), "timedout" | "killed" | "running") =>
+        {
             Some(format!("re-run did not complete (status: {status})"))
         }
         _ => None,
@@ -869,6 +907,46 @@ mod tests {
         assert_eq!(cmd.tool_use_id, "t1");
     }
 
+    /// The replay reports the status of the line's LAST command, so a
+    /// piped / `;`-chained test command is not eligible — `tail`'s exit code
+    /// graded a failing suite as verified-pass.
+    #[test]
+    fn only_the_last_command_of_a_line_can_be_verified() {
+        for command in [
+            "cargo test 2>&1 | tail -40",
+            "cargo test; echo done",
+            "cargo test || true",
+            "cargo test && cargo clippy -- -D warnings",
+        ] {
+            let msgs = [assistant_tool_use(
+                "t1",
+                "exec_shell",
+                json!({"command": command}),
+            )];
+            assert!(
+                find_verification_command(&msgs, ClaimKind::Test).is_none(),
+                "must not qualify: {command}"
+            );
+        }
+        // The verification command as the line's last command still does.
+        for command in [
+            "cd crates/tui && cargo test",
+            "cargo clippy && cargo test",
+            "cargo test > test.log 2>&1",
+            "cargo test 2>&1",
+        ] {
+            let msgs = [assistant_tool_use(
+                "t1",
+                "exec_shell",
+                json!({"command": command}),
+            )];
+            assert!(
+                find_verification_command(&msgs, ClaimKind::Test).is_some(),
+                "must qualify: {command}"
+            );
+        }
+    }
+
     #[test]
     fn env_prefixed_commands_qualify() {
         let msgs = [assistant_tool_use(
@@ -877,6 +955,30 @@ mod tests {
             json!({"command": "RUSTFLAGS=\"-D warnings\" cargo test"}),
         )];
         assert!(find_verification_command(&msgs, ClaimKind::Test).is_some());
+    }
+
+    #[test]
+    fn prefixes_end_at_a_word_boundary() {
+        for command in ["cargo t", "cargo t --lib", "cargo test"] {
+            let msgs = [assistant_tool_use(
+                "t1",
+                "exec_shell",
+                json!({"command": command}),
+            )];
+            assert!(
+                find_verification_command(&msgs, ClaimKind::Test).is_some(),
+                "must qualify: {command}"
+            );
+        }
+        let msgs = [assistant_tool_use(
+            "t1",
+            "exec_shell",
+            json!({"command": "cargo tree -i serde"}),
+        )];
+        assert!(
+            find_verification_command(&msgs, ClaimKind::Test).is_none(),
+            "`cargo t` matched `cargo tree`"
+        );
     }
 
     #[test]
@@ -895,17 +997,49 @@ mod tests {
 
     #[test]
     fn build_claims_do_not_replay_test_commands_and_vice_versa() {
-        let msgs = [assistant_tool_use(
+        // A transcript holding only a build command: a test claim skips it,
+        // a build claim replays it.
+        let build_only = [assistant_tool_use(
             "t1",
             "exec_shell",
             json!({"command": "cargo build"}),
         )];
-        assert!(find_verification_command(&msgs, ClaimKind::Test).is_none());
+        assert!(
+            find_verification_command(&build_only, ClaimKind::Test).is_none(),
+            "a test claim must not replay a build command"
+        );
         assert_eq!(
-            find_verification_command(&msgs, ClaimKind::Build)
+            find_verification_command(&build_only, ClaimKind::Build)
                 .expect("build command found")
                 .tool_use_id,
             "t1"
+        );
+        // And vice versa — a transcript holding only a test command: a build
+        // claim skips it, a test claim replays it.
+        let test_only = [assistant_tool_use(
+            "t2",
+            "exec_shell",
+            json!({"command": "cargo test"}),
+        )];
+        assert!(
+            find_verification_command(&test_only, ClaimKind::Build).is_none(),
+            "a build claim must not replay a test command"
+        );
+        assert_eq!(
+            find_verification_command(&test_only, ClaimKind::Test)
+                .expect("test command found")
+                .tool_use_id,
+            "t2"
+        );
+        // The other test-command shape: a `run_tests` call is test-only too.
+        let run_tests = [assistant_tool_use(
+            "t3",
+            "run_tests",
+            json!({"args": "--lib"}),
+        )];
+        assert!(
+            find_verification_command(&run_tests, ClaimKind::Build).is_none(),
+            "a build claim must not replay a run_tests call"
         );
     }
 
@@ -1121,6 +1255,35 @@ mod tests {
             assert_eq!(block.kind, ResultVerdict::VerifyError, "status {status}");
             assert!(block.error_reason.is_some(), "status {status}");
         }
+    }
+
+    /// A replay moved to the background (`status: Running`, null exit
+    /// code, `success: true`) has not finished: never a pass.
+    #[test]
+    fn running_replay_is_an_error_never_a_pass() {
+        let claim = DetectedClaim {
+            kind: ClaimKind::Test,
+            phrase: "tests pass".to_string(),
+        };
+        let command = VerificationCommand {
+            replay_input: json!({"command": "cargo test"}),
+            display_command: "cargo test".to_string(),
+            tool_name: "exec_shell".to_string(),
+            tool_use_id: "t-running".to_string(),
+            source_duration_ms: None,
+        };
+        let block = verdict_from_tool_result(
+            claim,
+            &command,
+            ToolResult {
+                canonical: None,
+                content: "Command moved to background".to_string(),
+                success: true,
+                metadata: Some(json!({"status": "Running", "exit_code": null})),
+            },
+        );
+        assert_eq!(block.kind, ResultVerdict::VerifyError);
+        assert!(block.error_reason.is_some());
     }
 
     #[test]

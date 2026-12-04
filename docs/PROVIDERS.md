@@ -82,6 +82,10 @@ For base URL and model selection, prefer:
 - `CODESMITH_BASE_URL` / `CODESMITH_MODEL` for the active provider.
 - Provider-specific base URL/model env vars when listed below.
 
+A provider-specific `*_BASE_URL` is a fallback after the `base_url` saved in
+config.toml; `CODESMITH_BASE_URL` still comes ahead of it (it forwards the
+top-level `--base-url`).
+
 Both loopback and non-local `http://` base URLs are accepted (self-hosted
 and LAN runtimes); there is no opt-in gate for plain HTTP. Prefer `https://`
 endpoints for anything reachable over the internet.

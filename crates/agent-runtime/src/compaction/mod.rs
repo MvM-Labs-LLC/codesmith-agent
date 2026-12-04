@@ -101,14 +101,14 @@ impl Default for CompactionConfig {
             // ON BY DEFAULT since v0.8.6 (#402 P0 survivability) — but the
             // engine-level `auto_compact` setting was flipped OFF in v0.8.11
             // (#665) so this default is mostly a fallback for code paths
-            // that build a `CompactionConfig` without going through
-            // `compaction_threshold_for_model_and_effort`. Real per-model
-            // values are still derived through that helper.
+            // that build a `CompactionConfig` without a host-derived trigger.
+            // Real values come from the host (`Config::compaction_threshold`
+            // → `compaction_threshold_for_window`).
             enabled: true,
-            // Provider-neutral default: near the effective context window after
-            // reserving summary output and a safety buffer. Real call sites
-            // override this via `compaction_threshold_for_model_and_effort`,
-            // which caps windows >=400K at 4/5 of the window.
+            // Provider-neutral default: near a 1M window after reserving
+            // summary output and a safety buffer. Not bounded by the preflight
+            // input budget the way the host-derived trigger is — a real turn
+            // always carries that trigger instead.
             token_threshold: 967_000,
             model: DEFAULT_TEXT_MODEL.to_string(),
             summary_model: None,
@@ -318,7 +318,10 @@ impl TokenUsageAnchor {
 /// when one is available: the anchor fixes the absolute level and only the
 /// messages appended since are estimated (same conservative factor and
 /// framing). Falls back to the pure estimate when no anchor exists or the
-/// history was rewritten past it (compaction / rewind shrank it).
+/// history was rewritten at or past the anchor (compaction / rewind shrank
+/// it, or its boundary message changed). At equal length the reading is the
+/// whole answer: the anchored request covered exactly these messages, so
+/// the incremental term is empty.
 #[must_use]
 pub fn estimate_input_tokens_anchored(
     messages: &[Message],
@@ -328,7 +331,7 @@ pub fn estimate_input_tokens_anchored(
     let Some(anchor) = anchor else {
         return estimate_input_tokens_conservative(messages, system);
     };
-    if anchor.messages_len >= messages.len() {
+    if anchor.messages_len > messages.len() {
         return estimate_input_tokens_conservative(messages, system);
     }
     // Rewrite guard: the length check above only sees shrinkage. Compare
@@ -336,6 +339,9 @@ pub fn estimate_input_tokens_anchored(
     // same index — a same-length-or-longer history whose boundary differs
     // was rewritten past the anchor (rewind-and-regrow, splice), and the
     // anchor's absolute level describes messages that no longer exist.
+    // Only the boundary message is hashed: a rewrite that leaves it
+    // byte-identical while changing an earlier message is not caught, here
+    // or in the longer-than-anchor case.
     if anchor.messages_len > 0
         && TokenUsageAnchor::digest_boundary(&messages[..anchor.messages_len])
             != anchor.boundary_digest

@@ -21,6 +21,7 @@
 //! (an exit-0 script's prose is its result).
 
 use std::path::{Path, PathBuf};
+use std::pin::Pin;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -36,6 +37,11 @@ use crate::config::ToolOverride;
 
 /// Timeout for plugin script execution (120 seconds).
 const PLUGIN_EXECUTION_TIMEOUT: Duration = Duration::from_secs(120);
+
+/// Grace the stdin writer and the pipe readers get once the script has
+/// exited. A background child that inherited a pipe (`watcher &`) never
+/// EOFs; the runner used to wait here for as long as it lived.
+const PLUGIN_PIPE_GRACE: Duration = Duration::from_secs(2);
 
 /// Cap on plugin child output per stream: stdout is expected to be a
 /// parseable `ToolResult` JSON (KBs in practice); anything past this is a
@@ -61,8 +67,10 @@ struct ScriptPluginTool {
     metadata: PluginMetadata,
     /// Absolute path to the script.
     script_path: PathBuf,
-    /// Optional static arguments passed before the JSON input.
-    args: Vec<String>,
+    /// Interpreter and its arguments, resolved from the shebang when the
+    /// tool was built: reading the script on every call blocked the runtime
+    /// thread. The per-call input rides stdin.
+    command: (String, Vec<String>),
 }
 
 impl std::fmt::Debug for ScriptPluginTool {
@@ -100,15 +108,14 @@ impl ToolSpec for ScriptPluginTool {
         // A plugin script's frontmatter is author-controlled and must never
         // downgrade its own gate: plugins always run behind approval. The
         // `approval:` frontmatter key is metadata only. (Config-authored
-        // command overrides are the user's own trust decision and keep
-        // their configured level.)
+        // command overrides are the user's own trust decision and run at
+        // `Suggest`.)
         ApprovalRequirement::Required
     }
 
     async fn execute(&self, input: Value, _context: &ToolContext) -> Result<ToolResult, ToolError> {
-        let (interpreter, script_args) = script_command_parts(&self.script_path, &self.args);
         let label = self.script_path.display().to_string();
-        run_plugin_child(&interpreter, &script_args, &label, input).await
+        run_plugin_child(&self.command.0, &self.command.1, &label, input).await
     }
 }
 
@@ -289,11 +296,17 @@ async fn run_plugin_child_raw(
     // child.
     codesmith_agent_runtime::shell_manager::tokio_own_process_group(cmd);
 
-    let mut child = cmd
-        .spawn()
-        .map_err(|e| ToolError::execution_failed(format!("failed to spawn {label}: {e}")))?;
+    // Name the program that failed to start: for a script plugin `label`
+    // is the script, and the thing that is missing is its interpreter.
+    let program = cmd.as_std().get_program().to_string_lossy().into_owned();
+    let mut child = cmd.spawn().map_err(|e| {
+        ToolError::execution_failed(format!("failed to spawn `{program}` ({label}): {e}"))
+    })?;
 
-    let stdin_writer = child.stdin.take().map(|mut stdin| {
+    // Captured before the wait: once the child is reaped `child.id()` is
+    // `None`, and the group could no longer be signalled.
+    let child_pid = child.id();
+    let mut stdin_writer = child.stdin.take().map(|mut stdin| {
         tokio::spawn(async move {
             if stdin.write_all(&input_bytes).await.is_ok() {
                 let _ = stdin.shutdown().await;
@@ -305,10 +318,10 @@ async fn run_plugin_child_raw(
     // memory stays bounded no matter how much the script prints.
     let mut stdout = child.stdout.take().expect("stdout piped above");
     let mut stderr = child.stderr.take().expect("stderr piped above");
-    let stdout_task = tokio::spawn(async move {
+    let mut stdout_task = tokio::spawn(async move {
         codesmith_agent_runtime::utils::read_capped(&mut stdout, PLUGIN_OUTPUT_CAP_BYTES).await
     });
-    let stderr_task = tokio::spawn(async move {
+    let mut stderr_task = tokio::spawn(async move {
         codesmith_agent_runtime::utils::read_capped(&mut stderr, PLUGIN_OUTPUT_CAP_BYTES).await
     });
 
@@ -325,11 +338,51 @@ async fn run_plugin_child_raw(
         }
     };
 
-    if let Some(stdin_writer) = stdin_writer {
-        let _ = stdin_writer.await;
-    }
-    let (stdout_kept, stdout_dropped) = stdout_task.await.unwrap_or_default();
-    let (stderr_kept, stderr_dropped) = stderr_task.await.unwrap_or_default();
+    // The script has exited. A background child that inherited one of the
+    // pipes, or one holding stdin it never reads, keeps these joins from
+    // finishing. Give them a short grace, then take the process group down —
+    // that closes the pipes — and collect what was read.
+    let stdout_abort = stdout_task.abort_handle();
+    let stderr_abort = stderr_task.abort_handle();
+    let drained = {
+        let drain = {
+            let stdin_writer = &mut stdin_writer;
+            let stdout_task = &mut stdout_task;
+            let stderr_task = &mut stderr_task;
+            async move {
+                if let Some(stdin_writer) = stdin_writer.as_mut() {
+                    let _ = Pin::new(&mut *stdin_writer).as_mut().await;
+                }
+                (
+                    Pin::new(&mut *stdout_task)
+                        .as_mut()
+                        .await
+                        .unwrap_or_default(),
+                    Pin::new(&mut *stderr_task)
+                        .as_mut()
+                        .await
+                        .unwrap_or_default(),
+                )
+            }
+        };
+        tokio::pin!(drain);
+        match tokio::time::timeout(PLUGIN_PIPE_GRACE, drain.as_mut()).await {
+            Ok(drained) => Some(drained),
+            Err(_) => {
+                codesmith_agent_runtime::shell_manager::kill_process_group_of_opt(child_pid);
+                tokio::time::timeout(PLUGIN_PIPE_GRACE, drain.as_mut())
+                    .await
+                    .ok()
+            }
+        }
+    };
+    let Some(((stdout_kept, stdout_dropped), (stderr_kept, stderr_dropped))) = drained else {
+        stdout_abort.abort();
+        stderr_abort.abort();
+        return Err(ToolError::execution_failed(format!(
+            "{label}: the script exited but its output pipes never closed"
+        )));
+    };
     let dropped = stdout_dropped + stderr_dropped;
 
     if status.success() {
@@ -441,10 +494,21 @@ pub fn parse_frontmatter(content: &str) -> PluginMetadata {
     }
 }
 
-/// Read the first 4 KB of a file and parse its frontmatter.
+/// Read the first 20 lines of a file (to a 256 kB bound) and parse its
+/// frontmatter. A byte cap cut a long `# schema:` line mid-JSON and
+/// silently registered the permissive schema instead.
 fn read_script_metadata(path: &Path) -> Option<PluginMetadata> {
-    let mut file = std::fs::File::open(path).ok()?;
-    let content = read_prefix_to_string(&mut file, 4096)?;
+    use std::io::{BufRead as _, Read as _};
+    let file = std::fs::File::open(path).ok()?;
+    let mut lines = std::io::BufReader::new(file.take(256 * 1024)).lines();
+    let mut content = String::new();
+    for _ in 0..20 {
+        let Some(line) = lines.next() else {
+            break;
+        };
+        content.push_str(&line.ok()?);
+        content.push('\n');
+    }
     let meta = parse_frontmatter(&content);
     // Require at least the `name` field to consider it a valid plugin.
     if meta.name == "unnamed-plugin" {
@@ -460,7 +524,8 @@ fn read_script_metadata(path: &Path) -> Option<PluginMetadata> {
 /// Scan a directory for plugin script files with frontmatter headers.
 ///
 /// Files are considered eligible when:
-/// - They are regular files (not directories, not symlinks)
+/// - They are not directories (a symlink to a script is loaded: a
+///   user-owned link is a legitimate way to expose one)
 /// - They don't start with `.` (hidden files)
 /// - They are not `README.md`
 /// - Their first 20 lines contain `# name:` frontmatter
@@ -514,8 +579,8 @@ pub fn load_plugin_tools(plugin_dir: &Path) -> Vec<Arc<dyn ToolSpec>> {
         );
         tools.push(Arc::new(ScriptPluginTool {
             metadata: meta,
-            script_path: path,
-            args: Vec::new(),
+            script_path: path.clone(),
+            command: script_command_parts(&path, &[]),
         }));
     }
 
@@ -561,10 +626,11 @@ pub fn tool_from_override(
             // tool instead of replacing the intended built-in.
             meta.name = tool_name.to_string();
 
+            let command = script_command_parts(&script_path, &args.clone().unwrap_or_default());
             Some(Arc::new(ScriptPluginTool {
                 metadata: meta,
                 script_path,
-                args: args.clone().unwrap_or_default(),
+                command,
             }) as Arc<dyn ToolSpec>)
         }
         ToolOverride::Command { command, args } => {
@@ -578,9 +644,9 @@ pub fn tool_from_override(
                 input_schema: serde_json::json!({"type": "object"}),
                 command: command.clone(),
                 args: cmd_args,
-                // User-authored config overrides keep the gate the config
-                // asks for (the user is the trust principal here, unlike a
-                // script's own frontmatter).
+                // Command overrides run at `Suggest`: the user authored
+                // the command. Script plugins, `Script` overrides included,
+                // are always `Required`.
                 approval: ApprovalRequirement::Suggest,
             }) as Arc<dyn ToolSpec>)
         }
@@ -773,6 +839,71 @@ echo hello
         std::process::exit(0);
     }
 
+    /// A script that leaves a background child holding stdout (a watcher
+    /// started with `&`): the runner used to wait for its EOF until the
+    /// user cancelled the turn.
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_background_child_holding_the_pipes_does_not_hang_the_runner() {
+        let mut cmd = tokio::process::Command::new("/bin/sh");
+        cmd.args([
+            "-c",
+            "sleep 30 & printf '%s\\n' '{\"content\":\"started\",\"success\":true}'",
+        ]);
+
+        let result = tokio::time::timeout(
+            Duration::from_secs(15),
+            run_plugin_child_raw(&mut cmd, "watcher", serde_json::json!({})),
+        )
+        .await
+        .expect("the runner must not wait for the background child's EOF")
+        .expect("the script's own output is returned");
+
+        assert_eq!(result.content, "started");
+    }
+
+    /// A `.py` plugin on a machine without `python` used to report the
+    /// script path as the thing that could not be spawned.
+    #[tokio::test]
+    async fn a_failed_spawn_names_the_program() {
+        let err = run_plugin_child(
+            "codesmith-no-such-binary-xyz",
+            &[],
+            "label",
+            serde_json::json!({}),
+        )
+        .await
+        .expect_err("the binary does not exist")
+        .to_string();
+        assert!(err.contains("codesmith-no-such-binary-xyz"), "{err}");
+    }
+
+    /// A `# schema:` line longer than 4 KiB used to be cut mid-JSON: the
+    /// tool was registered with the permissive schema and no properties.
+    #[test]
+    fn a_long_schema_line_is_read_whole() {
+        let dir = TempDir::new().unwrap();
+        let script = dir.path().join("wide-schema.sh");
+        let schema = serde_json::json!({
+            "type": "object",
+            "properties": {
+                "query": {"type": "string", "description": "q".repeat(4200)}
+            },
+            "required": ["query"]
+        });
+        std::fs::write(
+            &script,
+            format!("# name: wide\n# description: wide schema\n# schema: {schema}\n"),
+        )
+        .unwrap();
+
+        let tools = load_plugin_tools(dir.path());
+        assert_eq!(tools.len(), 1);
+        let schema = tools[0].input_schema();
+        assert!(schema["properties"]["query"].is_object(), "{schema}");
+        assert_eq!(schema["required"][0], "query");
+    }
+
     #[test]
     fn test_scan_plugin_dir_finds_scripts() {
         let dir = TempDir::new().unwrap();
@@ -902,7 +1033,7 @@ echo hello
         let tool = ScriptPluginTool {
             metadata: meta,
             script_path: PathBuf::from("/nonexistent/x.sh"),
-            args: Vec::new(),
+            command: (String::new(), Vec::new()),
         };
         assert_eq!(tool.approval_requirement(), ApprovalRequirement::Required);
     }

@@ -21,7 +21,7 @@ use crate::types::{
 
 /// Current store schema version. Bump on any breaking shape change; older
 /// databases are dropped and rebuilt on open.
-pub const SCHEMA_VERSION: i64 = 1;
+pub const SCHEMA_VERSION: i64 = 3;
 
 const CREATE_SCHEMA_SQL: &str = "
 CREATE TABLE meta(key TEXT PRIMARY KEY, value TEXT NOT NULL);
@@ -43,19 +43,26 @@ CREATE TABLE symbols(
     col INTEGER NOT NULL,
     end_line INTEGER NOT NULL,
     end_col INTEGER NOT NULL,
-    signature TEXT
+    signature TEXT,
+    name_lower TEXT NOT NULL
 );
 CREATE INDEX idx_symbols_name ON symbols(name);
 CREATE INDEX idx_symbols_kind ON symbols(kind);
+CREATE INDEX idx_symbols_file ON symbols(file_id);
 CREATE TABLE occurrences(
     id INTEGER PRIMARY KEY,
     file_id INTEGER NOT NULL REFERENCES files(id) ON DELETE CASCADE,
     name TEXT NOT NULL,
     role TEXT NOT NULL,
-    line INTEGER NOT NULL
+    line INTEGER NOT NULL,
+    name_lower TEXT NOT NULL
 );
 CREATE INDEX idx_occurrences_name ON occurrences(name);
+CREATE INDEX idx_occurrences_file ON occurrences(file_id);
 ";
+// `name_lower` is the name lowercased in Rust: SQLite's `lower()`
+// folds A-Z only, so a capital outside that range could not be
+// found by a case-insensitive lookup.
 
 /// Stable on-disk directory key for a workspace root.
 #[must_use]
@@ -200,14 +207,14 @@ impl IndexStore {
         Ok(id)
     }
 
-    /// Delete every symbol and occurrence row. Dirty detection is
-    /// (mtime, size)-only, so a backend or enabled-language change must
-    /// purge stale extractor output — unchanged files would otherwise
-    /// never be re-extracted and would serve mixed old/new rows forever.
+    /// Delete every inventory row, cascading to its symbols and
+    /// occurrences. Dirty detection is (mtime, size)-only, so a backend
+    /// change must purge stale extractor output — and the inventory rows
+    /// with it, or the unchanged files are never dirty again and the
+    /// index stays empty until each one changes.
     pub fn clear_symbols(&self) -> Result<()> {
         let conn = self.conn.lock().expect("index store mutex poisoned");
-        conn.execute("DELETE FROM occurrences", [])?;
-        conn.execute("DELETE FROM symbols", [])?;
+        conn.execute("DELETE FROM files", [])?;
         Ok(())
     }
 
@@ -245,8 +252,8 @@ impl IndexStore {
         let file_id = tx.last_insert_rowid();
         for symbol in &extraction.symbols {
             tx.execute(
-                "INSERT INTO symbols(file_id, name, kind, container, line, col, end_line, end_col, signature)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+                "INSERT INTO symbols(file_id, name, kind, container, line, col, end_line, end_col, signature, name_lower)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
                 params![
                     file_id,
                     symbol.name,
@@ -257,13 +264,14 @@ impl IndexStore {
                     symbol.location.end_line,
                     symbol.location.end_col,
                     symbol.signature,
+                    symbol.name.to_lowercase(),
                 ],
             )?;
         }
         for occurrence in &extraction.occurrences {
             tx.execute(
-                "INSERT INTO occurrences(file_id, name, role, line)
-                 VALUES (?1, ?2, ?3, ?4)",
+                "INSERT INTO occurrences(file_id, name, role, line, name_lower)
+                 VALUES (?1, ?2, ?3, ?4, ?5)",
                 params![
                     file_id,
                     occurrence.name,
@@ -272,10 +280,28 @@ impl IndexStore {
                         OccurrenceRole::Reference => "reference",
                     },
                     occurrence.line,
+                    occurrence.name.to_lowercase(),
                 ],
             )?;
         }
         tx.commit()?;
+        Ok(())
+    }
+
+    /// Every distinct symbol name the index defines.
+    pub fn symbol_names(&self) -> Result<HashSet<String>> {
+        let conn = self.conn.lock().expect("index store mutex poisoned");
+        let mut stmt = conn.prepare("SELECT DISTINCT name FROM symbols")?;
+        let names = stmt
+            .query_map([], |row| row.get::<_, String>(0))?
+            .collect::<std::result::Result<HashSet<String>, _>>()?;
+        Ok(names)
+    }
+
+    /// Make a file look changed, so the next refresh re-extracts it.
+    pub fn mark_stale(&self, path: &str) -> Result<()> {
+        let conn = self.conn.lock().expect("index store mutex poisoned");
+        conn.execute("UPDATE files SET mtime_ms = -1 WHERE path = ?1", [path])?;
         Ok(())
     }
 
@@ -317,23 +343,32 @@ impl IndexStore {
     }
 
     /// Case-insensitive substring search over symbol definitions with
-    /// exact → prefix → substring ranking. Kind filtering happens in SQL;
-    /// the file glob and ranking happen here.
+    /// exact → prefix → substring ranking. Kind filtering and ranking
+    /// happen in SQL; the file glob is applied here while the ranked rows
+    /// stream.
     pub fn search_symbols(&self, query: &SymbolQuery) -> Result<Vec<Symbol>> {
         if query.query.is_empty() {
             bail!("symbol search query must not be empty");
         }
         let needle = query.query.to_lowercase();
-        // `clamp` panics when limit > 500 (min > max); min/max cannot
-        // invert.
-        let fetch_cap = query.limit.saturating_mul(4).min(500).max(query.limit);
         let conn = self.conn.lock().expect("index store mutex poisoned");
+        // Ranked in SQL — exact name, then prefix, then substring; a
+        // shorter name and an earlier path break ties — so a LIMIT cannot
+        // cut a better match. With a file glob nothing is cut in SQL: the
+        // glob only applies after the read.
         let base_sql = "SELECT s.name, s.kind, s.container, f.path, s.line, s.col, s.end_line, s.end_col, s.signature
                         FROM symbols s JOIN files f ON f.id = s.file_id
-                        WHERE instr(lower(s.name), ?1) > 0";
-        let sql = match query.kind {
-            Some(_kind) => format!("{base_sql} AND s.kind = ?2 LIMIT ?3"),
-            None => format!("{base_sql} LIMIT ?2"),
+                        WHERE instr(s.name_lower, ?1) > 0";
+        let order_sql = "ORDER BY (s.name_lower = ?1) DESC,
+                        (substr(s.name_lower, 1, length(?1)) = ?1) DESC,
+                        length(s.name),
+                        f.path";
+        let kind = query.kind.as_ref().map(|kind| kind.as_str());
+        let sql = match (&kind, query.file_glob.as_deref()) {
+            (Some(_), None) => format!("{base_sql} AND s.kind = ?2 {order_sql} LIMIT ?3"),
+            (None, None) => format!("{base_sql} {order_sql} LIMIT ?2"),
+            (Some(_), Some(_)) => format!("{base_sql} AND s.kind = ?2 {order_sql}"),
+            (None, Some(_)) => format!("{base_sql} {order_sql}"),
         };
         let mut stmt = conn.prepare(&sql)?;
         let map_row = |row: &rusqlite::Row<'_>| -> rusqlite::Result<Symbol> {
@@ -351,27 +386,31 @@ impl IndexStore {
                 signature: row.get(8)?,
             })
         };
-        let mut candidates = match query.kind {
-            Some(kind) => stmt
-                .query_map(params![needle, kind.as_str(), fetch_cap], map_row)?
-                .collect::<std::result::Result<Vec<_>, _>>()?,
-            None => stmt
-                .query_map(params![needle, fetch_cap], map_row)?
-                .collect::<std::result::Result<Vec<_>, _>>()?,
-        };
-        drop(stmt);
         let glob = query.file_glob.as_deref().map(GlobMatcher::new);
-        if let Some(matcher) = glob.as_ref() {
-            candidates.retain(|s| matcher.matches(&s.path));
+        let mut candidates = Vec::new();
+        {
+            let mut rows = match (&kind, query.file_glob.as_deref()) {
+                (Some(kind), None) => {
+                    stmt.query_map(params![needle, kind, query.limit], map_row)?
+                }
+                (None, None) => stmt.query_map(params![needle, query.limit], map_row)?,
+                (Some(kind), Some(_)) => stmt.query_map(params![needle, kind], map_row)?,
+                (None, Some(_)) => stmt.query_map(params![needle], map_row)?,
+            };
+            for row in rows.by_ref() {
+                let symbol = row?;
+                if glob
+                    .as_ref()
+                    .is_some_and(|matcher| !matcher.matches(&symbol.path))
+                {
+                    continue;
+                }
+                if candidates.len() >= query.limit {
+                    break;
+                }
+                candidates.push(symbol);
+            }
         }
-        let needle_ci = needle;
-        candidates.sort_by(|a, b| {
-            symbol_rank(&a.name, &needle_ci)
-                .cmp(&symbol_rank(&b.name, &needle_ci))
-                .then_with(|| a.name.len().cmp(&b.name.len()))
-                .then_with(|| a.path.cmp(&b.path))
-        });
-        candidates.truncate(query.limit);
         Ok(candidates)
     }
 
@@ -381,11 +420,11 @@ impl IndexStore {
         let mut stmt = conn.prepare(
             "SELECT s.name, s.kind, s.container, f.path, s.line, s.col, s.end_line, s.end_col, s.signature
              FROM symbols s JOIN files f ON f.id = s.file_id
-             WHERE lower(s.name) = lower(?1)
+             WHERE s.name_lower = ?1
              ORDER BY f.path, s.line",
         )?;
         let symbols = stmt
-            .query_map(params![name], |row| {
+            .query_map(params![name.to_lowercase()], |row| {
                 Ok(Symbol {
                     name: row.get(0)?,
                     kind: kind_from_str(&row.get::<_, String>(1)?).unwrap_or(SymbolKind::Function),
@@ -411,11 +450,11 @@ impl IndexStore {
         let mut stmt = conn.prepare(
             "SELECT o.name, o.role, f.path, o.line
              FROM occurrences o JOIN files f ON f.id = o.file_id
-             WHERE lower(o.name) = lower(?1)
+             WHERE o.name_lower = ?1
              ORDER BY f.path, o.line",
         )?;
         let occurrences = stmt
-            .query_map(params![name], |row| {
+            .query_map(params![name.to_lowercase()], |row| {
                 Ok(Occurrence {
                     name: row.get(0)?,
                     role: if row.get::<_, String>(1)?.as_str() == "definition" {
@@ -498,19 +537,6 @@ fn kind_from_str(value: &str) -> Option<SymbolKind> {
         .iter()
         .copied()
         .find(|k| k.as_str() == value)
-}
-
-/// Rank a candidate name against the (lowercased) needle: exact match
-/// ranks best, then prefix, then plain substring.
-fn symbol_rank(name: &str, needle: &str) -> u8 {
-    let lower = name.to_lowercase();
-    if lower == needle {
-        0
-    } else if lower.starts_with(needle) {
-        1
-    } else {
-        2
-    }
 }
 
 #[cfg(test)]
@@ -605,7 +631,7 @@ mod tests {
                 |r| r.get(0),
             )
             .expect("schema_version row");
-        assert_eq!(version, "1");
+        assert_eq!(version, SCHEMA_VERSION.to_string());
     }
 
     #[test]
@@ -721,6 +747,61 @@ mod tests {
         assert!(glob_hits.iter().all(|s| s.path == "src/other.rs"));
     }
 
+    /// The SQL LIMIT used to cut rows in insertion order, before the
+    /// ranking and before the file glob: an exact match in a late file
+    /// was dropped behind hundreds of substring hits, and a glob on that
+    /// file reported nothing.
+    #[test]
+    fn search_symbols_ranks_before_cutting_and_streams_a_glob() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let store = store_in(&tmp);
+        let symbol = |name: &str| Symbol {
+            name: name.into(),
+            kind: SymbolKind::Struct,
+            container: None,
+            path: String::new(),
+            location: Location {
+                line: 1,
+                col: 1,
+                end_line: 1,
+                end_col: 1,
+            },
+            signature: None,
+        };
+        let mut many = Extraction::default();
+        for i in 0..250 {
+            many.symbols.push(symbol(&format!("config_{i}")));
+        }
+        store
+            .replace_file(&file_entry("a.rs"), &many)
+            .expect("insert a.rs");
+        store
+            .replace_file(
+                &file_entry("z.rs"),
+                &Extraction {
+                    symbols: vec![symbol("Config"), symbol("z_config")],
+                    ..Extraction::default()
+                },
+            )
+            .expect("insert z.rs");
+
+        let query = |file_glob: Option<&str>| SymbolQuery {
+            query: "config".into(),
+            kind: None,
+            file_glob: file_glob.map(Into::into),
+            limit: 50,
+        };
+        let hits = store.search_symbols(&query(None)).expect("search");
+        assert_eq!(hits.len(), 50);
+        assert_eq!(hits[0].name, "Config", "the exact match ranks first");
+
+        let globbed = store
+            .search_symbols(&query(Some("z.rs")))
+            .expect("glob search");
+        let names: Vec<&str> = globbed.iter().map(|s| s.name.as_str()).collect();
+        assert_eq!(names, ["Config", "z_config"], "both z.rs symbols are kept");
+    }
+
     #[test]
     fn find_definition_is_case_insensitive() {
         let tmp = tempfile::tempdir().expect("tempdir");
@@ -732,6 +813,57 @@ mod tests {
         assert_eq!(defs.len(), 1);
         assert_eq!(defs[0].name, "build");
         assert_eq!(defs[0].container.as_deref(), Some("ToolRegistry"));
+    }
+
+    /// SQLite's `lower()` folds A-Z only: a Cyrillic capital (or any
+    /// other non-ASCII one) used to make its symbol unfindable by a
+    /// case-insensitive lookup.
+    #[test]
+    fn matching_folds_non_ascii_letters() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let store = store_in(&tmp);
+        store
+            .replace_file(
+                &file_entry("src/a.rs"),
+                &Extraction {
+                    symbols: vec![Symbol {
+                        name: "Модуль".into(),
+                        kind: SymbolKind::Struct,
+                        container: None,
+                        path: "src/a.rs".into(),
+                        location: Location {
+                            line: 1,
+                            col: 1,
+                            end_line: 2,
+                            end_col: 2,
+                        },
+                        signature: None,
+                    }],
+                    occurrences: vec![Occurrence {
+                        name: "Модуль".into(),
+                        role: OccurrenceRole::Definition,
+                        path: "src/a.rs".into(),
+                        line: 1,
+                    }],
+                },
+            )
+            .expect("insert");
+        let defs = store.find_definition("МОДУЛЬ").expect("defs");
+        assert_eq!(defs.len(), 1, "found under different case");
+        assert_eq!(defs[0].name, "Модуль");
+        let hits = store
+            .search_symbols(&SymbolQuery {
+                query: "модуль".into(),
+                kind: None,
+                file_glob: None,
+                limit: 10,
+            })
+            .expect("search");
+        assert_eq!(hits.len(), 1, "found by a lowercased needle");
+        assert_eq!(
+            store.find_occurrences("модуль").expect("occurrences").len(),
+            1
+        );
     }
 
     #[test]
@@ -754,6 +886,26 @@ mod tests {
         // symbols of the purged file cascaded away
         let defs = store.find_definition("RegistryBuilder").expect("defs");
         assert_eq!(defs.len(), 1, "only the surviving file's copy remains");
+    }
+
+    /// Each re-extracted or deleted file cascades through both child
+    /// tables; without an index on `file_id` every one of those deletes
+    /// scanned them whole.
+    #[test]
+    fn deleting_a_file_goes_through_the_file_id_indexes() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let store = store_in(&tmp);
+        let conn = store.conn.lock().unwrap();
+        let plan: Vec<String> = conn
+            .prepare("EXPLAIN QUERY PLAN DELETE FROM files WHERE path = 'x'")
+            .expect("prepare")
+            .query_map([], |row| row.get::<_, String>(3))
+            .expect("plan rows")
+            .collect::<std::result::Result<_, _>>()
+            .expect("plan");
+        let plan = plan.join("\n");
+        assert!(plan.contains("INDEX idx_symbols_file"), "{plan}");
+        assert!(plan.contains("INDEX idx_occurrences_file"), "{plan}");
     }
 
     #[test]
@@ -841,7 +993,7 @@ mod tests {
             )
             .expect("version")
         };
-        assert_eq!(version, "1");
+        assert_eq!(version, SCHEMA_VERSION.to_string());
     }
 
     #[test]
@@ -863,7 +1015,32 @@ mod tests {
             store.backend_id().expect("backend id").as_deref(),
             Some("tree-sitter")
         );
+        // The purge empties the index: the inventory rows, and the symbols
+        // and occurrences that cascade from them.
+        store
+            .replace_file(&file_entry("src/registry.rs"), &extraction_fixture())
+            .expect("insert");
+        assert_eq!(store.counts().expect("counts"), (1, 3));
+        assert_eq!(
+            store
+                .find_occurrences("toolregistry")
+                .expect("occurrences")
+                .len(),
+            2
+        );
         store.clear_symbols().expect("clear");
+        assert_eq!(
+            store.counts().expect("counts"),
+            (0, 0),
+            "the purge empties the index"
+        );
+        assert!(
+            store
+                .find_occurrences("toolregistry")
+                .expect("occurrences")
+                .is_empty()
+        );
+        assert!(store.symbol_names().expect("symbol names").is_empty());
         // clear_symbols is a symbol purge, not a meta purge:
         assert_eq!(
             store.backend_id().expect("backend id").as_deref(),

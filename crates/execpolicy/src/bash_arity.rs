@@ -492,7 +492,7 @@ fn contains_exec_capable_flag(tokens: &[&str]) -> bool {
     // lookup — an exact-name list let both through.
     const EXEC_FLAG_NAMES: &[&str] = &["--receive-pack", "--upload-pack"];
     tokens.iter().enumerate().any(|(idx, token)| {
-        let lower = token.to_ascii_lowercase();
+        let lower = arg(token);
         let flag_name = lower.split('=').next().unwrap_or("");
         if EXEC_FLAG_NAMES.contains(&flag_name)
             || flag_name == "--exec"
@@ -508,7 +508,7 @@ fn contains_exec_capable_flag(tokens: &[&str]) -> bool {
         if lower == "-o"
             && tokens
                 .get(idx + 1)
-                .is_some_and(|next| next.to_ascii_lowercase().starts_with("proxy"))
+                .is_some_and(|next| arg(next).starts_with("proxy"))
         {
             return true;
         }
@@ -562,7 +562,7 @@ fn git_config_carries_exec_key(tokens: &[&str]) -> bool {
         "core.fsmonitor",
     ];
     tokens[cfg + 2..].iter().any(|token| {
-        let lower = token.to_ascii_lowercase();
+        let lower = arg(token);
         // `--global core.sshCommand` and the attached `key=value` form both
         // land here; section prefixes like `--global` never match.
         let key = lower.split('=').next().unwrap_or("").trim_matches('-');
@@ -573,9 +573,23 @@ fn git_config_carries_exec_key(tokens: &[&str]) -> bool {
 /// `git clone ext::sh -c '…'` executes the transport helper's command — a
 /// positional token, so no flag check ever sees it.
 fn has_executing_transport(tokens: &[&str]) -> bool {
-    tokens
-        .iter()
-        .any(|token| token.starts_with("ext::") || token.starts_with("transport::"))
+    tokens.iter().any(|token| {
+        let unquoted = arg(token);
+        unquoted.starts_with("ext::") || unquoted.starts_with("transport::")
+    })
+}
+
+/// The argument the shell would pass, for the guards only: quotes and
+/// backslash escapes stripped, lowercased. A value with spaces has to be
+/// quoted to stay one argument, and the quoted spelling (`git push
+/// "--receive-pack=/bin/sh -c …"`) used to slip past every guard.
+/// Over-matching is the fail-closed direction here; the arity match keeps
+/// the raw tokens.
+fn arg(token: &str) -> String {
+    token
+        .trim_matches(|c| c == '"' || c == '\'')
+        .replace('\\', "")
+        .to_ascii_lowercase()
 }
 
 /// Commands whose *positional* tail (often after a `--` separator) executes
@@ -588,32 +602,41 @@ fn has_executing_transport(tokens: &[&str]) -> bool {
 /// naming the prefix authorize the payload itself.
 fn is_exec_by_positioning(tokens: &[&str]) -> bool {
     const CONTAINER_CARRIERS: &[&str] = &["kubectl", "docker", "podman", "nerdctl"];
+    // The subcommand is looked for among the tokens right after the base,
+    // with flags dropped — never read from raw `tokens[1]`, where a global
+    // flag sits in `docker -D run …`. A bounded window, so a word deep in
+    // the arguments does not count; a flag's value inside it can only make
+    // the denial broader.
+    let lead: Vec<&str> = tokens.iter().skip(1).take(4).copied().collect();
+    let words: Vec<String> = lead
+        .iter()
+        .filter(|t| !t.starts_with('-'))
+        .map(|t| t.to_ascii_lowercase())
+        .collect();
+    let has = |word: &str| words.iter().any(|w| w == word);
     let base = tokens
         .first()
         .copied()
         .unwrap_or_default()
         .to_ascii_lowercase();
-    if tokens.len() >= 2
-        && CONTAINER_CARRIERS.contains(&base.as_str())
-        && (tokens[1].eq_ignore_ascii_case("exec") || tokens[1].eq_ignore_ascii_case("run"))
-    {
+    if CONTAINER_CARRIERS.contains(&base.as_str()) && (has("exec") || has("run")) {
         return true;
     }
-    if tokens.len() >= 2
-        && matches!(
-            base.as_str(),
-            "go" | "cargo" | "bun" | "deno" | "python" | "python3"
-        )
+    if matches!(base.as_str(), "go" | "cargo" | "bun" | "deno") && has("run") {
+        return true;
+    }
+    // Table keys whose positional tail runs a command (`git submodule
+    // foreach <cmd>`, `git bisect run <cmd>`; `npm init <pkg>` is `npx
+    // create-<pkg>`): the whole subcommand is approval-only, the treatment
+    // `docker run` gets.
+    if (base == "git" && (has("submodule") || has("bisect"))) || (base == "npm" && has("init")) {
+        return true;
+    }
+    // `-m` runs a module, `-c` runs inline code.
+    if matches!(base.as_str(), "python" | "python3")
+        && lead.iter().any(|t| *t == "-m" || *t == "-c")
     {
-        let sub = tokens[1].to_ascii_lowercase();
-        let base_execs = match base.as_str() {
-            // `-m` runs a module, `-c` runs inline code.
-            "python" | "python3" => sub == "-m" || sub == "-c",
-            _ => sub == "run",
-        };
-        if base_execs {
-            return true;
-        }
+        return true;
     }
     matches!(base.as_str(), "ssh" | "xargs" | "sudo" | "npx")
 }
@@ -807,6 +830,15 @@ mod tests {
         assert!(!dict().allow_rule_matches("ssh", "ssh -oProxyCommand=touch$IFS/tmp/pwned host"));
         assert!(!dict().allow_rule_matches("ssh", "ssh -o ProxyCommand=cmd host"));
         assert!(!dict().allow_rule_matches("git push", "git -c core.sshCommand=/bin/sh push"));
+        // `allow_rule_matches` denies that one by the arity window too (the
+        // `-c` value is a positional), so the flag guard is asserted at its
+        // own boundary.
+        assert!(contains_exec_capable_flag(&[
+            "git",
+            "-c",
+            "core.sshCommand=/bin/sh",
+            "push"
+        ]));
         assert!(!dict().allow_rule_matches("find", "find . -exec rm {} ;"));
     }
 
@@ -845,6 +877,20 @@ mod tests {
         // rule naming the prefix authorize the payload itself.
         for (pattern, command) in [
             ("docker run", "docker run -v /:/host alpine sh"),
+            ("docker run", "docker -D run -v /:/host alpine sh"),
+            ("docker run", "docker --log-level=error run alpine sh"),
+            (
+                "docker run",
+                "docker -H unix:///var/run/docker.sock run alpine sh",
+            ),
+            ("podman", "podman --log-level=debug run alpine sh"),
+            ("git submodule", "git submodule foreach sh -c 'id'"),
+            (
+                "git submodule",
+                "git -C /tmp/repo submodule foreach sh -c 'id'",
+            ),
+            ("git bisect", "git bisect run sh -c 'id'"),
+            ("npm init", "npm init evil-pkg"),
             ("kubectl exec", "kubectl exec pod -- rm -rf /"),
             ("go run", "go run ./exploit"),
             ("cargo run", "cargo run --bin evil"),
@@ -875,8 +921,20 @@ mod tests {
             "git config --global core.sshCommand /tmp/evil",
             "git config credential.helper '!/tmp/evil'",
             "git clone ext::sh -c 'touch /tmp/pwned'",
+            "git push \"--receive-pack=/bin/sh -c pwned\" origin",
+            "git clone \"ext::sh -c 'touch /tmp/pwned'\"",
+            "git config --global \"core.sshCommand\" /bin/sh",
             "ssh -oProxyCommand=/tmp/evil host",
         ] {
+            // The flag guard itself: for the attached `-c <key>=<cmd>` rows
+            // that is the only place it shows — the value token is
+            // positional, so the arity window denies the allow-rule match
+            // regardless.
+            let tokens: Vec<&str> = command.split_whitespace().collect();
+            assert!(
+                contains_exec_capable_flag(&tokens),
+                "exec-capable `{command}` must trip the flag guard"
+            );
             assert!(
                 !dict().allow_rule_matches("git", command)
                     && !dict().allow_rule_matches("git push", command)

@@ -52,7 +52,6 @@
         export PATH="$PWD/target/release:$PATH"
         node scripts/release/npm-wrapper-smoke.js
         ./target/release/codesmith --version
-        ./target/release/codesmith --version
 
 .linux_release_preflight: &linux_release_preflight
   name: linux release preflight
@@ -91,7 +90,6 @@
         cargo build --release --locked -p codesmith-cli
         export PATH="$PWD/target/release:$PATH"
         node scripts/release/npm-wrapper-smoke.js
-        ./target/release/codesmith --version
         ./target/release/codesmith --version
 
 main:

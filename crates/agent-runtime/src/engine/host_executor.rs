@@ -73,7 +73,10 @@
 //!    `Event::ApprovalRequired` and blocks on the decision channel (denied ⇒
 //!    `permission_denied` error, tool skipped). Full semantics and the
 //!    by-design gap inventory live in the `engine/turn/approval.rs` module
-//!    docs.
+//!    docs. The same channel carries the post-run sandbox gate
+//!    (`request_elevation`): a call that came back sandbox-denied while the
+//!    turn auto-approves is handed to the host as `Event::ElevationRequired`
+//!    and either re-run with the host's policy or left refused.
 //! 6. **compaction** (`run_compaction`) —
 //!    keeps the transcript within the model's context window. At the top of
 //!    each step (after steer drain, before the LSP flush), the executor runs a
@@ -474,10 +477,13 @@
 //!   no-op), so the cap is a safety net the preflight path is more likely to
 //!   reach than this reactive path.
 //! - **opt-in `CapacityController` (Gate A) absorbed** ✅ — the off-by-default
-//!   soft controller (`run_capacity_pre_request_checkpoint` /
-//!   `run_capacity_post_tool_checkpoint` / `run_capacity_error_escalation_checkpoint`)
-//!   is absorbed: slice 33 §E added the probe + observe + decide + signal at
-//!   seam-1 (pre-request) / seam-4 (post-tool) / error-escalation, with the host
+//!   soft controller is absorbed through the executor's `capacity_gate`
+//!   probe: slice 33 §E wired its observe + decide + signal at seam-1
+//!   (pre-request, `observe_pre_turn`) / seam-4 (post-tool,
+//!   `observe_post_tool`) / error-escalation (`decide_error_escalation`) —
+//!   the engine-side error-escalation checkpoint is gone, and the two
+//!   remaining `run_capacity_*_checkpoint` entry points have no production
+//!   caller — with the host
 //!   applying the intervention cascade post-`run` (where `&mut self.session` is
 //!   back in host hands); slices 3a/3b/3c §E moved each action's transcript
 //!   portion mid-loop — `VerifyAndReplan` (seam-4 reset to
@@ -594,13 +600,15 @@ use codesmith_agent::tools::{ToolResult, ToolSet};
 #[cfg(test)]
 use super::approval::ApprovalDecision;
 use super::capacity_flow::{
-    CapacityGateProbe, enforce_tool_pairs_after_front_trim, replay_and_push_verification_note,
+    CapacityGateProbe, replay_and_push_verification_note,
     reset_history_to_latest_user_and_verified, trim_oldest_messages_to_budget_history,
 };
 #[cfg(test)]
+use super::context::MIN_RECENT_MESSAGES_TO_KEEP;
+#[cfg(test)]
 use super::context::context_input_budget_for_provider;
 use super::context::{
-    MAX_CONTEXT_RECOVERY_ATTEMPTS, MIN_RECENT_MESSAGES_TO_KEEP, compact_tool_result_for_context,
+    MAX_CONTEXT_RECOVERY_ATTEMPTS, compact_tool_result_for_context,
     context_input_budget_for_window, estimate_input_tokens_anchored,
     estimate_input_tokens_conservative,
 };
@@ -1247,6 +1255,9 @@ pub struct HostAgentExecutor {
     /// and pushes it as a `<codesmith:runtime_event kind="ticket_board">`
     /// user message — append-only history, never the frozen prefix.
     pub(crate) open_tickets_note: Option<Arc<dyn OpenTicketsNote>>,
+    /// Delivery announcement for a pushed steer — see
+    /// [`TurnDeps::steer_delivered`](super::executor_composition::TurnDeps::steer_delivered).
+    pub(crate) steer_delivered: Option<Arc<dyn Fn(String) + Send + Sync>>,
     /// Optional steer input receiver (§E). `None` ⇒ steer drain is a no-op.
     ///
     /// Interior-mutable because [`AgentExecutor::run`] takes `&self` while
@@ -1504,6 +1515,13 @@ pub struct HostAgentExecutor {
     /// [`HostAgentExecutor::pending_capacity_decision`].
     pending_replay_outcome: std::sync::Mutex<Option<ReplayOutcome>>,
 
+    /// The input-token estimate taken just before a mid-loop `VerifyAndReplan`
+    /// reset (one-shot, same pattern as [`Self::pending_replay_outcome`]).
+    /// The post-`run` intervention event reports it as `before_prompt_tokens`:
+    /// its own sample would come after the reset and the replanning, making
+    /// the reported reduction always 0.
+    pending_replan_before_tokens: std::sync::Mutex<Option<usize>>,
+
     /// One-shot targeted-refresh-outcome slot (slice 3c §E). Set by the executor
     /// mid-loop when **seam 1** (pre-request) decides `TargetedContextRefresh`:
     /// `refresh_targeted_context_mid_loop` runs the transcript portion (LLM
@@ -1673,6 +1691,7 @@ impl HostAgentExecutor {
             capacity_gate: None,
             pending_capacity_decision: std::sync::Mutex::new(None),
             pending_replay_outcome: std::sync::Mutex::new(None),
+            pending_replan_before_tokens: std::sync::Mutex::new(None),
             pending_targeted_refresh_outcome: std::sync::Mutex::new(None),
             pending_interrupted_text: std::sync::Mutex::new(None),
             extension: None,
@@ -1696,6 +1715,7 @@ impl HostAgentExecutor {
             progressive_disclosure: false,
             deliverables: None,
             open_tickets_note: None,
+            steer_delivered: None,
         }
     }
 
@@ -1781,6 +1801,16 @@ impl HostAgentExecutor {
     #[must_use]
     pub(crate) fn with_open_tickets_note(mut self, note: Option<Arc<dyn OpenTicketsNote>>) -> Self {
         self.open_tickets_note = note;
+        self
+    }
+
+    /// Announce each pushed steer to `hook` — see
+    /// [`TurnDeps::steer_delivered`](super::executor_composition::TurnDeps::steer_delivered).
+    pub(crate) fn with_steer_delivered(
+        mut self,
+        hook: Option<Arc<dyn Fn(String) + Send + Sync>>,
+    ) -> Self {
+        self.steer_delivered = hook;
         self
     }
 
@@ -2161,9 +2191,12 @@ impl HostAgentExecutor {
                 folded: true,
             };
         } else {
+            // `folded` stays as it is: a slot that already holds a fold
+            // subsuming the session carrier keeps REPLACING it. Flipping it
+            // back made the host append a summary the fold had absorbed —
+            // the carrier growth the replace branch exists to prevent.
             let current = guard.prompt.take();
             guard.prompt = crate::compaction::merge_system_prompts(current.as_ref(), summary);
-            guard.folded = false;
         }
     }
 
@@ -2291,6 +2324,30 @@ impl HostAgentExecutor {
             .take()
     }
 
+    /// The pre-reset token estimate a mid-loop `VerifyAndReplan` left behind.
+    pub fn take_pending_replan_before_tokens(&self) -> Option<usize> {
+        self.pending_replan_before_tokens
+            .lock()
+            .expect("pending_replan_before_tokens mutex poisoned")
+            .take()
+    }
+
+    /// The mid-loop `VerifyAndReplan` reset: samples the input-token level
+    /// just before the wipe, so the post-`run` intervention event reports an
+    /// honest `before_prompt_tokens`.
+    fn reset_history_for_replan(
+        &self,
+        history: &mut dyn ChatHistory,
+        system: Option<&SystemPrompt>,
+    ) {
+        let before_reset = estimate_input_tokens_conservative(&history.messages(), system);
+        reset_history_to_latest_user_and_verified(history);
+        *self
+            .pending_replan_before_tokens
+            .lock()
+            .expect("pending_replan_before_tokens mutex poisoned") = Some(before_reset);
+    }
+
     /// Read back the targeted-refresh-outcome slot set by seam 1 mid-loop
     /// (slice 3c §E). The host calls this after `run` returns to run the
     /// post-`run` state work of
@@ -2349,6 +2406,9 @@ impl TurnHarvest for HostAgentExecutor {
     }
     fn take_pending_replay_outcome(&self) -> Option<ReplayOutcome> {
         HostAgentExecutor::take_pending_replay_outcome(self)
+    }
+    fn take_pending_replan_before_tokens(&self) -> Option<usize> {
+        HostAgentExecutor::take_pending_replan_before_tokens(self)
     }
     fn take_pending_targeted_refresh_outcome(&self) -> Option<TargetedRefreshOutcome> {
         HostAgentExecutor::take_pending_targeted_refresh_outcome(self)
@@ -2541,7 +2601,8 @@ impl HostAgentExecutor {
         if let Some(todo_summary) = todo_summary {
             candidates.push(
                 crate::compaction::attachment_reinject::compaction_reinject_message(format!(
-                    "Active todos resumed after context compaction:\n\n{todo_summary}"
+                    "{}\n\n{todo_summary}",
+                    crate::compaction::attachment_reinject::TODO_REINJECT_PREFIX
                 )),
             );
         }
@@ -2712,7 +2773,11 @@ impl HostAgentExecutor {
                             &msgs,
                         );
                     }
-                    history.replace_all("micro-compact", msgs);
+                    crate::engine::tool_catalog::replace_all_keeping_loaded(
+                        history,
+                        "micro-compact",
+                        msgs,
+                    );
                     tracing::info!(
                         "{cleared} bytes cleared by micro-compaction before the request"
                     );
@@ -2871,7 +2936,11 @@ impl HostAgentExecutor {
                     result.summary_prompt.clone(),
                     result.summary_folded_previous,
                 );
-                history.replace_all("full-compact", result.messages);
+                crate::engine::tool_catalog::replace_all_keeping_loaded(
+                    history,
+                    "full-compact",
+                    result.messages,
+                );
                 // Wholesale transcript replace — the anchor's absolute level
                 // was measured against the pre-compaction request (P2-5).
                 self.invalidate_usage_anchor();
@@ -3053,7 +3122,11 @@ impl HostAgentExecutor {
                         // (the executor's system prompt is a static snapshot, so
                         // folding mid-run is invisible to this turn's requests).
                         self.record_compaction_summary(result.summary_prompt.clone(), false);
-                        history.replace_all("responsive-compact", result.messages);
+                        crate::engine::tool_catalog::replace_all_keeping_loaded(
+                            history,
+                            "responsive-compact",
+                            result.messages,
+                        );
                         // Wholesale transcript replace — the usage anchor's
                         // absolute level was measured against the
                         // pre-compaction request (P2-5).
@@ -3271,7 +3344,11 @@ impl HostAgentExecutor {
                 if let Some(ledger) = probe.fact_ledger() {
                     accumulate_cleared_facts(ledger, &probe.workspace, &history.messages(), &msgs);
                 }
-                history.replace_all("overflow-recovery: micro-compact", msgs);
+                crate::engine::tool_catalog::replace_all_keeping_loaded(
+                    history,
+                    "overflow-recovery: micro-compact",
+                    msgs,
+                );
                 let after_micro = estimate_input_tokens_conservative(&history.messages(), system);
                 if after_micro <= target_budget {
                     self.emit_status(
@@ -3342,9 +3419,18 @@ impl HostAgentExecutor {
                 // `post_compact_cleanup` fires only on the non-merge arms —
                 // pre-request micro / recovery micro / hard-trim).
                 // `emit_session_updated` remains deferred until the host-side
-                // post-`run` closure (fires alongside the merge).
-                if !result.messages.is_empty() || messages.is_empty() {
-                    history.replace_all("overflow-recovery: full-compact", result.messages);
+                // post-`run` closure (fires alongside the merge). A
+                // compaction that returned the transcript unchanged (nothing
+                // older than the keep-recent floor) rewrites nothing: an
+                // identical replace would journal a full rebuild for no change.
+                if (!result.messages.is_empty() || messages.is_empty())
+                    && result.messages != messages
+                {
+                    crate::engine::tool_catalog::replace_all_keeping_loaded(
+                        history,
+                        "overflow-recovery: full-compact",
+                        result.messages,
+                    );
                     // Wholesale transcript replace — the usage anchor's
                     // absolute level was measured against the
                     // pre-compaction request (P2-5).
@@ -3363,31 +3449,17 @@ impl HostAgentExecutor {
             }
         }
 
-        // Phase 3 — hard trim oldest messages (mirrors mod.rs:1852 +
-        // trim_oldest_messages_to_budget). `ChatHistory` has no `remove(0)`,
-        // so clone → trim Vec → audited `replace_all` swap.
+        // Phase 3 — hard trim oldest messages, through the helper the mid-loop
+        // front trims use (clone → binary search → drain → orphan cleanup →
+        // one audited replace). A trim that removes nothing — the transcript
+        // is already at the keep-recent floor — leaves the transcript and its
+        // journal untouched; the hand-rolled loop re-wrote a byte-identical
+        // list.
         let after_compact = estimate_input_tokens_conservative(&history.messages(), system);
         if after_compact > target_budget {
-            let mut msgs = history.messages().to_vec();
-            let before_trim = msgs.len();
-            while msgs.len() > MIN_RECENT_MESSAGES_TO_KEEP
-                && estimate_input_tokens_conservative(&msgs, system) > target_budget
-            {
-                msgs.remove(0);
-            }
-            // Front-removing can orphan a kept tool result whose assistant
-            // `ToolUse` was peeled off — the same cleanup the sibling trims
-            // run (engine/mod.rs `trim_oldest_messages_to_budget`,
-            // `trim_oldest_messages_to_budget_history`). Without it the next
-            // request ships a `role=tool` message with no preceding
-            // `tool_calls`, which strict OpenAI-compatible providers (GLM
-            // 1214 "messages 参数非法") reject outright.
-            let orphaned = enforce_tool_pairs_after_front_trim(&mut msgs);
-            // Capture before the replacement consumes `msgs`. Dropping
-            // orphaned results also rewrote the transcript, so it counts for
-            // the post-compaction cleanup signal too.
-            let trimmed = before_trim > msgs.len() || orphaned > 0;
-            history.replace_all("overflow-recovery: hard-trim", msgs);
+            let trimmed =
+                trim_oldest_messages_to_budget_history(history, system, target_budget) > 0;
+
             // Slice 25c §E: hard-trim is a non-merge compaction — it changes
             // the transcript (oldest messages removed) without producing a
             // `summary_prompt`, so signal the host to run
@@ -3671,6 +3743,10 @@ impl HostAgentExecutor {
         // Loop-guard state persists across steps within this run (one
         // `LoopGuard` per turn, matching the retired turn handler).
         let mut loop_guard = LoopGuard::default();
+        // The coordinator's ticket-board digest is one shot per run: step 0
+        // runs again after a reactive context recovery (`continue` without
+        // `step += 1`), and a second digest landed right behind the first.
+        let mut ticket_board_pushed = false;
         let mut step: u32 = 0;
         // Accumulate tool-call IDs issued this run (slice 33 §E) — feeds the
         // `CapacityGateProbe`'s `recent_tool_call_ids` observation input at
@@ -3947,6 +4023,7 @@ impl HostAgentExecutor {
             // never the frozen prefix — so the session journal records what
             // the model saw ("model-visible means logged").
             if step == 0
+                && !ticket_board_pushed
                 && self.turn_mode == AppMode::Coordinator
                 && let Some(note) = &self.open_tickets_note
                 && let Some(digest) = note.open_tickets_digest().await
@@ -3965,6 +4042,7 @@ impl HostAgentExecutor {
                         cache_control: None,
                     }],
                 });
+                ticket_board_pushed = true;
             }
 
             // The host's catalog is the request's tool surface when it wired one
@@ -4702,7 +4780,7 @@ impl HostAgentExecutor {
                     // catches cancellations next iteration, and the
                     // cooldown blocks error-escalation anyway.
                     if decision.action == GuardrailAction::VerifyAndReplan {
-                        reset_history_to_latest_user_and_verified(history);
+                        self.reset_history_for_replan(history, system.as_ref());
                         step += 1;
                         continue;
                     } else if decision.action == GuardrailAction::VerifyWithToolReplay {
@@ -4833,7 +4911,7 @@ impl HostAgentExecutor {
                 .await;
                 // §E slice 3a: mid-loop transcript reset (always
                 // `VerifyAndReplan` from this checkpoint).
-                reset_history_to_latest_user_and_verified(history);
+                self.reset_history_for_replan(history, system.as_ref());
                 step += 1;
                 continue;
             }
@@ -5165,6 +5243,10 @@ mod tests {
     struct ReadFileSpec {
         content: String,
         success: bool,
+        /// An input field whose value is appended to the content
+        /// (`"{content} {field}={value}"`), so two calls in one round return
+        /// distinguishable output. `None` ⇒ the fixed `content`.
+        stamp_field: Option<&'static str>,
     }
 
     impl ReadFileSpec {
@@ -5172,12 +5254,22 @@ mod tests {
             Self {
                 content: content.to_string(),
                 success: true,
+                stamp_field: None,
             }
         }
         fn failing(content: &str) -> Self {
             Self {
                 content: content.to_string(),
                 success: false,
+                stamp_field: None,
+            }
+        }
+        /// A successful read whose content is stamped with the call's `field`.
+        fn stamping(field: &'static str) -> Self {
+            Self {
+                content: "read".to_string(),
+                success: true,
+                stamp_field: Some(field),
             }
         }
     }
@@ -5201,12 +5293,20 @@ mod tests {
         }
         async fn execute(
             &self,
-            _input: serde_json::Value,
+            input: serde_json::Value,
             _context: &ToolContext,
         ) -> Result<ToolResult, ToolError> {
+            let mut content = self.content.clone();
+            if let Some(field) = self.stamp_field {
+                let value = input
+                    .get(field)
+                    .map(|v| v.to_string())
+                    .unwrap_or_else(|| "?".to_string());
+                content.push_str(&format!(" {field}={value}"));
+            }
             Ok(ToolResult {
                 canonical: None,
-                content: self.content.clone(),
+                content,
                 success: self.success,
                 metadata: None,
             })
@@ -5241,6 +5341,11 @@ mod tests {
     /// - `StallAfter` streams the events (all `Ok`) then stalls forever —
     /// a stall *after* content was produced, so the watchdog abort lands in
     /// the `Partial` arm (surface, don't retry).
+    /// - `EventsAwaiting(head, wait, tail)` yields `head`, then awaits
+    ///   `wait`, then yields `tail` — an explicit scheduling point
+    ///   mid-stream, where the runtime runs whatever else is ready (a
+    ///   speculatively started tool, for instance). Returns
+    ///   `StreamReduceOutcome::Complete`.
     enum MockRound {
         Events(Vec<StreamEvent>),
         StreamErr(String),
@@ -5248,6 +5353,11 @@ mod tests {
         StreamOpenErr(String),
         Stall,
         StallAfter(Vec<StreamEvent>),
+        EventsAwaiting(
+            Vec<StreamEvent>,
+            Pin<Box<dyn Future<Output = ()> + Send>>,
+            Vec<StreamEvent>,
+        ),
     }
 
     struct MockLlm {
@@ -5490,6 +5600,22 @@ mod tests {
                         Ok(Box::pin(
                             futures_util::stream::iter(items)
                                 .chain(futures_util::stream::pending()),
+                        ) as StreamEventBox)
+                    }
+                    // The wait produces no stream item: it only holds the
+                    // tail back until it completes.
+                    MockRound::EventsAwaiting(head, wait, tail) => {
+                        use futures_util::StreamExt as _;
+                        let head: Vec<Result<StreamEvent>> = head.into_iter().map(Ok).collect();
+                        let tail: Vec<Result<StreamEvent>> = tail.into_iter().map(Ok).collect();
+                        Ok(Box::pin(
+                            futures_util::stream::iter(head).chain(
+                                futures_util::stream::once(async move {
+                                    wait.await;
+                                    tail
+                                })
+                                .flat_map(futures_util::stream::iter),
+                            ),
                         ) as StreamEventBox)
                     }
                 }
@@ -9165,6 +9291,380 @@ mod tests {
         }
     }
 
+    // === post-run sandbox gate (auto-approve) ==============================
+
+    /// A `ToolSpec` standing in for a shell tool whose run the sandbox
+    /// refused: the result shape `exec_shell` returns for a denied command —
+    /// `sandbox_denied` in the metadata, the hint as the first paragraph, the
+    /// raw failure after it.
+    struct SandboxDeniedSpec;
+
+    #[async_trait::async_trait]
+    impl ToolSpec for SandboxDeniedSpec {
+        fn name(&self) -> &str {
+            "exec_shell"
+        }
+        fn description(&self) -> &str {
+            "Runs a command the sandbox denies."
+        }
+        fn input_schema(&self) -> serde_json::Value {
+            serde_json::json!({
+                "type": "object",
+                "properties": { "command": { "type": "string" } }
+            })
+        }
+        fn capabilities(&self) -> Vec<ToolCapability> {
+            vec![ToolCapability::ExecutesCode]
+        }
+        async fn execute(
+            &self,
+            _input: serde_json::Value,
+            _context: &ToolContext,
+        ) -> Result<ToolResult, ToolError> {
+            Ok(ToolResult {
+                canonical: None,
+                content: "[sandbox: the code sandbox denied this operation — the block is \
+                          sandbox policy, not file permissions.]\n\nCommand failed (exit \
+                          code: Some(1))\n\nSTDERR:\nOperation not permitted"
+                    .to_string(),
+                success: false,
+                metadata: Some(serde_json::json!({ "sandbox_denied": true, "exit_code": 1 })),
+            })
+        }
+    }
+
+    fn sandbox_denied_tools() -> Arc<ToolSet> {
+        let mut registry = ToolRegistry::new(ToolContext::new(PathBuf::from("/tmp/ws")));
+        registry.register(Arc::new(SandboxDeniedSpec));
+        Arc::new(registry.to_framework_tool_set())
+    }
+
+    /// Dispatcher double for a turn's approval posture. `auto_approve` is what
+    /// [`ToolDispatcher::auto_approve`] answers, and the per-input approval
+    /// answer follows it the way the production registry's does: `Auto` under
+    /// auto-approve (the pre-run gate is skipped), `Required` otherwise (the
+    /// user approves the run first). `execute` records the `sandbox_override`
+    /// it was called with, so a test can prove whether an elevated re-run
+    /// happened and with which policy.
+    struct PostureDispatcher {
+        auto_approve: bool,
+        overrides: Arc<std::sync::Mutex<Vec<Option<serde_json::Value>>>>,
+    }
+
+    #[async_trait::async_trait]
+    impl ToolDispatcher for PostureDispatcher {
+        fn has_tool(&self, _name: &str) -> bool {
+            true
+        }
+        fn resolve(&self, requested: &str) -> Option<String> {
+            Some(requested.to_string())
+        }
+        fn metadata(&self, _name: &str) -> Option<crate::tool_dispatch::ToolMetadata> {
+            None
+        }
+        fn is_destructive(&self, _name: &str, _input: &serde_json::Value) -> bool {
+            false
+        }
+        fn is_interactive(&self, _name: &str, _input: &serde_json::Value) -> bool {
+            false
+        }
+        fn approval_requirement_for(
+            &self,
+            _name: &str,
+            _input: &serde_json::Value,
+        ) -> Option<ApprovalRequirement> {
+            Some(if self.auto_approve {
+                ApprovalRequirement::Auto
+            } else {
+                ApprovalRequirement::Required
+            })
+        }
+        fn escaped_path_for(
+            &self,
+            _name: &str,
+            _input: &serde_json::Value,
+        ) -> Option<std::path::PathBuf> {
+            None
+        }
+        fn grant_external_path(&self, _path: std::path::PathBuf) {}
+        fn validate_input(&self, _name: &str, _input: &serde_json::Value) -> Result<(), ToolError> {
+            Ok(())
+        }
+        fn to_api_tools(&self) -> Vec<crate::models::Tool> {
+            Vec::new()
+        }
+        fn to_api_tools_with_cache(&self, _enable_cache: bool) -> Vec<crate::models::Tool> {
+            Vec::new()
+        }
+        fn auto_approve(&self) -> bool {
+            self.auto_approve
+        }
+        async fn execute(
+            &self,
+            _name: &str,
+            _input: serde_json::Value,
+            sandbox_override: Option<serde_json::Value>,
+        ) -> Result<ToolResult, ToolError> {
+            self.overrides
+                .lock()
+                .expect("posture overrides poisoned")
+                .push(sandbox_override);
+            Ok(ToolResult::success("dispatched-via-wire-in"))
+        }
+        fn hook_host(&self) -> Option<Arc<dyn HookHost>> {
+            None
+        }
+    }
+
+    /// An executor over the sandbox-denied `exec_shell` double, with an event
+    /// channel, an approval channel and a dispatcher reporting `auto_approve`.
+    fn sandbox_denial_executor(
+        auto_approve: bool,
+        tx_event: mpsc::Sender<Event>,
+        rx_approval: Arc<crate::engine::approval::ApprovalRouter>,
+        overrides: &Arc<std::sync::Mutex<Vec<Option<serde_json::Value>>>>,
+    ) -> HostAgentExecutor {
+        let callback: Arc<dyn Callback> = Arc::new(codesmith_agent::callback::NoopCallback);
+        HostAgentExecutor::new(
+            Arc::new(MockLlm::new(vec![exec_call(), end_call()])),
+            sandbox_denied_tools(),
+            callback,
+            AgentExecutorConfig::default(),
+            Some(tx_event),
+            None,
+            None,
+            Some(rx_approval),
+            None,
+            None,
+            None,
+            None,
+            None,
+        )
+        .with_tool_dispatcher(Some(Arc::new(PostureDispatcher {
+            auto_approve,
+            overrides: Arc::clone(overrides),
+        })))
+    }
+
+    /// Whether an `ElevationRequired` is waiting on `rx_event`.
+    fn elevation_asked(rx_event: &mut mpsc::Receiver<Event>) -> bool {
+        let mut asked = false;
+        while let Ok(ev) = rx_event.try_recv() {
+            if matches!(ev, Event::ElevationRequired { .. }) {
+                asked = true;
+            }
+        }
+        asked
+    }
+
+    /// A call that came back sandbox-denied while the turn auto-approves is
+    /// handed to the host: `ElevationRequired` names the call and carries the
+    /// tool's own denial line, and the call parks until the host answers. A
+    /// `deny_tool_call` leaves it refused — an error result that keeps the
+    /// denial line for the model — and the turn goes on.
+    #[tokio::test]
+    async fn elevation_gate_under_auto_approve_asks_the_host_and_parks_on_a_denial() {
+        let mut sess = fresh_session();
+        let mut history = SessionChatHistory::new(&mut sess);
+        let (tx_event, mut rx_event) = mpsc::channel(256);
+        let (tx_approval, rx_approval) = approval_channel(); // nothing pushed yet
+        let overrides = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let executor = sandbox_denial_executor(true, tx_event, rx_approval, &overrides);
+
+        let mut run = Box::pin(executor.run(&mut history, "run ls".to_string()));
+        let ask = tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            loop {
+                tokio::select! {
+                    event = rx_event.recv() => {
+                        if let Some(Event::ElevationRequired {
+                            tool_id,
+                            tool_name,
+                            command,
+                            denial_reason,
+                            blocked_network,
+                            blocked_write,
+                        }) = event
+                        {
+                            break (
+                                tool_id,
+                                tool_name,
+                                command,
+                                denial_reason,
+                                blocked_network,
+                                blocked_write,
+                            );
+                        }
+                    }
+                    _ = &mut run => {
+                        panic!("the turn ended without asking the host about the sandbox denial")
+                    }
+                }
+            }
+        })
+        .await
+        .expect("ElevationRequired must be emitted");
+        assert_eq!(ask.0, "call_1", "the ask names the call it is about");
+        assert_eq!(ask.1, "exec_shell");
+        assert_eq!(
+            ask.2.as_deref(),
+            Some("ls"),
+            "the command is the call's own input"
+        );
+        assert!(
+            ask.3.starts_with("[sandbox: the code sandbox denied"),
+            "the tool's denial line rides along: {}",
+            ask.3
+        );
+        assert!(
+            !ask.3.contains("Command failed"),
+            "only the first paragraph: {}",
+            ask.3
+        );
+        assert!(!ask.4, "not flagged as a network restriction");
+        assert!(ask.5);
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(50), run.as_mut())
+                .await
+                .is_err(),
+            "the call waits for the host's decision"
+        );
+
+        tx_approval
+            .send(ApprovalDecision::Denied {
+                id: "call_1".to_string(),
+            })
+            .await
+            .unwrap();
+        let reason = run.await.expect("run");
+        assert_eq!(reason, StopReason::NoToolCalls, "the turn continues");
+        assert!(
+            overrides.lock().expect("overrides poisoned").is_empty(),
+            "a denial re-runs nothing"
+        );
+        match &sess.messages[2].content[0] {
+            ContentBlock::ToolResult {
+                content, is_error, ..
+            } => {
+                assert_eq!(*is_error, Some(true));
+                assert!(content.contains("denied"), "a refusal: {content}");
+                assert!(
+                    content.contains("the code sandbox denied this operation"),
+                    "the tool's own denial line is kept for the model: {content}"
+                );
+                assert!(
+                    !content.contains("Operation not permitted"),
+                    "the refused run's raw output is not the result: {content}"
+                );
+            }
+            other => panic!("expected ToolResult, got {other:?}"),
+        }
+    }
+
+    /// A host that answers `retry_tool_with_policy` gets the call re-run
+    /// through the dispatcher's override wire-in, carrying exactly that
+    /// policy — the only path a wider sandbox can take effect.
+    #[tokio::test]
+    async fn elevation_gate_under_auto_approve_re_runs_through_the_override_wire_in() {
+        let mut sess = fresh_session();
+        let mut history = SessionChatHistory::new(&mut sess);
+        let (tx_event, mut rx_event) = mpsc::channel(256);
+        let (tx_approval, rx_approval) = approval_channel();
+        tx_approval
+            .send(ApprovalDecision::RetryWithPolicy {
+                id: "call_1".to_string(),
+                policy: codesmith_sandbox::runtime::SandboxPolicy::DangerFullAccess,
+            })
+            .await
+            .unwrap();
+        let overrides = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let executor = sandbox_denial_executor(true, tx_event, rx_approval, &overrides);
+
+        let reason = tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            executor.run(&mut history, "run ls".to_string()),
+        )
+        .await
+        .expect("an answered ask must not park the turn (no hang)")
+        .expect("run");
+        assert_eq!(reason, StopReason::NoToolCalls);
+        assert!(
+            elevation_asked(&mut rx_event),
+            "the re-run follows the host's answer to the ask"
+        );
+        let recorded = overrides.lock().expect("overrides poisoned").clone();
+        assert_eq!(
+            recorded.len(),
+            1,
+            "the elevated retry goes through the override wire-in exactly once"
+        );
+        let expected =
+            serde_json::to_value(codesmith_sandbox::runtime::SandboxPolicy::DangerFullAccess)
+                .expect("serialize the host's policy");
+        assert_eq!(recorded[0], Some(expected));
+        match &sess.messages[2].content[0] {
+            ContentBlock::ToolResult {
+                content, is_error, ..
+            } => {
+                assert_eq!(
+                    content, "dispatched-via-wire-in",
+                    "the re-run is the result"
+                );
+                assert_eq!(*is_error, Some(false));
+            }
+            other => panic!("expected ToolResult, got {other:?}"),
+        }
+    }
+
+    /// Outside auto-approve the gate never opens: the user approved the run,
+    /// the sandbox refused part of it, and the model reads the tool's own
+    /// result — no event, no wait, nothing re-run. A 2 s timeout guards the
+    /// wait: the only decision on the channel is the run's approval.
+    #[tokio::test]
+    async fn elevation_gate_outside_auto_approve_is_just_the_tool_result() {
+        let mut sess = fresh_session();
+        let mut history = SessionChatHistory::new(&mut sess);
+        let (tx_event, mut rx_event) = mpsc::channel(256);
+        let (tx_approval, rx_approval) = approval_channel();
+        tx_approval
+            .send(ApprovalDecision::Approved {
+                id: "call_1".to_string(),
+            })
+            .await
+            .unwrap();
+        let overrides = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let executor = sandbox_denial_executor(false, tx_event, rx_approval, &overrides);
+
+        let reason = tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            executor.run(&mut history, "run ls".to_string()),
+        )
+        .await
+        .expect("a turn that does not auto-approve must not park on the host (no hang)")
+        .expect("run");
+        assert_eq!(reason, StopReason::NoToolCalls);
+        assert!(
+            !elevation_asked(&mut rx_event),
+            "no ElevationRequired outside auto-approve"
+        );
+        assert!(overrides.lock().expect("overrides poisoned").is_empty());
+        match &sess.messages[2].content[0] {
+            ContentBlock::ToolResult {
+                content, is_error, ..
+            } => {
+                assert!(
+                    content.starts_with("[sandbox: the code sandbox denied"),
+                    "the tool's own result is the result: {content}"
+                );
+                assert!(
+                    content.contains("Operation not permitted"),
+                    "nothing is replaced or reworded: {content}"
+                );
+                assert_eq!(*is_error, Some(true));
+            }
+            other => panic!("expected ToolResult, got {other:?}"),
+        }
+    }
+
     /// Override-**downgrade**: `ExecSpec` declares `ExecutesCode` (static gate
     /// ⇒ needs approval), but the dispatcher opines `Auto` for the (name, input)
     /// pair. The executor must skip the gate entirely — no `ApprovalRequired`
@@ -10271,6 +10771,35 @@ mod tests {
             }),
             "the fold payload must not repeat the already-folded carrier: \
              {bodies:?}"
+        );
+    }
+
+    /// A non-folded summary recorded after a folded one keeps the slot in
+    /// "replaces" mode: the fold already subsumes the session carrier, and
+    /// the host would otherwise re-append what the fold absorbed.
+    #[test]
+    fn a_later_summary_does_not_unfold_the_pending_slot() {
+        let executor = HostAgentExecutor::new(
+            Arc::new(MockLlm::new(vec![])),
+            Arc::new(ToolSet::new()),
+            Arc::new(codesmith_agent::callback::NoopCallback),
+            AgentExecutorConfig::default(),
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+        );
+        executor.record_compaction_summary(Some(SystemPrompt::Text("FOLDED".to_string())), true);
+        // The recovery path records its summary unconditionally — even `None`.
+        executor.record_compaction_summary(None, false);
+        assert!(
+            executor.take_pending_compaction_summary().folded,
+            "the slot still replaces the carrier"
         );
     }
 
@@ -12018,16 +12547,23 @@ mod tests {
         let probe = read_file_reinject_probe(&sess, ApiProvider::Deepseek);
         let mut history = SessionChatHistory::new(&mut sess);
         let callback: Arc<dyn Callback> = Arc::new(codesmith_agent::callback::NoopCallback);
-        // Two read_file calls to the same path; the second content wins.
+        // Two read_file calls to the same path in one round, each stamped with
+        // its own `n`; results are recorded in call order, so the second
+        // content is the latest.
         let mock = Arc::new(MockLlm::new(vec![
             {
-                let mut c = read_file_call("src/lib.rs");
-                // second tool_use in the same round
+                let mut c = text_block(0, "reading the file twice");
+                c.extend(tool_use_block(
+                    1,
+                    "call_1",
+                    "read_file",
+                    r#"{"path":"src/lib.rs","n":1}"#,
+                ));
                 c.extend(tool_use_block(
                     2,
                     "call_2",
                     "read_file",
-                    r#"{"path":"src/lib.rs"}"#,
+                    r#"{"path":"src/lib.rs","n":2}"#,
                 ));
                 c.extend(finish("tool_use"));
                 c
@@ -12036,7 +12572,7 @@ mod tests {
         ]));
         let executor = HostAgentExecutor::new(
             mock.clone(),
-            read_file_tools(ReadFileSpec::new("fn second_read() {}")),
+            read_file_tools(ReadFileSpec::stamping("n")),
             callback,
             AgentExecutorConfig::default(),
             None,
@@ -12057,7 +12593,8 @@ mod tests {
         let entries = recent_read_files_snapshot(&sess);
         assert_eq!(entries.len(), 1, "dedup by path keeps one entry");
         assert!(
-            entries[0].output_preview.contains("fn second_read()"),
+            entries[0].output_preview.contains("read n=2")
+                && !entries[0].output_preview.contains("read n=1"),
             "latest content retained: {:?}",
             entries[0].output_preview
         );
@@ -12186,15 +12723,26 @@ mod tests {
         )
     }
 
-    /// Construct a disabled `CapacityGateProbe` (`enabled: false` — the default).
+    /// Construct a disabled `CapacityGateProbe`: [`capacity_gate_probe`]'s
+    /// config with `enabled: false`, so the flag alone is what keeps the slots
+    /// empty. With the default config the pre-request snapshot of a one-step
+    /// text turn is Low risk (prior 3.8): the controller would decide nothing
+    /// even if `enabled` were ignored.
     fn disabled_capacity_gate_probe(
         model: &str,
         turn_index: u64,
         working_set: Arc<Mutex<WorkingSet>>,
     ) -> CapacityGateProbe {
+        let mut model_priors = HashMap::new();
+        model_priors.insert("fallback_default".to_string(), 0.1);
         CapacityGateProbe::new(
             Arc::new(Mutex::new(crate::capacity::CapacityController::new(
-                crate::capacity::CapacityControllerConfig::default(),
+                crate::capacity::CapacityControllerConfig {
+                    enabled: false,
+                    min_turns_before_guardrail: 0,
+                    model_priors,
+                    ..Default::default()
+                },
             ))),
             model.to_string(),
             crate::config_types::effective_context_window(ApiProvider::Deepseek, model, None),
@@ -12573,6 +13121,140 @@ mod tests {
         assert!(history.len() <= 6, "history len = {}", history.len());
     }
 
+    /// A `ChatHistory` that counts whole-transcript replacements.
+    #[derive(Default)]
+    struct CountingHistory {
+        inner: codesmith_agent::memory::VecChatHistory,
+        replacements: usize,
+    }
+
+    impl ChatHistory for CountingHistory {
+        fn messages(&self) -> Vec<Message> {
+            self.inner.messages()
+        }
+        fn push(&mut self, message: Message) {
+            self.inner.push(message);
+        }
+        fn clear(&mut self) {
+            self.inner.clear();
+        }
+        fn replace_all(&mut self, reason: &'static str, messages: Vec<Message>) {
+            self.replacements += 1;
+            self.inner.replace_all(reason, messages);
+        }
+        fn len(&self) -> usize {
+            self.inner.len()
+        }
+    }
+
+    /// A recovery whose hard trim removes nothing (the transcript is already
+    /// at the keep-recent floor) must not rewrite the transcript: the
+    /// hand-rolled arm replaced it with a byte-identical list, journaling a
+    /// full rebuild and recording a trim that never happened.
+    #[tokio::test]
+    async fn overflow_recovery_that_trims_nothing_leaves_the_transcript_unreplaced() {
+        // No compaction reply: Phase 2 (the forced compaction) fails, so only
+        // the hard trim can act.
+        let mock = Arc::new(MockLlm::new(vec![]));
+        let client: LlmClientHandle = mock.clone();
+        let executor = HostAgentExecutor::new(
+            mock,
+            Arc::new(ToolSet::new()),
+            Arc::new(codesmith_agent::callback::NoopCallback),
+            AgentExecutorConfig::default(),
+            None,
+            None,
+            None,
+            None,
+            None,
+            Some(capacity_probe(ApiProvider::Ollama, "llama2")),
+            None,
+            None,
+            None,
+        );
+        let mut history = CountingHistory::default();
+        history.push(Message {
+            role: "user".to_string(),
+            content: vec![ContentBlock::Text {
+                text: "x".repeat(20_000),
+                cache_control: None,
+            }],
+        });
+
+        let recovered = executor
+            .recover_context_overflow(&client, &mut history, None, 1_000, "test", 0)
+            .await;
+
+        assert!(!recovered, "nothing can be trimmed at the floor");
+        assert_eq!(
+            history.replacements, 0,
+            "a no-op trim must not replace the transcript"
+        );
+    }
+
+    /// The coordinator's ticket-board digest is pushed once per run. Step 0
+    /// runs again after a reactive context recovery, and the board used to
+    /// land a second time — the model read it twice and the journal carried
+    /// both copies.
+    #[tokio::test]
+    async fn ticket_board_digest_is_not_repeated_on_a_retried_first_step() {
+        struct FixedDigestNote;
+        #[async_trait]
+        // Qualified path on purpose: `scripts/capability-graph.py` counts an
+        // unqualified `impl Seam for` in any file, tests included.
+        impl crate::host_services::OpenTicketsNote for FixedDigestNote {
+            async fn open_tickets_digest(&self) -> Option<String> {
+                Some("T-1: open and unassigned".to_string())
+            }
+        }
+        let mut sess = fresh_session();
+        seed_text_messages(&mut sess, 10);
+        let mut history = SessionChatHistory::new(&mut sess);
+        let callback: Arc<dyn Callback> = Arc::new(codesmith_agent::callback::NoopCallback);
+        let ctx_len_msg = "This model's maximum context length is 128000 tokens, \
+                           however you requested 200000 tokens.";
+        let mock = Arc::new(
+            MockLlm::with_rounds(vec![
+                MockRound::StreamOpenErr(ctx_len_msg.to_string()),
+                MockRound::Events(end_call()),
+            ])
+            .with_compaction_summary("SUMMARY"),
+        );
+        let executor = HostAgentExecutor::new(
+            mock.clone(),
+            Arc::new(ToolSet::new()),
+            callback,
+            AgentExecutorConfig::default(),
+            None,
+            None,
+            None,
+            None,
+            None,
+            Some(capacity_probe(ApiProvider::Ollama, "llama2")),
+            None,
+            None,
+            None,
+        )
+        .with_open_tickets_note(Some(Arc::new(FixedDigestNote)))
+        .with_turn_mode(AppMode::Coordinator);
+
+        executor
+            .run(&mut history, "route this".to_string())
+            .await
+            .expect("the turn recovers");
+        assert_eq!(
+            mock.requests().len(),
+            2,
+            "the rejected attempt, then the recovered one"
+        );
+        let boards = history
+            .messages()
+            .iter()
+            .filter(|m| format!("{:?}", m.content).contains("T-1: open and unassigned"))
+            .count();
+        assert_eq!(boards, 1, "one digest per run");
+    }
+
     /// A non-context-length pre-stream error (timeout) is not recovered — it
     /// hard-fails the turn immediately, with no compaction attempt.
     #[tokio::test]
@@ -12781,6 +13463,9 @@ mod tests {
             .expect("run");
         assert_eq!(reason, StopReason::NoToolCalls);
         // Disabled controller → observe returns None → no decision, no slot.
+        // The probe's config would decide at this seam if `enabled` were
+        // ignored (`gate_a_pre_request_observes_and_decides`), so an empty
+        // slot is the flag's doing.
         assert!(executor.take_pending_capacity_decision().is_none());
     }
 
@@ -13103,15 +13788,21 @@ mod tests {
         let note = messages.last().expect("note pushed");
         assert_eq!(note.role, "user");
         let block = note.content.last().expect("note has a block");
-        let note_content = match block {
+        let pushed_note = match block {
             ContentBlock::Text { text, .. } => {
-                // A plain user Text block, NOT a second ToolResult keyed by
-                // the original call's id — that shipped two results for one
-                // tool call on every subsequent request (the strict-provider
-                // 400 shape `kept_verify_and_replan_messages` repairs).
-                assert!(text.contains("[verification replay]"));
-                assert!(text.contains("tool=echo"));
-                assert!(text.contains("pass=true"));
+                // A runtime-event frame in a user Text block, NOT a second
+                // ToolResult keyed by the original call's id — that shipped
+                // two results for one tool call on every subsequent request
+                // (the strict-provider 400 shape `kept_verify_and_replan_messages`
+                // repairs). Framed, so the "last human message" filters skip
+                // it: a bare note became the canonical goal and the replan
+                // anchor.
+                assert!(
+                    text.starts_with(crate::engine::RUNTIME_EVENT_PREFIX),
+                    "the note is a runtime event, got: {text}"
+                );
+                assert!(text.contains(r#"kind="capacity_replay""#));
+                assert!(text.contains("[verification replay] tool=echo pass=true"));
                 text.clone()
             }
             other => panic!("expected Text note, got {other:?}"),
@@ -13124,21 +13815,234 @@ mod tests {
         assert!(outcome.pass);
         assert_eq!(outcome.replay_outcome, "pass");
         assert_eq!(outcome.diff_summary, "output_match");
-        assert_eq!(outcome.verification_note, note_content);
+        // The carried note is the inner line, without the frame.
+        assert_eq!(
+            outcome.verification_note,
+            "[verification replay] tool=echo pass=true details=output_match"
+        );
+        assert!(pushed_note.contains(&outcome.verification_note));
+        assert!(pushed_note.ends_with("</codesmith:runtime_event>"));
+    }
+
+    /// A stand-in for a network tool on the replay path: read-only metadata
+    /// (`[ReadOnly, Network]`), a fixed raw body on every execution, and a
+    /// log of whether it ran.
+    struct FetchDispatcher {
+        approval: Option<ApprovalRequirement>,
+        body: &'static str,
+        runs: Arc<Mutex<usize>>,
+    }
+
+    #[async_trait]
+    impl ToolDispatcher for FetchDispatcher {
+        fn resolve(&self, _requested: &str) -> Option<String> {
+            Some("fetch_url".to_string())
+        }
+        fn metadata(&self, _name: &str) -> Option<crate::tool_dispatch::ToolMetadata> {
+            Some(crate::tool_dispatch::ToolMetadata {
+                name: "fetch_url".to_string(),
+                description: "Fetches a page (test stand-in).".to_string(),
+                capabilities: vec![ToolCapability::ReadOnly, ToolCapability::Network],
+                approval_requirement: ApprovalRequirement::Auto,
+                supports_parallel: true,
+                defer_loading: false,
+            })
+        }
+        fn is_destructive(&self, _name: &str, _input: &serde_json::Value) -> bool {
+            false
+        }
+        fn is_interactive(&self, _name: &str, _input: &serde_json::Value) -> bool {
+            false
+        }
+        fn approval_requirement_for(
+            &self,
+            _name: &str,
+            _input: &serde_json::Value,
+        ) -> Option<ApprovalRequirement> {
+            self.approval
+        }
+        fn validate_input(&self, _name: &str, _input: &serde_json::Value) -> Result<(), ToolError> {
+            Ok(())
+        }
+        fn to_api_tools(&self) -> Vec<crate::models::Tool> {
+            Vec::new()
+        }
+        fn to_api_tools_with_cache(&self, _enable_cache: bool) -> Vec<crate::models::Tool> {
+            Vec::new()
+        }
+        async fn execute(
+            &self,
+            _name: &str,
+            _input: serde_json::Value,
+            _sandbox_override: Option<serde_json::Value>,
+        ) -> Result<ToolResult, ToolError> {
+            *self.runs.lock().expect("runs poisoned") += 1;
+            Ok(ToolResult {
+                canonical: None,
+                content: self.body.to_string(),
+                success: true,
+                metadata: None,
+            })
+        }
+        fn hook_host(&self) -> Option<Arc<dyn HookHost>> {
+            None
+        }
+    }
+
+    fn fetch_input() -> serde_json::Value {
+        serde_json::json!({ "url": "https://example.invalid/page" })
+    }
+
+    /// `user "hello"` → assistant `fetch_url` call → its stored result.
+    fn fetch_session(stored_result: &str) -> Session {
+        let mut sess = fresh_session();
+        sess.messages.push(Message {
+            role: "user".to_string(),
+            content: vec![ContentBlock::Text {
+                text: "hello".to_string(),
+                cache_control: None,
+            }],
+        });
+        sess.messages.push(Message {
+            role: "assistant".to_string(),
+            content: vec![ContentBlock::ToolUse {
+                id: "f1".to_string(),
+                name: "fetch_url".to_string(),
+                input: fetch_input(),
+                caller: None,
+            }],
+        });
+        sess.messages.push(Message {
+            role: "user".to_string(),
+            content: vec![ContentBlock::ToolResult {
+                tool_use_id: "f1".to_string(),
+                content: stored_result.to_string(),
+                is_error: Some(false),
+                content_blocks: None,
+            }],
+        });
+        sess
+    }
+
+    /// The loop stores a network tool's result inside its provenance
+    /// envelope. Comparing that with a raw re-execution made every fetch
+    /// "conflict", and quoted the raw page into a user-role note.
+    #[tokio::test]
+    async fn replay_compares_a_network_result_in_its_transcript_form() {
+        let runs = Arc::new(Mutex::new(0));
+        let wrapped = codesmith_sandbox::sanitization::wrap_external_tool_content(
+            "fetch_url",
+            &fetch_input(),
+            "<p>first fetch</p>",
+        );
+        assert_ne!(
+            wrapped.trim(),
+            "<p>first fetch</p>".trim(),
+            "precondition: the stored form differs from the raw body"
+        );
+        let mut sess = fetch_session(&wrapped);
+        let mut history = SessionChatHistory::new(&mut sess);
+        let same = FetchDispatcher {
+            approval: None,
+            body: "<p>first fetch</p>",
+            runs: Arc::clone(&runs),
+        };
+        let outcome = replay_and_push_verification_note(&mut history, Some(&same), None)
+            .await
+            .expect("replay found a candidate");
+        assert!(outcome.pass, "{}", outcome.diff_summary);
+        assert_eq!(outcome.diff_summary, "output_match");
+
+        // A page that changed: both sides of the mismatch are quoted in
+        // their transcript form — never the raw body outside the envelope.
+        let mut sess = fetch_session(&wrapped);
+        let mut history = SessionChatHistory::new(&mut sess);
+        let changed = FetchDispatcher {
+            approval: None,
+            body: "<p>second fetch</p>",
+            runs: Arc::clone(&runs),
+        };
+        let outcome = replay_and_push_verification_note(&mut history, Some(&changed), None)
+            .await
+            .expect("replay found a candidate");
+        assert!(!outcome.pass);
+        assert!(
+            outcome
+                .diff_summary
+                .contains("replay='<external_content source="),
+            "{}",
+            outcome.diff_summary
+        );
+        assert_eq!(*runs.lock().unwrap(), 2);
+    }
+
+    /// A spilled result is a reference block in the transcript, never equal
+    /// to a re-execution: it is not a replay candidate.
+    #[tokio::test]
+    async fn a_spilled_result_is_not_replayed() {
+        let runs = Arc::new(Mutex::new(0));
+        let mut sess = fetch_session("[spilled — retrieve_tool_result ref=f1 mode=tail]");
+        let mut history = SessionChatHistory::new(&mut sess);
+        let dispatcher = FetchDispatcher {
+            approval: None,
+            body: "irrelevant",
+            runs: Arc::clone(&runs),
+        };
+        assert!(
+            replay_and_push_verification_note(&mut history, Some(&dispatcher), None)
+                .await
+                .is_none()
+        );
+        assert_eq!(*runs.lock().unwrap(), 0);
+    }
+
+    /// The original call's approval covered that invocation, not an
+    /// unattended second one: a replay whose input needs approval under the
+    /// current policy is skipped rather than run.
+    #[tokio::test]
+    async fn a_replay_that_needs_approval_is_not_run() {
+        let runs = Arc::new(Mutex::new(0));
+        let mut sess = fetch_session("raw body");
+        let mut history = SessionChatHistory::new(&mut sess);
+        let gated = FetchDispatcher {
+            approval: Some(ApprovalRequirement::Required),
+            body: "raw body",
+            runs: Arc::clone(&runs),
+        };
+        assert!(
+            replay_and_push_verification_note(&mut history, Some(&gated), None)
+                .await
+                .is_none()
+        );
+        assert_eq!(
+            *runs.lock().unwrap(),
+            0,
+            "the gated input was not re-executed"
+        );
+        assert_eq!(history.messages().len(), 3, "no note was pushed");
     }
 
     /// §E slice 3b: a disabled `CapacityGateProbe` (`enabled: false`) never
-    /// observes → seam-4 never fires → no `[verification replay]` note and the
-    /// replay-outcome slot stays `None` (no spurious state work post-`run`).
+    /// observes → no seam fires → no capacity decision, no `[verification
+    /// replay]` note, and the replay-outcome slot stays `None` (no spurious
+    /// state work post-`run`). The transcript carries a successful read-only
+    /// call, so a replay candidate exists; a controller that ignored `enabled`
+    /// decides at seam 1 with this config (see `gate_a_disabled_is_noop`),
+    /// which is what the decision slot catches.
     #[tokio::test]
     async fn verify_with_tool_replay_disabled_is_noop() {
+        let tmp = tempdir().expect("tempdir");
+        let mut registry = ToolRegistry::new(ToolContext::new(tmp.path().to_path_buf()));
+        registry.register(Arc::new(EchoSpec));
+        let tools = Arc::new(registry.to_framework_tool_set());
+
         let mut sess = fresh_session();
         let working_set = Arc::clone(&sess.working_set);
         let mut history = SessionChatHistory::new(&mut sess);
         let callback: Arc<dyn Callback> = Arc::new(codesmith_agent::callback::NoopCallback);
         let executor = HostAgentExecutor::new(
-            Arc::new(MockLlm::new(vec![end_call()])),
-            Arc::new(ToolSet::new()),
+            Arc::new(MockLlm::new(vec![echo_call(), end_call()])),
+            tools,
             callback,
             AgentExecutorConfig::default(),
             None,
@@ -13161,6 +14065,7 @@ mod tests {
             .await
             .expect("run");
         assert_eq!(reason, StopReason::NoToolCalls);
+        assert!(executor.take_pending_capacity_decision().is_none());
         assert!(executor.take_pending_replay_outcome().is_none());
         let has_note = history.messages().iter().any(|m| {
             m.content.iter().any(|b| {
@@ -15039,7 +15944,7 @@ mod tests {
     /// streaming (before the executor's tool loop) — the hallmark of
     /// early-tool-start. `Notify::notify_one` stores a permit if no waiter is
     /// registered yet, so the signal survives a scheduling gap between the
-    /// early dispatch and the test's `notified().await`.
+    /// early dispatch and the stream's `notified().await`.
     struct SignalingSpec {
         notify: Arc<tokio::sync::Notify>,
     }
@@ -15149,10 +16054,12 @@ mod tests {
     }
 
     /// The read-only tool is dispatched **during** streaming (at
-    /// `ContentBlockStop`), before the executor reaches the tool loop. Proven
-    /// by running the executor on a spawned task and awaiting the tool's
-    /// `Notify` signal — which fires from inside the spawned early task, so it
-    /// can only arrive before the executor returns.
+    /// `ContentBlockStop`), before the executor reaches the tool loop. The
+    /// first round stops after the tool block and ends only once the tool has
+    /// signalled, so the stream — and with it `run` — cannot finish unless
+    /// `execute` ran before `MessageStop`. Without the speculative dispatch the
+    /// tool would first run at execute time, which needs the ended stream:
+    /// nothing ever signals, and the run times out.
     #[tokio::test]
     async fn early_start_dispatches_readonly_tool_during_stream() {
         let tmp = tempdir().expect("tempdir");
@@ -15166,15 +16073,19 @@ mod tests {
         let mut sess = fresh_session();
         let callback: Arc<dyn Callback> = Arc::new(codesmith_agent::callback::NoopCallback);
 
-        // Call 1: text + tool_use(signal). Call 2: text-only → NoToolCalls.
+        // Call 1: text + tool_use(signal); its `finish` waits for the tool's
+        // own signal. Call 2: text-only → NoToolCalls.
         let mut call1 = text_block(0, "let me signal");
         call1.extend(tool_use_block(1, "s1", "signal", r#"{"x":1}"#));
-        call1.extend(finish("tool_use"));
-        let mut call2 = text_block(0, "done");
-        call2.extend(finish("end_turn"));
+        let signal: Pin<Box<dyn Future<Output = ()> + Send>> =
+            Box::pin(async move { notify.notified().await });
+        let mock = MockLlm::with_rounds(vec![
+            MockRound::EventsAwaiting(call1, signal, finish("tool_use")),
+            MockRound::Events(end_call()),
+        ]);
 
         let executor = HostAgentExecutor::new(
-            Arc::new(MockLlm::new(vec![call1, call2])),
+            Arc::new(mock),
             tools,
             callback,
             AgentExecutorConfig::default(),
@@ -15188,25 +16099,14 @@ mod tests {
             None,
             None,
         );
-
-        // Run on a spawned task so the test can observe the tool's signal
-        // mid-run. The `run` future borrows the executor + session, so move
-        // them into the spawned block — the block owns them and is `'static`.
-        let handle = tokio::spawn(async move {
-            let mut history = SessionChatHistory::new(&mut sess);
-            executor
-                .run(&mut history, "signal please".to_string())
-                .await
-        });
-
-        // The early dispatch fires `notify_one` from inside the spawned early
-        // task (during streaming). If early-start were absent, the tool would
-        // only run at execute time — but the executor hasn't returned yet
-        // (it's still inside `run`), so no execute-time call has happened
-        // either. The only way this `notified` resolves is the early dispatch.
-        notify.notified().await;
-
-        let reason = handle.await.expect("executor task panicked").expect("run");
+        let mut history = SessionChatHistory::new(&mut sess);
+        let reason = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            executor.run(&mut history, "signal please".to_string()),
+        )
+        .await
+        .expect("the tool must run before the stream ends (early dispatch)")
+        .expect("run");
         assert_eq!(reason, StopReason::NoToolCalls);
     }
 
@@ -15352,26 +16252,18 @@ mod tests {
         );
     }
 
-    /// A non-read-only tool (WritesFiles) is **not** early-dispatched. It runs
-    /// once at execute time (not during streaming). Proven by the call count
-    /// staying at 1 (if it were early-dispatched + re-run, it'd be 2 — but
-    /// early-start-safe correctly excludes it, so it's just 1 execute-time
-    /// run). The `early_start_safe_disqualifies_non_readonly` unit test covers
-    /// the gate; this integration test confirms the executor respects it.
+    /// A non-read-only tool (WritesFiles) is **not** early-dispatched: nothing
+    /// runs it before the approval answer, so a denial leaves it unrun and an
+    /// approval runs it once. The first round pauses after the tool block — a
+    /// wrongly spawned speculative task would run in that pause, before the
+    /// executor reads the decision. Denied ⇒ `execute` count 0 (a speculative
+    /// dispatch would make it 1); approved ⇒ exactly 1 (a speculative run plus
+    /// the approved execute-time run — a gated call never reuses a speculative
+    /// result — would make it 2). The `early_start_safe_disqualifies_non_readonly`
+    /// unit test covers the predicate; this integration test confirms
+    /// `reduce_stream` consults it.
     #[tokio::test]
     async fn early_start_skips_non_readonly_tool() {
-        let tmp = tempdir().expect("tempdir");
-        let count = Arc::new(std::sync::atomic::AtomicU32::new(0));
-        let mut registry = ToolRegistry::new(ToolContext::new(tmp.path().to_path_buf()));
-        registry.register(Arc::new(CountingWriteSpec {
-            count: count.clone(),
-        }));
-        let tools = Arc::new(registry.to_framework_tool_set());
-
-        let mut sess = fresh_session();
-        let mut history = SessionChatHistory::new(&mut sess);
-        let callback: Arc<dyn Callback> = Arc::new(codesmith_agent::callback::NoopCallback);
-
         let mut call1 = text_block(0, "write");
         call1.extend(tool_use_block(
             1,
@@ -15379,48 +16271,74 @@ mod tests {
             "write_file",
             r#"{"path":"/tmp/x"}"#,
         ));
-        call1.extend(finish("tool_use"));
-        let mut call2 = text_block(0, "done");
-        call2.extend(finish("end_turn"));
+        for (decision, expected_runs, expected_result) in [
+            (
+                ApprovalDecision::Denied {
+                    id: "w1".to_string(),
+                },
+                0u32,
+                "denied by user",
+            ),
+            (
+                ApprovalDecision::Approved {
+                    id: "w1".to_string(),
+                },
+                1u32,
+                "wrote",
+            ),
+        ] {
+            let tmp = tempdir().expect("tempdir");
+            let count = Arc::new(std::sync::atomic::AtomicU32::new(0));
+            let mut registry = ToolRegistry::new(ToolContext::new(tmp.path().to_path_buf()));
+            registry.register(Arc::new(CountingWriteSpec {
+                count: count.clone(),
+            }));
+            let tools = Arc::new(registry.to_framework_tool_set());
+            let pause: Pin<Box<dyn Future<Output = ()> + Send>> =
+                Box::pin(tokio::time::sleep(std::time::Duration::from_millis(50)));
 
-        let (tx_approval, rx_approval) = approval_channel();
-        tx_approval
-            .send(ApprovalDecision::Approved {
-                id: "w1".to_string(),
-            })
-            .await
-            .unwrap();
-        let executor = HostAgentExecutor::new(
-            Arc::new(MockLlm::new(vec![call1, call2])),
-            tools,
-            callback,
-            AgentExecutorConfig::default(),
-            None,
-            None,
-            None,
-            Some(rx_approval),
-            None,
-            None,
-            None,
-            None,
-            None,
-        );
+            let mut sess = fresh_session();
+            let mut history = SessionChatHistory::new(&mut sess);
+            let callback: Arc<dyn Callback> = Arc::new(codesmith_agent::callback::NoopCallback);
 
-        let reason = executor
-            .run(&mut history, "write".to_string())
-            .await
-            .expect("run");
-        assert_eq!(reason, StopReason::NoToolCalls);
-        // Not early-dispatched (WritesFiles) ⇒ runs exactly once at execute
-        // time. If early-start wrongly dispatched it, the count would still
-        // be 1 (reused) — so this test alone doesn't prove "not dispatched",
-        // but combined with the unit test for the gate, it confirms the
-        // executor doesn't double-execute non-read-only tools.
-        assert_eq!(
-            count.load(std::sync::atomic::Ordering::SeqCst),
-            1,
-            "write tool runs once at execute time"
-        );
+            let (tx_approval, rx_approval) = approval_channel();
+            tx_approval
+                .send(decision)
+                .await
+                .expect("pre-push the decision");
+            let executor = HostAgentExecutor::new(
+                Arc::new(MockLlm::with_rounds(vec![
+                    MockRound::EventsAwaiting(call1.clone(), pause, finish("tool_use")),
+                    MockRound::Events(end_call()),
+                ])),
+                tools,
+                callback,
+                AgentExecutorConfig::default(),
+                None,
+                None,
+                None,
+                Some(rx_approval),
+                None,
+                None,
+                None,
+                None,
+                None,
+            );
+
+            let reason = executor
+                .run(&mut history, "write".to_string())
+                .await
+                .expect("run");
+            assert_eq!(reason, StopReason::NoToolCalls);
+            assert_eq!(
+                count.load(std::sync::atomic::Ordering::SeqCst),
+                expected_runs,
+                "expected `{expected_result}`"
+            );
+            let results = tool_result_blocks(&sess);
+            assert_eq!(results.len(), 1, "the call reports: {results:?}");
+            assert!(results[0].1.contains(expected_result), "{}", results[0].1);
+        }
     }
 
     /// A `ToolSpec` that declares `WritesFiles` (so `early_start_safe` is
@@ -15512,10 +16430,13 @@ mod tests {
         }
     }
 
-    /// A read-only `ToolSpec` that awaits a [`tokio::sync::Barrier`] at the
-    /// start of `execute`. Used to prove two read-only tools run concurrently
-    /// in a `Parallel` batch — if the dispatch were sequential, only one tool
-    /// would reach the barrier and the test's `barrier.wait()` would time out.
+    /// A read-only, approval-gated `ToolSpec` that awaits a
+    /// [`tokio::sync::Barrier`] at the start of `execute`. Used to prove two
+    /// read-only tools run concurrently in a `Parallel` batch — if the dispatch
+    /// were sequential, only one tool would reach the barrier and the test's
+    /// `barrier.wait()` would time out. Gated on purpose: early-tool-start
+    /// never runs a gated tool during streaming, so the batch dispatch is the
+    /// only thing that can put both tools at the barrier at once.
     struct BarrierSpec {
         tool_name: &'static str,
         barrier: Arc<tokio::sync::Barrier>,
@@ -15527,13 +16448,13 @@ mod tests {
             self.tool_name
         }
         fn description(&self) -> &str {
-            "Barrier-gated read-only tool."
+            "Barrier-gated, approval-gated read-only tool."
         }
         fn input_schema(&self) -> serde_json::Value {
             serde_json::json!({ "type": "object" })
         }
         fn capabilities(&self) -> Vec<ToolCapability> {
-            vec![ToolCapability::ReadOnly]
+            vec![ToolCapability::ReadOnly, ToolCapability::RequiresApproval]
         }
         async fn execute(
             &self,
@@ -15738,7 +16659,10 @@ mod tests {
     /// Two read-only tools run concurrently: both must reach a shared
     /// `Barrier` for it to release. A sequential dispatch would deadlock (the
     /// first tool blocks on the barrier, the second never starts) — the 3 s
-    /// timeout turns that into a test failure instead of a hang.
+    /// timeout turns that into a test failure instead of a hang. Both tools
+    /// are approval-gated on purpose: ungated read-only tools are also started
+    /// speculatively during streaming, each on its own task, and would reach
+    /// the barrier under any batch dispatch.
     #[tokio::test]
     async fn parallel_readonly_tools_run_concurrently() {
         let tmp = tempdir().expect("tempdir");
@@ -15757,6 +16681,14 @@ mod tests {
 
         let mut sess = fresh_session();
         let callback: Arc<dyn Callback> = Arc::new(codesmith_agent::callback::NoopCallback);
+        // Both answers are waiting before the turn starts.
+        let (tx_approval, rx_approval) = approval_channel();
+        for id in ["t1", "t2"] {
+            tx_approval
+                .send(ApprovalDecision::Approved { id: id.to_string() })
+                .await
+                .expect("pre-approve");
+        }
 
         let mut call1 = text_block(0, "running both");
         call1.extend(tool_use_block(1, "t1", "tool_a", r#"{}"#));
@@ -15765,7 +16697,8 @@ mod tests {
         let mut call2 = text_block(0, "done");
         call2.extend(finish("end_turn"));
 
-        let executor = build_test_executor(tools, callback, vec![call1, call2]);
+        let executor =
+            build_gated_test_executor(tools, callback, vec![call1, call2], Some(rx_approval), None);
 
         let handle = tokio::spawn(async move {
             let mut history = SessionChatHistory::new(&mut sess);
@@ -18609,8 +19542,12 @@ mod tests {
         assert_eq!(*seen.lock().unwrap(), vec!["echo"]);
     }
 
-    /// An around veto never invokes `next`: the tool does not run, and a
-    /// permission-denied error feeds back through the tool-result path.
+    /// An around veto never invokes `next`: the veto's permission-denied error
+    /// feeds back through the tool-result path in place of the tool's own
+    /// output. Known limitation: this does not prove `execute` never ran —
+    /// `echo` is read-only, so `reduce_stream` may already have started it
+    /// speculatively at `ContentBlockStop`, before the around chain was
+    /// consulted; that run's result is what the veto discards.
     #[tokio::test]
     async fn around_veto_denies_without_execution() {
         let runner = tool_chain_runner(ToolChainExt {
@@ -18657,7 +19594,10 @@ mod tests {
                     content.contains("not on my watch"),
                     "veto denial feeds back: {content}"
                 );
-                assert!(!content.contains("echo:world"), "the tool never ran");
+                assert!(
+                    !content.ends_with("|world"),
+                    "the tool's own output is not what feeds back: {content}"
+                );
                 assert_eq!(*is_error, Some(true));
             }
             other => panic!("expected ToolResult, got {other:?}"),
@@ -18665,7 +19605,9 @@ mod tests {
     }
 
     /// `Ask` on a parallel-batch (read-only) call with NO approval channel
-    /// is fail-closed: the call is denied and never dispatched.
+    /// is fail-closed: the denial, not the tool's output, feeds back. Same
+    /// limitation as `around_veto_denies_without_execution`: the read-only
+    /// tool's speculative early-start is not observed here.
     #[tokio::test]
     async fn ask_fail_closed_without_channel_denies_parallel_call() {
         let asked = Arc::new(Mutex::new(Vec::new()));
@@ -18715,7 +19657,10 @@ mod tests {
                     content.contains("fail-closed"),
                     "the denial names the fail-closed gate: {content}"
                 );
-                assert!(!content.contains("echo:world"), "the tool never ran");
+                assert!(
+                    !content.ends_with("|world"),
+                    "the tool's own output is not what feeds back: {content}"
+                );
                 assert_eq!(*is_error, Some(true));
             }
             other => panic!("expected ToolResult, got {other:?}"),
@@ -19359,8 +20304,10 @@ mod tests {
     }
 
     /// §F2b T1 — a handler returning `Block` on `ToolCall` must short-circuit
-    /// dispatch: the echo tool never runs, and the fed-back `ToolResult` is the
-    /// extension's blocked (failed) result, not echo's success.
+    /// dispatch: the fed-back `ToolResult` is the extension's blocked (failed)
+    /// result, not echo's output. Same limitation as
+    /// `around_veto_denies_without_execution`: the read-only tool's speculative
+    /// early-start is not observed here.
     #[tokio::test]
     async fn f2b_block_at_toolcall_skips_dispatch() {
         let runner = Arc::new(ExtensionRunner::new());
@@ -19414,8 +20361,8 @@ mod tests {
             .expect("run");
         assert_eq!(reason, StopReason::NoToolCalls);
 
-        // Block honored → the tool never ran; the fed-back ToolResult is the
-        // extension's blocked (failed) result, not echo's "world" success.
+        // Block honored → the fed-back ToolResult is the extension's blocked
+        // (failed) result, not echo's output.
         let (content, is_error) = last_tool_result_block(&history);
         assert!(
             is_error.unwrap_or(false),
@@ -19424,6 +20371,10 @@ mod tests {
         assert!(
             content.contains("blocked"),
             "blocked tool result must surface the block reason: {content}"
+        );
+        assert!(
+            !content.ends_with("|world"),
+            "echo's own output must not feed back: {content}"
         );
     }
 

@@ -145,7 +145,8 @@ fn match_include_directive(line: &str) -> Option<&str> {
 }
 
 /// Resolve an `@include` target (raw text from [`match_include_directive`])
-/// against `base`: `~`/env-expanded via [`workspace_trust::expand_path`],
+/// against `base`: `~`-expanded via [`workspace_trust::expand_path`] (no
+/// `$VAR` expansion),
 /// then treated as relative to `base` unless already absolute.
 fn resolve_include_target(target: &str, base: &Path) -> PathBuf {
     let expanded = expand_path(target);
@@ -159,7 +160,7 @@ fn resolve_include_target(target: &str, base: &Path) -> PathBuf {
 /// Whether an `@include` resolved target is permitted: it must stay within
 /// the *tier root* — workspace for Project/Local files, home for User,
 /// `/etc/codesmith` for Managed — compared canonically, so symlinks can't
-/// sidestep it. Any target — absolute, `~`, env-expanded, or `..`-relative —
+/// sidestep it. Any target — absolute, `~`, or `..`-relative —
 /// whose canonical form escapes that root (`@include ../../secrets.md`) is
 /// rejected: an untrusted workspace memory file must not be able to pull
 /// arbitrary files (`~/.ssh/…`, `/etc/…`) into the system prompt. (An
@@ -419,16 +420,7 @@ fn load_project_tier(
     excludes: &[PathBuf],
     processed: &mut HashSet<PathBuf>,
 ) -> Option<(MemoryTier, String)> {
-    if let Some(found) = find_project_file(workspace)
-        && let Some(c) = process_memory_file(
-            &found,
-            MemoryTier::Project,
-            workspace,
-            processed,
-            excludes,
-            0,
-        )
-    {
+    if let Some(c) = load_project_file(workspace, processed, excludes) {
         return Some(c);
     }
     let Some(raw_home) = home else {
@@ -457,10 +449,7 @@ fn load_project_tier(
             );
             break;
         }
-        if let Some(found) = find_project_file(parent)
-            && let Some(c) =
-                process_memory_file(&found, MemoryTier::Project, parent, processed, excludes, 0)
-        {
+        if let Some(c) = load_project_file(parent, processed, excludes) {
             return Some(c);
         }
         current = parent.parent();
@@ -468,13 +457,25 @@ fn load_project_tier(
     None
 }
 
-/// First existing project-context filename in `dir`, by `PROJECT_CONTEXT_FILES`
-/// priority.
-fn find_project_file(dir: &Path) -> Option<PathBuf> {
+/// The first project-context file in `dir` that loads, by
+/// `PROJECT_CONTEXT_FILES` priority. A name that exists but cannot be used
+/// (empty, oversized, excluded, a symlink out of the tier) is skipped: the
+/// tier used to give up on the whole directory there, and the valid file
+/// beside it never reached the model.
+fn load_project_file(
+    dir: &Path,
+    processed: &mut HashSet<PathBuf>,
+    excludes: &[PathBuf],
+) -> Option<(MemoryTier, String)> {
     for filename in PROJECT_CONTEXT_FILES {
         let path = dir.join(filename);
-        if path.exists() && path.is_file() {
-            return Some(path);
+        if !path.is_file() {
+            continue;
+        }
+        if let Some(c) =
+            process_memory_file(&path, MemoryTier::Project, dir, processed, excludes, 0)
+        {
+            return Some(c);
         }
     }
     None
@@ -520,9 +521,9 @@ fn load_local_tier(
 /// `<!-- tier: … -->` labels. Returns an empty `String` when no tier
 /// resolves to non-empty content, so callers can fall back to other sources.
 ///
-/// `excludes` is a list of raw path strings (`~`/env-expanded and
-/// canonicalized internally); entries that don't resolve to a real file are
-/// simply never matched.
+/// `excludes` is a list of raw path strings (`~`-expanded and canonicalized
+/// internally; `$VAR` is not expanded); entries that don't resolve to a
+/// real file are simply never matched.
 #[must_use]
 pub fn load_all_memory_tiers(workspace: &Path, home: Option<&Path>, excludes: &[String]) -> String {
     let exclude_paths: Vec<PathBuf> = excludes
@@ -810,51 +811,63 @@ mod tests {
     }
 
     #[test]
+    #[cfg(unix)]
     fn symlink_escape_out_of_the_tier_root_is_dropped() {
         // Pins the canonicalized comparison: a symlink INSIDE the workspace
         // whose target resolves outside must not smuggle the target in.
-        #[cfg(unix)]
-        {
-            let tmp = tempdir().unwrap();
-            let ws = tmp.path().join("ws");
-            fs::create_dir_all(&ws).unwrap();
-            let secret_dir = tmp.path().join("secrets");
-            fs::create_dir_all(&secret_dir).unwrap();
-            write(&secret_dir.join("token.md"), "SECRET_BODY");
-            std::os::unix::fs::symlink(secret_dir.join("token.md"), ws.join("link.md")).unwrap();
-            write(&ws.join("AGENTS.md"), "@include link.md\nroot");
+        let tmp = tempdir().unwrap();
+        let ws = tmp.path().join("ws");
+        fs::create_dir_all(&ws).unwrap();
+        let secret_dir = tmp.path().join("secrets");
+        fs::create_dir_all(&secret_dir).unwrap();
+        write(&secret_dir.join("token.md"), "SECRET_BODY");
+        std::os::unix::fs::symlink(secret_dir.join("token.md"), ws.join("link.md")).unwrap();
+        write(&ws.join("AGENTS.md"), "@include link.md\nroot");
 
-            let merged = load_all_memory_tiers(&ws, None, &[]);
-            assert!(
-                !merged.contains("SECRET_BODY"),
-                "a symlink resolving outside the tier root must be dropped"
-            );
-            assert!(merged.contains("root"));
-        }
+        let merged = load_all_memory_tiers(&ws, None, &[]);
+        assert!(
+            !merged.contains("SECRET_BODY"),
+            "a symlink resolving outside the tier root must be dropped"
+        );
+        assert!(merged.contains("root"));
+    }
+
+    /// An `AGENTS.md` that exists but cannot be used (here a whitespace
+    /// placeholder) used to make the tier give up on the whole directory, so
+    /// the valid `CLAUDE.md` beside it never reached the model.
+    #[test]
+    fn an_unusable_top_priority_file_falls_through_to_the_next_name() {
+        let tmp = tempdir().unwrap();
+        let ws = tmp.path();
+        write(&ws.join("AGENTS.md"), "   \n");
+        write(&ws.join("CLAUDE.md"), "# Claude rules");
+
+        let merged = load_all_memory_tiers(ws, None, &[]);
+
+        assert!(merged.contains("<!-- tier: project -->"), "{merged}");
+        assert!(merged.contains("Claude rules"), "{merged}");
     }
 
     #[test]
+    #[cfg(unix)]
     fn symlinked_tier_root_file_is_dropped() {
         // The tier's root file itself must obey the same containment as
         // include targets: `AGENTS.md -> ~/.ssh/id_rsa`-style symlinks (or
         // symlinked `.claude/rules` entries) must not load out-of-tier
         // content even though exists()/is_file() follow links.
-        #[cfg(unix)]
-        {
-            let tmp = tempdir().unwrap();
-            let ws = tmp.path().join("ws");
-            fs::create_dir_all(&ws).unwrap();
-            let secret_dir = tmp.path().join("secrets");
-            fs::create_dir_all(&secret_dir).unwrap();
-            write(&secret_dir.join("id_rsa.md"), "PRIVATE_KEY_BODY");
-            std::os::unix::fs::symlink(secret_dir.join("id_rsa.md"), ws.join("AGENTS.md")).unwrap();
+        let tmp = tempdir().unwrap();
+        let ws = tmp.path().join("ws");
+        fs::create_dir_all(&ws).unwrap();
+        let secret_dir = tmp.path().join("secrets");
+        fs::create_dir_all(&secret_dir).unwrap();
+        write(&secret_dir.join("id_rsa.md"), "PRIVATE_KEY_BODY");
+        std::os::unix::fs::symlink(secret_dir.join("id_rsa.md"), ws.join("AGENTS.md")).unwrap();
 
-            let merged = load_all_memory_tiers(&ws, None, &[]);
-            assert!(
-                !merged.contains("PRIVATE_KEY_BODY"),
-                "a tier-root file resolving outside the workspace must be dropped"
-            );
-        }
+        let merged = load_all_memory_tiers(&ws, None, &[]);
+        assert!(
+            !merged.contains("PRIVATE_KEY_BODY"),
+            "a tier-root file resolving outside the workspace must be dropped"
+        );
     }
 
     #[test]
@@ -907,6 +920,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(unix)]
     fn symlink_dedup_loads_a_file_once() {
         let tmp = tempdir().unwrap();
         let ws = tmp.path();
@@ -914,22 +928,14 @@ mod tests {
         write(&real, "REAL_BODY");
         // Two project candidates that both resolve to the same canonical file
         // via a symlink, plus a second include of the same path directly.
-        #[cfg(unix)]
-        {
-            std::os::unix::fs::symlink(&real, ws.join("link.md")).unwrap();
-            write(
-                &ws.join("AGENTS.md"),
-                "@include real.md\n@include link.md\nroot",
-            );
-            let merged = load_all_memory_tiers(ws, None, &[]);
-            // Symlink dedup: the body appears once despite two include paths.
-            assert_eq!(merged.matches("REAL_BODY").count(), 1);
-        }
-        #[cfg(not(unix))]
-        {
-            // Symlinks aren't reliably available on non-unix; just ensure no panic.
-            let _ = load_all_memory_tiers(ws, None, &[]);
-        }
+        std::os::unix::fs::symlink(&real, ws.join("link.md")).unwrap();
+        write(
+            &ws.join("AGENTS.md"),
+            "@include real.md\n@include link.md\nroot",
+        );
+        let merged = load_all_memory_tiers(ws, None, &[]);
+        // Symlink dedup: the body appears once despite two include paths.
+        assert_eq!(merged.matches("REAL_BODY").count(), 1);
     }
 
     #[test]

@@ -54,6 +54,8 @@ struct FakeRuntime {
     automation_edits: Arc<StdMutex<Vec<AutomationEdit>>>,
     /// Sub-agent continuation inputs and cancels, as (path suffix, body).
     subagent_posts: Arc<StdMutex<Vec<(&'static str, String)>>>,
+    /// Every raw query string `GET /v1/threads/summary` received.
+    summary_queries: Arc<StdMutex<Vec<String>>>,
     /// Feed of SSE `data:` lines handed to every events subscriber.
     events_tx: tokio::sync::broadcast::Sender<String>,
     /// How many SSE event subscribers are attached right now.
@@ -62,6 +64,12 @@ struct FakeRuntime {
     preset_applies: Arc<StdMutex<Vec<Value>>>,
     /// Fork POSTs so far; the child `thr_fork` lists once one landed.
     forks: Arc<AtomicUsize>,
+    /// Test gate for `GET /v1/threads` (the first read of a `workspace/follow`
+    /// baseline): while `gated` is set the handler signals `entered` and
+    /// waits for `release`.
+    gated: Arc<std::sync::atomic::AtomicBool>,
+    entered: Arc<tokio::sync::Notify>,
+    release: Arc<tokio::sync::Notify>,
 }
 
 impl FakeRuntime {
@@ -82,10 +90,14 @@ impl FakeRuntime {
             automations: Default::default(),
             automation_edits: Default::default(),
             subagent_posts: Default::default(),
+            summary_queries: Default::default(),
             events_tx,
             watchers: Default::default(),
             preset_applies: Default::default(),
             forks: Default::default(),
+            gated: Default::default(),
+            entered: Default::default(),
+            release: Default::default(),
         }
     }
 
@@ -128,6 +140,10 @@ fn fake_runtime_router() -> Router<FakeRuntime> {
         .route(
             "/v1/threads",
             get(|State(fake): State<FakeRuntime>| async move {
+                if fake.gated.load(Ordering::SeqCst) {
+                    fake.entered.notify_one();
+                    fake.release.notified().await;
+                }
                 let mut threads =
                     vec![json!({ "id": "thr_a", "workspace": fake.workspace.to_string_lossy() })];
                 if fake.forked() {
@@ -140,15 +156,25 @@ fn fake_runtime_router() -> Router<FakeRuntime> {
         )
         .route(
             "/v1/threads/summary",
-            get(|State(fake): State<FakeRuntime>| async move {
-                let mut summaries =
-                    vec![json!({ "id": "thr_a", "updated_at": "2026-11-15T00:00:00Z" })];
-                if fake.forked() {
-                    summaries
-                        .push(json!({ "id": "thr_fork", "updated_at": "2026-11-15T00:00:01Z" }));
-                }
-                Json(summaries)
-            }),
+            get(
+                |(State(fake), axum::extract::RawQuery(query)): (
+                    State<FakeRuntime>,
+                    axum::extract::RawQuery,
+                )| async move {
+                    fake.summary_queries
+                        .lock()
+                        .unwrap()
+                        .push(query.unwrap_or_default());
+                    let mut summaries =
+                        vec![json!({ "id": "thr_a", "updated_at": "2026-11-15T00:00:00Z" })];
+                    if fake.forked() {
+                        summaries.push(
+                            json!({ "id": "thr_fork", "updated_at": "2026-11-15T00:00:01Z" }),
+                        );
+                    }
+                    Json(summaries)
+                },
+            ),
         )
         .route(
             "/v1/threads/{id}",
@@ -248,13 +274,27 @@ fn fake_runtime_router() -> Router<FakeRuntime> {
         )
         .route(
             "/v1/models",
-            get(|| async move {
-                Json(json!([
-                    { "id": "m1", "provider": "p1", "default": true },
-                    { "id": "m2", "provider": "p1", "default": false },
-                    { "id": "m3", "provider": "p2", "default": false },
-                ]))
-            }),
+            get(
+                |axum::extract::RawQuery(query): axum::extract::RawQuery| async move {
+                    // The runtime's real shape: the active provider's rows, or
+                    // one named route's (`?provider=`), never every route's.
+                    let named = query
+                        .as_deref()
+                        .and_then(|query| query.strip_prefix("provider="))
+                        .unwrap_or("p1");
+                    let all = [
+                        json!({ "id": "m1", "provider": "p1", "default": true, "context_window": 1000 }),
+                        json!({ "id": "m2", "provider": "p1", "default": false, "context_window": 2000 }),
+                        json!({ "id": "m3", "provider": "p2", "default": false, "context_window": 3000 }),
+                    ];
+                    let rows: Vec<Value> = all
+                        .iter()
+                        .filter(|row| row["provider"] == json!(named))
+                        .cloned()
+                        .collect();
+                    Json(Value::Array(rows))
+                },
+            ),
         )
         .route(
             "/v1/presets",
@@ -281,7 +321,11 @@ fn fake_runtime_router() -> Router<FakeRuntime> {
         .route(
             "/v1/tasks",
             get(|State(fake): State<FakeRuntime>| async move {
-                Json(Value::Array(fake.tasks.lock().unwrap().clone()))
+                // The runtime's real envelope (`runtime_api::TasksResponse`).
+                Json(json!({
+                    "tasks": fake.tasks.lock().unwrap().clone(),
+                    "counts": {},
+                }))
             }),
         )
         .route(
@@ -397,11 +441,13 @@ fn fake_runtime_router() -> Router<FakeRuntime> {
         .route(
             "/v1/automations/{id}/runs",
             get(|| async move {
+                // The runtime's real `AutomationRunRecord`: no prompt, and
+                // the run's own thread id.
                 Json(json!([{
                     "id": "run_1",
                     "scheduled_for": "2026-11-15T09:00:00Z",
                     "ended_at": "2026-11-15T09:00:04Z",
-                    "prompt": "daily report",
+                    "thread_id": "thr_a",
                 }]))
             }),
         )
@@ -514,6 +560,52 @@ async fn spawn_stack(
         host,
         workspace,
     )
+}
+
+/// A page that resolves its own hostname to `127.0.0.1` sends a same-origin
+/// fetch whose `Host` is that name; a foreign page's POST carries its own
+/// `Origin`. CORS labels responses but never rejects a request — the gate
+/// does, before any route runs.
+#[tokio::test]
+async fn http_routes_refuse_a_foreign_host_and_a_foreign_origin() {
+    let (_home, client, base, _fake, _host, _workspace) = spawn_stack("host-gate").await;
+    let port = base.rsplit(':').next().expect("port").to_string();
+    let args = json!({ "args": { "request": { "sessionId": "thr_a" } } });
+
+    let rebinding = client
+        .post(format!("{base}/api/job/list"))
+        .header("host", format!("attacker.example:{port}"))
+        .json(&args)
+        .send()
+        .await
+        .expect("request");
+    assert_eq!(rebinding.status(), reqwest::StatusCode::FORBIDDEN);
+
+    let foreign = client
+        .post(format!("{base}/api/job/list"))
+        .header("origin", "https://attacker.example")
+        .json(&args)
+        .send()
+        .await
+        .expect("request");
+    assert_eq!(foreign.status(), reqwest::StatusCode::FORBIDDEN);
+
+    // The page's own origins, and a local client with no origin at all, pass.
+    let mut admitted = 0;
+    for origin in ["tauri://localhost", "http://127.0.0.1:1420", ""] {
+        let mut request = client.post(format!("{base}/api/job/list")).json(&args);
+        if !origin.is_empty() {
+            request = request.header("origin", origin);
+        }
+        let response = request.send().await.expect("request");
+        assert_ne!(
+            response.status(),
+            reqwest::StatusCode::FORBIDDEN,
+            "origin {origin:?}"
+        );
+        admitted += 1;
+    }
+    assert_eq!(admitted, 3);
 }
 
 /// POST one unary bridge RPC and return the full envelope.
@@ -796,6 +888,91 @@ async fn upload_route_stages_image_bytes_and_prompt_consumes_them() {
     drop(home);
 }
 
+/// Found in the desktop: the per-message cap was counted over the session's
+/// whole life at attach time. It now applies when a message resolves its
+/// attachments: nine files stage, and a prompt naming nine is refused with a
+/// business error before the runtime is asked.
+#[tokio::test]
+async fn a_prompt_naming_more_attachments_than_one_message_holds_is_refused() {
+    let (home, client, base, fake, _host, _ws) = spawn_stack("attach-cap").await;
+    let mut receipts = Vec::new();
+    for i in 0..9 {
+        let staged: Value = client
+            .post(format!(
+                "{base}/api/session/uploadFileBinary?sessionId=thr_a&name=f{i}.txt"
+            ))
+            .body(format!("file {i}").into_bytes())
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(staged["ok"], json!(true), "staging {i} fits: {staged}");
+        receipts.push(staged["value"]["receiptId"].as_str().unwrap().to_string());
+    }
+    let parts = |receipts: &[String]| -> Vec<Value> {
+        receipts
+            .iter()
+            .map(|receipt| json!({ "type": "file", "receiptId": receipt }))
+            .collect()
+    };
+    let refused = rpc(
+        &client,
+        &base,
+        "session/prompt",
+        json!({ "request": { "sessionId": "thr_a", "content": parts(&receipts) } }),
+    )
+    .await;
+    // The prompt path answers its refusals as `gateway/internal` with the
+    // reason in the message (the same shape a missing receipt takes).
+    assert_eq!(refused["ok"], json!(false), "{refused}");
+    assert!(
+        refused["error"]["message"]
+            .as_str()
+            .is_some_and(|message| message.contains("at most 8 attachments")),
+        "{refused}"
+    );
+    assert!(
+        fake.queue_posts.lock().unwrap().is_empty(),
+        "the runtime was never asked"
+    );
+    // Eight of them still travel as one message.
+    let sent = rpc(
+        &client,
+        &base,
+        "session/prompt",
+        json!({ "request": { "sessionId": "thr_a", "content": parts(&receipts[..8]) } }),
+    )
+    .await;
+    assert_eq!(sent["ok"], json!(true), "{sent}");
+    assert_eq!(fake.queue_posts.lock().unwrap().len(), 1);
+    drop(home);
+}
+
+/// Found in the desktop review: `llm/discoverModels` without a `baseURL`
+/// read the bare `/v1/models` and filtered it by the named route — the
+/// runtime answers only the active provider there, so every other route's
+/// list was empty. The bridge now names the route.
+#[tokio::test]
+async fn discover_models_answers_a_route_that_is_not_the_active_one() {
+    let (home, client, base, _fake, _host, _ws) = spawn_stack("discover").await;
+    let found = rpc(
+        &client,
+        &base,
+        "llm/discoverModels",
+        json!({ "settingsNs": "llm-pi-ai", "request": { "provider": "p2" } }),
+    )
+    .await;
+    assert_eq!(found["ok"], json!(true), "{found}");
+    assert_eq!(
+        found["value"],
+        json!([{ "id": "m3", "contextWindow": 3000 }]),
+        "the named route's rows"
+    );
+    drop(home);
+}
+
 #[tokio::test]
 async fn drop_bytes_route_serves_exactly_once() {
     let (home, client, base, _fake, host, _ws) = spawn_stack("drop").await;
@@ -898,7 +1075,7 @@ async fn approval_round(
     client: &reqwest::Client,
     base: &str,
     fake: &FakeRuntime,
-    outcome: &str,
+    outcome: Value,
     want_decision: &str,
 ) {
     // Arm the watcher via a prompt, then raise the approval on the feed.
@@ -938,7 +1115,7 @@ async fn approval_round(
         json!({
             "clientId": client_id,
             "eventId": "appr_1",
-            "outcome": { "kind": "result", "value": outcome },
+            "outcome": outcome,
         }),
     )
     .await;
@@ -961,9 +1138,25 @@ async fn approval_round(
 #[tokio::test]
 async fn approval_roundtrip_allow_deny_and_unclaimed_reach_the_runtime() {
     let (home, client, base, fake, _host, _ws) = spawn_stack("approve").await;
-    approval_round(&client, &base, &fake, "allowed-once", "allow").await;
-    approval_round(&client, &base, &fake, "rejected", "deny").await;
-    approval_round(&client, &base, &fake, "next", "deny").await;
+    approval_round(
+        &client,
+        &base,
+        &fake,
+        json!({ "kind": "result", "value": "allowed-once" }),
+        "allow",
+    )
+    .await;
+    approval_round(
+        &client,
+        &base,
+        &fake,
+        json!({ "kind": "result", "value": "rejected" }),
+        "deny",
+    )
+    .await;
+    // The client's unclaimed shape: `{ kind: 'next' }` — exact keys, no
+    // `value` (a result whose value is the string "next" is another frame).
+    approval_round(&client, &base, &fake, json!({ "kind": "next" }), "deny").await;
     drop(home);
 }
 
@@ -997,7 +1190,7 @@ async fn events_result_for_unknown_event_is_an_idempotent_noop() {
 
 #[tokio::test]
 async fn pending_waterfall_is_redelivered_to_a_late_stream_and_settled_by_the_runtime() {
-    let (home, client, base, fake, _host, _ws) = spawn_stack("redeliver").await;
+    let (home, client, base, fake, host, _ws) = spawn_stack("redeliver").await;
     let value = rpc(
         &client,
         &base,
@@ -1013,8 +1206,19 @@ async fn pending_waterfall_is_redelivered_to_a_late_stream_and_settled_by_the_ru
         "event": "approval.required",
         "payload": { "id": "appr_late", "tool_name": "bash", "description": "ls" },
     }));
-    // Give the watcher a beat to register the pending input.
-    tokio::time::sleep(Duration::from_millis(200)).await;
+    // The watcher registers the pending input before the stream opens:
+    // wait for that state, not a timer (a slow watcher used to let the live
+    // push satisfy this test without any re-delivery).
+    for _ in 0..250 {
+        if host.pending_inputs.lock().await.contains_key("appr_late") {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(
+        host.pending_inputs.lock().await.contains_key("appr_late"),
+        "the waterfall must be pending before the stream opens"
+    );
     // A stream connecting afterwards still sees it (upstream re-delivers
     // pending waterfalls to every connecting client).
     let mut ws = open_mux_stream(&base, "ev", "$events", json!({ "args": {} })).await;
@@ -1049,7 +1253,7 @@ async fn jobs_roster_follow_and_kill_map_onto_runtime_tasks() {
     }));
     fake.add_task(json!({
         "id": "task_done", "thread_id": "thr_a", "status": "completed",
-        "prompt": "quick job", "created_at": "2026-11-15T08:01:00Z",
+        "prompt_summary": "quick job", "created_at": "2026-11-15T08:01:00Z",
         "ended_at": "2026-11-15T08:01:05Z", "result_summary": "done",
         "timeline": [{ "kind": "message", "summary": "hello" }],
     }));
@@ -1075,6 +1279,7 @@ async fn jobs_roster_follow_and_kill_map_onto_runtime_tasks() {
     assert_eq!(running["progress"], json!("bash: ls"));
     let done = jobs.iter().find(|j| j["id"] == json!("task_done")).unwrap();
     assert_eq!(done["status"], json!("completed"));
+    assert_eq!(done["label"], json!("quick job"), "a summary's label field");
     assert_eq!(done["detail"], json!("done"));
     assert!(done["finishedAt"].as_i64().unwrap() > 0);
 
@@ -1131,9 +1336,11 @@ async fn model_catalog_groups_by_runtime_provider() {
     let catalog = &value["value"];
     assert_eq!(catalog["default"]["provider"], json!("p1"));
     assert_eq!(catalog["default"]["model"], json!("m1"));
-    assert_eq!(catalog["routableProviders"], json!(["p1", "p2"]));
+    // The runtime's catalog carries the active provider's rows alone (the
+    // fake mirrors that shape since the discover-models fix).
+    assert_eq!(catalog["routableProviders"], json!(["p1"]));
     let groups = catalog["groups"].as_array().unwrap();
-    assert_eq!(groups.len(), 2);
+    assert_eq!(groups.len(), 1);
     assert_eq!(groups[0]["id"], json!("p1"));
     assert_eq!(groups[0]["models"].as_array().unwrap().len(), 2);
     drop(home);
@@ -1244,6 +1451,21 @@ async fn session_fork_and_search_shape() {
         rows.iter().all(|row| row.get("snippet").is_some()),
         "search rows: {found}"
     );
+    // Found in the desktop: the term was interpolated before it was
+    // percent-encoded, so a query holding `&` reached the runtime cut at
+    // that character (`R&D` searched for `r`).
+    let found = rpc(&client, &base, "session/search", json!({ "query": "R&D" })).await;
+    assert_eq!(found["ok"], json!(true), "{found}");
+    let queries = fake.summary_queries.lock().unwrap().clone();
+    assert_eq!(
+        queries
+            .iter()
+            .filter(|query| query.starts_with("search="))
+            .cloned()
+            .collect::<Vec<_>>(),
+        ["search=anything&limit=50", "search=R%26D&limit=50"],
+        "the term is one query component"
+    );
     drop(home);
 }
 
@@ -1270,7 +1492,15 @@ async fn schedule_run_and_history_map_onto_automations() {
     let records = history["value"]["records"].as_array().unwrap();
     assert_eq!(records.len(), 1);
     assert_eq!(records[0]["messageId"], json!("run_1"));
-    assert_eq!(records[0]["prompt"], json!("daily report"));
+    assert_eq!(
+        records[0]["targetSessionId"],
+        json!("thr_a"),
+        "the run's session"
+    );
+    assert!(
+        records[0].get("prompt").is_none(),
+        "no prompt to show is an absent field, never null: {records:?}"
+    );
     drop(home);
 }
 
@@ -1478,6 +1708,102 @@ async fn session_follow_snapshots_the_journal_and_streams_live_status() {
     drop(home);
 }
 
+/// Found in the desktop: a parked stream registered its live sink only
+/// after its baseline was drawn, so an increment pushed in between (a
+/// settled turn, a model switch, a queue update) reached every other stream
+/// but this one, and the client held the baseline's values until the next
+/// push.
+#[tokio::test]
+async fn a_push_during_a_streams_baseline_follows_that_baseline() {
+    let (home, _client, base, fake, host, _ws) = spawn_stack("sink-race").await;
+    fake.gated.store(true, Ordering::SeqCst);
+    let mut ws = open_mux_stream(&base, "w1", "workspace/follow", json!({})).await;
+    // The baseline is parked on the fake's thread list.
+    fake.entered.notified().await;
+    host.push_live(
+        "workspace/follow",
+        json!({ "type": "replace", "mark": "during" }),
+    )
+    .await;
+    fake.release.notify_one();
+    let baseline = next_frame(&mut ws).await;
+    assert_eq!(baseline["value"]["type"], json!("baseline"), "{baseline}");
+    // A second push lands with the sink registered in either ordering: the
+    // baseline must be followed by the first one, not skipped to the second.
+    host.push_live(
+        "workspace/follow",
+        json!({ "type": "replace", "mark": "after" }),
+    )
+    .await;
+    let next = next_frame(&mut ws).await;
+    assert_eq!(
+        next["value"]["mark"],
+        json!("during"),
+        "the push made during the baseline: {next}"
+    );
+    drop(home);
+}
+
+/// Found in the desktop: the escalation after the TERM grace period was a
+/// HUP — portable-pty's killer — not the KILL the module documents, so a
+/// shell that ignores both outlived its tab with no way left to close it.
+#[cfg(unix)]
+#[tokio::test]
+async fn closing_a_terminal_kills_a_shell_that_ignores_term_and_hup() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let (home, client, base, _fake, _host, workspace) = spawn_stack("termkill").await;
+    let pid_file = workspace.join("stubborn.pid");
+    let script = workspace.join("stubborn.sh");
+    std::fs::write(
+        &script,
+        format!(
+            "#!/bin/sh\ntrap '' HUP\ntrap '' TERM\necho $$ > '{}'\nwhile :; do sleep 1; done\n",
+            pid_file.display()
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let created = rpc(
+        &client,
+        &base,
+        "terminal/create",
+        json!({ "agentId": "thr_a", "request": {
+            "id": "term_stubborn", "cols": 80, "rows": 24, "shellPath": script,
+        } }),
+    )
+    .await;
+    assert_eq!(created["ok"], json!(true), "{created}");
+    // The shell records its own pid once it is up.
+    let mut pid = None;
+    for _ in 0..250 {
+        if let Ok(text) = std::fs::read_to_string(&pid_file) {
+            if let Ok(value) = text.trim().parse::<i32>() {
+                pid = Some(value);
+                break;
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let pid = pid.expect("the shell published its pid");
+
+    let closed = rpc(
+        &client,
+        &base,
+        "terminal/close",
+        json!({ "agentId": "thr_a", "id": "term_stubborn" }),
+    )
+    .await;
+    assert_eq!(closed["ok"], json!(true), "{closed}");
+    // SAFETY: signal 0 only probes for the process. The probe runs once the
+    // close answered, i.e. after the reader reaped the shell.
+    let alive = unsafe { libc::kill(pid, 0) == 0 };
+    // Test cleanup: never leave the loop running, whatever the outcome.
+    unsafe { libc::kill(pid, libc::SIGKILL) };
+    assert!(!alive, "the shell outlived its tab");
+    drop(home);
+}
+
 /// Read mux frames until one is an `emit` frame of `event` (journal-event
 /// frames interleaved with it are skipped, not asserted away).
 async fn wait_emit(ws: &mut Ws, event: &str) -> Value {
@@ -1561,6 +1887,14 @@ async fn open_in_app_open_fences_paths_outside_every_workspace() {
     assert_eq!(response.status(), reqwest::StatusCode::BAD_REQUEST);
     let body: Value = response.json().await.unwrap();
     assert_eq!(body["code"], json!("bad-request"), "{body}");
+    // The fence's own arm, not the unknown-app refusal that answers the same
+    // 400/`bad-request` (the app id here resolves on no host).
+    assert!(
+        body["message"]
+            .as_str()
+            .is_some_and(|message| message.contains("outside every session workspace")),
+        "the fence must refuse before the app resolves: {body}"
+    );
     // A missing body member is a loud 400, not a launch attempt.
     let response = client
         .post(format!("{base}/open-in-app/open"))

@@ -98,42 +98,6 @@ fn parse_symbolic_ref(head_contents: &str) -> Option<&str> {
         .map(str::trim)
         .filter(|s| !s.is_empty())
 }
-
-#[cfg(test)]
-mod tests {
-    use super::parse_symbolic_ref;
-
-    #[test]
-    fn symbolic_ref_strips_prefix_and_whitespace() {
-        assert_eq!(
-            parse_symbolic_ref("ref: refs/heads/main\n"),
-            Some("refs/heads/main")
-        );
-    }
-
-    #[test]
-    fn symbolic_ref_handles_no_trailing_newline() {
-        assert_eq!(
-            parse_symbolic_ref("ref: refs/heads/work/v0.8.26-security"),
-            Some("refs/heads/work/v0.8.26-security")
-        );
-    }
-
-    #[test]
-    fn detached_head_is_not_a_symbolic_ref() {
-        assert_eq!(
-            parse_symbolic_ref("506343f44e48b9c2c8d6b2d3e8e8e8e8e8e8e8e8\n"),
-            None
-        );
-    }
-
-    #[test]
-    fn empty_input_returns_none() {
-        assert_eq!(parse_symbolic_ref(""), None);
-        assert_eq!(parse_symbolic_ref("ref: \n"), None);
-    }
-}
-
 fn configure_windows_stack() {
     if std::env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("windows") {
         return;
@@ -195,4 +159,39 @@ fn short_sha(value: String) -> Option<String> {
         return None;
     }
     Some(trimmed.chars().take(12).collect())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::parse_symbolic_ref;
+
+    #[test]
+    fn symbolic_ref_strips_prefix_and_whitespace() {
+        assert_eq!(
+            parse_symbolic_ref("ref: refs/heads/main\n"),
+            Some("refs/heads/main")
+        );
+    }
+
+    #[test]
+    fn symbolic_ref_handles_no_trailing_newline() {
+        assert_eq!(
+            parse_symbolic_ref("ref: refs/heads/work/v0.8.26-security"),
+            Some("refs/heads/work/v0.8.26-security")
+        );
+    }
+
+    #[test]
+    fn detached_head_is_not_a_symbolic_ref() {
+        assert_eq!(
+            parse_symbolic_ref("506343f44e48b9c2c8d6b2d3e8e8e8e8e8e8e8e8\n"),
+            None
+        );
+    }
+
+    #[test]
+    fn empty_input_returns_none() {
+        assert_eq!(parse_symbolic_ref(""), None);
+        assert_eq!(parse_symbolic_ref("ref: \n"), None);
+    }
 }

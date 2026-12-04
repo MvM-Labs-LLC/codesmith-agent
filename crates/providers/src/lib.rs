@@ -64,7 +64,9 @@ pub mod openai_compat;
 
 use std::sync::{Arc, OnceLock};
 
-use anyhow::{Context, Result, bail};
+#[cfg(feature = "rig")]
+use anyhow::Context;
+use anyhow::{Result, bail};
 use codesmith_agent::llm_client::LlmClientHandle;
 use codesmith_agent::provider::{ProviderConfig, ProviderFactory, ProviderId, ProviderRegistry};
 use codesmith_config::{FactoryBackend, ProvidersManifest};
@@ -82,8 +84,9 @@ use codesmith_config::{FactoryBackend, ProvidersManifest};
 /// The catalog is the [`providers.toml`](crate) bundled with this crate,
 /// unless `CODESMITH_PROVIDERS_MANIFEST` points at an override file — a
 /// non-empty override **replaces** the bundled catalog (ship a custom provider
-/// set without recompiling); a failed override load is logged and falls back to
-/// the bundled catalog.
+/// set without recompiling). An override that is set but loads no providers
+/// (bad path, parse error, or a file declaring none) panics at the first
+/// registry access: it never silently falls back to the bundled catalog.
 ///
 /// An entry whose `backend` Cargo feature is not compiled in is registered as
 /// an `UncompiledBackendFactory` stub whose `build` errors clearly (naming
@@ -154,7 +157,9 @@ fn build_registry_from(manifest: &ProvidersManifest) -> ProviderRegistry {
         // `unreachable_patterns` warning when every feature is on.
         #[cfg(feature = "mock")]
         if desc.backend == FactoryBackend::Mock {
-            registry.register(Arc::new(mock::MockProviderFactory::default()));
+            // The manifest id is the registry key, as for every other
+            // backend (the default factory pins `mock`).
+            registry.register(Arc::new(mock::MockProviderFactory::with_id(id.clone())));
             continue;
         }
         #[cfg(feature = "openai")]
@@ -533,6 +538,37 @@ mod manifest_tests {
     }
 }
 
+#[cfg(all(test, feature = "mock"))]
+mod mock_manifest_tests {
+    //! A `backend = "mock"` entry registers under its manifest id.
+
+    use super::*;
+    use codesmith_agent::provider::ProviderId;
+    use codesmith_config::{FactoryBackend, ProviderDescriptor, ProvidersManifest};
+
+    #[test]
+    fn a_mock_entry_registers_under_its_manifest_id() {
+        let manifest = ProvidersManifest {
+            providers: vec![ProviderDescriptor {
+                id: "acme-mock".to_string(),
+                backend: FactoryBackend::Mock,
+                base_url: None,
+                model: None,
+            }],
+        };
+        let registry = build_registry_from(&manifest);
+
+        assert!(
+            registry.resolve(&ProviderId::from("acme-mock")).is_some(),
+            "the declared id resolves"
+        );
+        assert!(
+            registry.resolve(&ProviderId::from("mock")).is_none(),
+            "the hardcoded id is not resolvable unless declared"
+        );
+    }
+}
+
 #[cfg(all(test, feature = "rig"))]
 mod manifest_default_tests {
     //! Tests for the manifest-as-default-source wiring (ROADMAP §E4): the
@@ -582,6 +618,69 @@ mod manifest_default_tests {
     }
 
     // === factory build() integration (openai-compat family) ===
+
+    /// An `http_headers.authorization` entry used to replace the Bearer rig
+    /// derives from `api_key` on these two factories (the compat and
+    /// anthropic factories already refused it).
+    #[cfg(feature = "openai")]
+    #[test]
+    fn openai_factory_refuses_an_authorization_header() {
+        let factory = openai::OpenAiFactory::new(ProviderId::from("openai"), None, None);
+        let mut cfg = empty_cfg(ProviderId::from("openai"));
+        cfg.http_headers
+            .insert("authorization".to_string(), "Bearer x".to_string());
+        let err = factory
+            .build(&cfg)
+            .err()
+            .expect("an authorization header is refused at build");
+        assert!(err.to_string().contains("auth-managed"), "{err:#}");
+    }
+
+    #[cfg(feature = "deepseek")]
+    #[test]
+    fn deepseek_factory_refuses_an_authorization_header() {
+        let factory = deepseek::DeepSeekFactory::new(ProviderId::from("deepseek"), None, None);
+        let mut cfg = empty_cfg(ProviderId::from("deepseek"));
+        cfg.http_headers
+            .insert("authorization".to_string(), "Bearer x".to_string());
+        let err = factory
+            .build(&cfg)
+            .err()
+            .expect("an authorization header is refused at build");
+        assert!(err.to_string().contains("auth-managed"), "{err:#}");
+    }
+
+    /// The "no plaintext credential to a non-loopback host" guard used to
+    /// stop at the openai and compat factories.
+    #[cfg(feature = "anthropic")]
+    #[test]
+    fn anthropic_factory_refuses_a_plaintext_credential_url() {
+        let factory = anthropic::AnthropicFactory::new(
+            ProviderId::from("anthropic"),
+            Some(String::from("http://example.com")),
+            None,
+        );
+        let err = factory
+            .build(&empty_cfg(ProviderId::from("anthropic")))
+            .err()
+            .expect("a plaintext endpoint is refused at build");
+        assert!(err.to_string().contains("must use https"), "{err:#}");
+    }
+
+    #[cfg(feature = "deepseek")]
+    #[test]
+    fn deepseek_factory_refuses_a_plaintext_credential_url() {
+        let factory = deepseek::DeepSeekFactory::new(
+            ProviderId::from("deepseek"),
+            Some(String::from("http://example.com")),
+            None,
+        );
+        let err = factory
+            .build(&empty_cfg(ProviderId::from("deepseek")))
+            .err()
+            .expect("a plaintext endpoint is refused at build");
+        assert!(err.to_string().contains("must use https"), "{err:#}");
+    }
 
     #[cfg(feature = "openai-compat")]
     fn openrouter_factory() -> openai_compat::OpenAiCompatFactory {

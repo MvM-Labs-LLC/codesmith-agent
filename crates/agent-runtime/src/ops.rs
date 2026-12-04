@@ -21,6 +21,30 @@ pub enum CompactMode {
     Memory,
 }
 
+/// The posture a turn runs under: the `Op::SendMessage` fields a host
+/// switch moves between turns — everything but the message, the model
+/// route and the presentation settings. A real `Op::SendMessage` carries
+/// the same fields flat; [`Op::ChangeMode`] carries this record so the
+/// engine can adopt a switch with no turn (see `engine::idle_wake`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TurnPosture {
+    pub mode: AppMode,
+    /// Whether the turn may run the shell tool at all.
+    pub allow_shell: bool,
+    /// Trust / YOLO opt-in: the sandbox bypass.
+    pub trust_mode: bool,
+    /// Approval bypass. `true` makes the engine's effective approval mode
+    /// `Auto` whatever `approval_mode` says.
+    pub auto_approve: bool,
+    pub approval_mode: ApprovalMode,
+    /// Tool restriction (a custom command's frontmatter, a mode's
+    /// `tools.include`). `None` means the turn may use the normal tool set.
+    pub allowed_tools: Option<Vec<String>>,
+    /// Tool denylist, applied after `allowed_tools`. Empty means no
+    /// exclusion.
+    pub blocked_tools: Vec<String>,
+}
+
 /// Operations that can be submitted to the engine.
 #[derive(Debug, Clone)]
 pub enum Op {
@@ -70,9 +94,13 @@ pub enum Op {
     #[allow(dead_code)]
     SpawnSubAgent { prompt: String },
 
-    /// Change the operating mode
-    #[allow(dead_code)]
-    ChangeMode { mode: AppMode },
+    /// Record the host's current [`TurnPosture`] without sending a turn. A
+    /// turn the engine synthesizes while idle (idle wake, goal round) and
+    /// `Op::EditLastTurn` then run under it instead of the last real
+    /// `Op::SendMessage`'s. Starts no turn: an idle op loop only records
+    /// it, and a turn that is already running keeps its own posture (ops
+    /// are claimed at the loop top, between turns).
+    ChangeMode { posture: TurnPosture },
 
     /// Update the model being used
     #[allow(dead_code)]

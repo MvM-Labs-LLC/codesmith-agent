@@ -19,7 +19,8 @@ to v0.8.48 — is archived in [docs/legacy/CHANGELOG-upstream.md](docs/legacy/CH
      splits this file on `## ` headings, so a trailing link block would be
      printed as part of v0.1.0's body. -->
 
-[Unreleased]: https://github.com/camilesing/CodeSmith/compare/v0.12.0...HEAD
+[Unreleased]: https://github.com/camilesing/CodeSmith/compare/v0.13.0...HEAD
+[0.13.0]: https://github.com/camilesing/CodeSmith/compare/v0.12.0...v0.13.0
 [0.12.0]: https://github.com/camilesing/CodeSmith/compare/v0.11.0...v0.12.0
 [0.11.0]: https://github.com/camilesing/CodeSmith/compare/v0.10.0...v0.11.0
 [0.10.0]: https://github.com/camilesing/CodeSmith/compare/v0.9.0...v0.10.0
@@ -34,6 +35,40 @@ to v0.8.48 — is archived in [docs/legacy/CHANGELOG-upstream.md](docs/legacy/CH
 [0.1.0]: https://github.com/camilesing/CodeSmith/releases/tag/v0.1.0
 
 ## [Unreleased]
+
+## [0.13.0] - 2026-11-29
+
+### Added
+
+- **Desktop app (preview).** `--preset all` opens a Tauri 2 shell over
+  `codesmith serve`, not the REPL; `codesmith ui` runs its dev stack from a
+  checkout.
+- **Script loops.** A Rhai mod's `register_loop` drives the turn
+  (`turn_executor = "rhai"`) over the host's step services; compaction
+  strategies and harness patterns ship as opt-in mods.
+- `sandbox_backend` gains Docker, gVisor, Firecracker, and gondolin backends.
+
+### Changed
+
+- `/permission` takes `workspace-write` or `danger-full-access`; plan is a
+  separate state. State under `~/.codesmith/.codesmith` moves up to
+  `~/.codesmith`, input history to `~/.codesmith/history/`; warn/error events
+  go to `~/.codesmith/logs/codesmith.log`.
+
+### Fixed
+
+- Auto-compaction sat above the preflight budget on 200K+ windows, so forced
+  recovery fired first; an empty summary dropped the span it summarized;
+  `apply_patch` lost the rest of a hunk after a `--` line; file I/O, hooks,
+  and rustfmt moved off the runtime workers.
+
+### Security
+
+- Sandbox and execpolicy close compound-command, `env`, redirect, and
+  exec-by-positioning routes around allow rules; `--auto` no longer runs as
+  YOLO; `rlm_*` and `workflow` require approval; workspace presets, `/load`,
+  and sub-agent paths respect their trust boundaries; MCP error URLs no
+  longer carry tokens.
 
 ## [0.12.0] - 2026-11-04
 

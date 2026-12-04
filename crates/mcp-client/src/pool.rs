@@ -428,10 +428,12 @@ async fn maybe_refresh_oauth_headers(
     }
 }
 
-/// Mask a URL so any embedded credentials in the userinfo portion (e.g.
-/// `https://user:secret@host`) are replaced with `***`. Failures fall back to
-/// the original string so we don't lose context — we never want masking to
-/// produce an empty error.
+/// Mask a URL so any embedded credentials are removed: the userinfo
+/// portion (`https://user:secret@host`) is replaced with `***`, and the
+/// query and fragment are dropped — hosted MCP servers take their key in
+/// `?token=…` / `?api_key=…`. The masked URL reaches errors the model reads
+/// and the needs-auth cache. Failures fall back to the original string so we
+/// don't lose context — we never want masking to produce an empty error.
 fn mask_url_secrets(url: &str) -> String {
     if let Ok(parsed) = reqwest::Url::parse(url) {
         let mut clone = parsed.clone();
@@ -439,6 +441,8 @@ fn mask_url_secrets(url: &str) -> String {
             let _ = clone.set_username("***");
             let _ = clone.set_password(Some("***"));
         }
+        clone.set_query(None);
+        clone.set_fragment(None);
         return clone.to_string();
     }
     url.to_string()
@@ -478,29 +482,155 @@ fn redact_proxy_userinfo(proxy_url: &str) -> String {
     }
 }
 
-/// Mask any obvious token-like substrings in a body excerpt before surfacing
-/// it. Conservative: replaces `Bearer <token>` and `api_key=...` shapes.
+/// Auth schemes whose credentials follow them after a space
+/// (`Authorization: Bearer <token>`, `Authorization: Basic <credentials>`).
+const AUTH_SCHEMES: [&str; 2] = ["bearer", "basic"];
+
+/// Key suffixes whose value is a credential — `access_token`, `api_key`,
+/// `client_secret`, `password`, `Authorization`. Read at the end of a key, so
+/// a vendor prefix (`x-api-key`, `GITHUB_TOKEN`, `apiKey`) matches too.
+const SECRET_KEY_SUFFIXES: [&str; 6] = [
+    "token",
+    "key",
+    "password",
+    "passwd",
+    "secret",
+    "authorization",
+];
+
+/// Ends a credential value in a body excerpt: a token holds none of these,
+/// and each one closes a query, form, header or JSON string value.
+fn ends_credential(c: char) -> bool {
+    c.is_whitespace()
+        || matches!(
+            c,
+            '"' | '\'' | ',' | ';' | '&' | '(' | ')' | '[' | ']' | '{' | '}'
+        )
+}
+
+/// Mask every credential a non-2xx body excerpt may echo back, wherever each
+/// one occurs: keyed values in query, form, header and JSON shapes
+/// (`access_token=…`, `"api_key":"…"`, `Authorization: …`) under any
+/// case-insensitive key ending in a [`SECRET_KEY_SUFFIXES`] entry, and
+/// `Bearer <token>` / `Basic <credentials>` on their own. Key names,
+/// separators and the text around a value stay legible.
+///
+/// Known limitations: prose without a separator (`Invalid API key provided:
+/// sk-…`), XML tags (`<password>…`), a value broken by an escaped quote, and
+/// credentials after an auth scheme other than Bearer or Basic pass through.
 fn redact_body_preview(body: &str) -> String {
-    let mut out = body.to_string();
-    if let Some(idx) = out.to_lowercase().find("bearer ") {
-        let tail_start = idx + "bearer ".len();
-        if tail_start < out.len() {
-            let end = out[tail_start..]
-                .find(|c: char| c.is_whitespace() || c == '"' || c == ',')
-                .map_or(out.len(), |off| tail_start + off);
-            out.replace_range(tail_start..end, "***");
+    mask_scheme_credentials(&mask_keyed_values(body))
+}
+
+/// Mask the value of every `<secret key> = | : <value>` pair in `text`.
+fn mask_keyed_values(text: &str) -> String {
+    let lower = text.to_ascii_lowercase();
+    let mut out = String::with_capacity(text.len());
+    let mut copied = 0;
+    let mut at = 0;
+    while let Some((resume, value)) = keyed_value_at(&lower, at) {
+        at = resume;
+        let Some(value_start) = value else { continue };
+        let value_end = value_end_at(&lower, value_start);
+        if value_end > value_start {
+            out.push_str(&text[copied..value_start]);
+            out.push_str("***");
+            copied = value_end;
+            at = value_end;
         }
     }
-    for needle in ["api_key=", "apikey=", "api-key=", "token="] {
-        if let Some(idx) = out.to_lowercase().find(needle) {
-            let tail_start = idx + needle.len();
-            let end = out[tail_start..]
-                .find(|c: char| c.is_whitespace() || c == '&' || c == '"' || c == ',')
-                .map_or(out.len(), |off| tail_start + off);
-            out.replace_range(tail_start..end, "***");
-        }
-    }
+    out.push_str(&text[copied..]);
     out
+}
+
+/// The next secret key at or after `from` in `lower`, with the start of its
+/// value when one follows; `resume` is where the search continues — the value
+/// start, or right after a key that has no value.
+fn keyed_value_at(lower: &str, from: usize) -> Option<(usize, Option<usize>)> {
+    let bytes = lower.as_bytes();
+    (from..bytes.len()).find_map(|start| {
+        let key_len = SECRET_KEY_SUFFIXES.iter().find_map(|suffix| {
+            let key_ends = bytes[start..].starts_with(suffix.as_bytes())
+                && !bytes
+                    .get(start + suffix.len())
+                    .is_some_and(|b| b.is_ascii_alphanumeric() || b"_-".contains(b));
+            key_ends.then_some(suffix.len())
+        })?;
+        let mut rest = start + key_len;
+        // A JSON key closes with a quote; spaces may separate it all.
+        if bytes.get(rest) == Some(&b'"') {
+            rest += 1;
+        }
+        rest = skip_ascii_whitespace(bytes, rest);
+        if !matches!(bytes.get(rest), Some(b'=' | b':')) {
+            return Some((rest, None));
+        }
+        rest = skip_ascii_whitespace(bytes, rest + 1);
+        // A JSON string value opens with a quote, one step further back when
+        // the JSON itself is escaped inside a string.
+        if bytes.get(rest) == Some(&b'\\') {
+            rest += 1;
+        }
+        if matches!(bytes.get(rest), Some(b'"' | b'\'')) {
+            rest += 1;
+        }
+        // `Authorization: Bearer <token>`: the scheme stays legible, the
+        // credentials after it go.
+        if let Some(scheme_len) = scheme_at(bytes, rest) {
+            rest = skip_ascii_whitespace(bytes, rest + scheme_len);
+        }
+        Some((rest, Some(rest)))
+    })
+}
+
+/// Mask the credentials after every `Bearer <token>` / `Basic <credentials>`
+/// in `text`.
+fn mask_scheme_credentials(text: &str) -> String {
+    let lower = text.to_ascii_lowercase();
+    let bytes = lower.as_bytes();
+    let mut out = String::with_capacity(text.len());
+    let mut copied = 0;
+    let mut at = 0;
+    while let Some((start, scheme_len)) =
+        (at..bytes.len()).find_map(|i| Some((i, scheme_at(bytes, i)?)))
+    {
+        let value_start = skip_ascii_whitespace(bytes, start + scheme_len);
+        let value_end = value_end_at(&lower, value_start);
+        if value_end > value_start {
+            out.push_str(&text[copied..value_start]);
+            out.push_str("***");
+            copied = value_end;
+        }
+        at = value_end;
+    }
+    out.push_str(&text[copied..]);
+    out
+}
+
+/// The first index at or after `at` that is not ASCII whitespace.
+fn skip_ascii_whitespace(bytes: &[u8], mut at: usize) -> usize {
+    while bytes.get(at).is_some_and(|b| b.is_ascii_whitespace()) {
+        at += 1;
+    }
+    at
+}
+
+/// The length of the auth scheme at `at` when one is followed by whitespace.
+fn scheme_at(bytes: &[u8], at: usize) -> Option<usize> {
+    let len = AUTH_SCHEMES.iter().find_map(|scheme| {
+        bytes[at..]
+            .starts_with(scheme.as_bytes())
+            .then_some(scheme.len())
+    })?;
+    bytes.get(at + len)?.is_ascii_whitespace().then_some(len)
+}
+
+/// Where the credential that starts at `value_start` in `lower` ends.
+fn value_end_at(lower: &str, value_start: usize) -> usize {
+    lower[value_start..]
+        .char_indices()
+        .find_map(|(offset, c)| ends_credential(c).then_some(value_start + offset))
+        .unwrap_or(lower.len())
 }
 
 /// Read up to `max_bytes` of a reqwest Response body and produce a single-line
@@ -649,8 +779,8 @@ pub struct McpServerConfig {
     #[serde(default)]
     pub disabled_tools: Vec<String>,
     /// Extra HTTP headers sent with every request to this MCP server.
-    /// Only the HTTP transports (streamable HTTP today; SSE in a
-    /// follow-up) honor this — `command`-based stdio servers ignore it.
+    /// Every URL transport honors this — streamable HTTP, SSE and WebSocket;
+    /// `command`-based stdio servers ignore it.
     ///
     /// Mirrors the `headers` field that Claude Code, Codex, and
     /// OpenCode already accept in their MCP config formats. Use it to
@@ -959,6 +1089,9 @@ pub struct SseTransport {
 enum SseInbound {
     Endpoint(String),
     Message(Vec<u8>),
+    /// The loop failed before the endpoint was found: carried to `connect`'s
+    /// caller, which otherwise only saw the channel close.
+    Failed(anyhow::Error),
 }
 
 struct HttpTransport {
@@ -1078,6 +1211,7 @@ impl SseTransport {
         oauth: Option<OAuthState>,
     ) -> Result<Self> {
         let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        let failure_tx = tx.clone();
         let client_clone = client.clone();
         let url_clone = url.clone();
         let headers_clone = headers.clone();
@@ -1101,6 +1235,7 @@ impl SseTransport {
                 Ok(res) => {
                     if let Err(e) = res {
                         tracing::error!("SSE loop error: {}", e);
+                        let _ = failure_tx.send(SseInbound::Failed(e));
                     }
                 }
                 Err(panic_err) => {
@@ -1166,7 +1301,7 @@ impl SseTransport {
 
         let mut stream = response.bytes_stream();
         use futures_util::StreamExt;
-        let mut buffer = String::new();
+        let mut buffer = Utf8SseBuffer::default();
 
         loop {
             if cancel_token.is_cancelled() {
@@ -1178,6 +1313,10 @@ impl SseTransport {
                     tracing::debug!("SSE loop shutting down");
                     break;
                 }
+                // The receiver is gone — the connect failed or timed out and
+                // dropped the transport. Without this the loop, and the open
+                // connection it reads, lived on for the rest of the process.
+                _ = tx.closed() => break,
                 item = stream.next() => {
                     match item {
                         Some(i) => i,
@@ -1186,10 +1325,9 @@ impl SseTransport {
                 }
             };
             let chunk = item?;
-            let s = String::from_utf8_lossy(&chunk);
-            buffer.push_str(&s);
+            buffer.push(&chunk);
 
-            for (event_type, data) in take_complete_sse_blocks(&mut buffer) {
+            for (event_type, data) in buffer.take_complete_blocks() {
                 match event_type.as_str() {
                     "endpoint" => {
                         let _ = tx.send(SseInbound::Endpoint(data));
@@ -1234,6 +1372,7 @@ impl SseTransport {
                     return Ok(());
                 }
                 SseInbound::Message(msg) => self.pending_messages.push_back(msg),
+                SseInbound::Failed(err) => return Err(err),
             }
         }
     }
@@ -1372,6 +1511,13 @@ impl McpTransport for HttpTransport {
                         "MCP Streamable HTTP unavailable; falling back to SSE endpoint discovery: {}",
                         detail
                     );
+                    // A token refreshed on this leg (a 401 answered by
+                    // `refresh_auth_headers`) must reach the fallback: the SSE
+                    // transport is built from `self.headers`, which still held
+                    // the pre-refresh one.
+                    if let HttpTransportMode::Streamable(transport) = &self.mode {
+                        self.headers.clone_from(&transport.headers);
+                    }
                     self.switch_to_sse_and_send(msg).await
                 }
                 Err(StreamableSendError::StaleSession(detail)) => {
@@ -1627,6 +1773,55 @@ impl StreamableHttpTransport {
     }
 }
 
+/// The text an SSE decoder reads, fed by network chunks: only the valid
+/// UTF-8 prefix of each chunk is appended, and the leading bytes of a
+/// character split across chunks wait for the next one. Decoding each chunk
+/// on its own turned every such boundary into U+FFFD.
+#[derive(Default)]
+struct Utf8SseBuffer {
+    text: String,
+    pending: Vec<u8>,
+}
+
+impl Utf8SseBuffer {
+    fn push(&mut self, chunk: &[u8]) {
+        self.pending.extend_from_slice(chunk);
+        loop {
+            match std::str::from_utf8(&self.pending) {
+                Ok(text) => {
+                    self.text.push_str(text);
+                    self.pending.clear();
+                    return;
+                }
+                Err(err) => {
+                    // `valid_up_to` is always a char boundary.
+                    let valid = err.valid_up_to();
+                    self.text
+                        .push_str(std::str::from_utf8(&self.pending[..valid]).unwrap());
+                    match err.error_len() {
+                        // Cut at the end of the chunk: the rest of the
+                        // character arrives with the next one.
+                        None => {
+                            self.pending.drain(..valid);
+                            return;
+                        }
+                        // A genuinely invalid sequence: replaced, as a
+                        // lossy decode would.
+                        Some(bad) => {
+                            self.text.push('\u{FFFD}');
+                            self.pending.drain(..valid + bad);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    fn take_complete_blocks(&mut self) -> Vec<(String, String)> {
+        take_complete_sse_blocks(&mut self.text)
+    }
+}
+
 /// Incrementally decode a `text/event-stream` POST response, forwarding
 /// complete `message` events to `tx` as chunks arrive. Half-packets and
 /// coalesced chunks are reassembled by the shared SSE block decoder. When
@@ -1641,12 +1836,12 @@ async fn read_sse_response_stream(
 ) {
     let display_url = mask_url_secrets(response.url().as_str());
     let mut stream = response.bytes_stream();
-    let mut buffer = String::new();
+    let mut buffer = Utf8SseBuffer::default();
     loop {
         match stream.next().await {
             Some(Ok(chunk)) => {
-                buffer.push_str(&String::from_utf8_lossy(&chunk));
-                for (event_type, data) in take_complete_sse_blocks(&mut buffer) {
+                buffer.push(&chunk);
+                for (event_type, data) in buffer.take_complete_blocks() {
                     if event_type == "message"
                         && !data.trim().is_empty()
                         && tx.send(Ok(data.into_bytes())).is_err()
@@ -1662,8 +1857,8 @@ async fn read_sse_response_stream(
                 return;
             }
             None => {
-                if !buffer.trim().is_empty() {
-                    let (event_type, data) = parse_sse_block(&buffer);
+                if !buffer.text.trim().is_empty() {
+                    let (event_type, data) = parse_sse_block(&buffer.text);
                     if event_type == "message" && !data.trim().is_empty() {
                         let _ = tx.send(Ok(data.into_bytes()));
                     }
@@ -1809,11 +2004,6 @@ fn transport_kind(config: &McpServerConfig) -> Result<McpTransportKind> {
     McpTransportKind::parse(config.transport.as_deref())
 }
 
-#[cfg(test)]
-fn is_legacy_sse_transport(config: &McpServerConfig) -> bool {
-    transport_kind(config).is_ok_and(McpTransportKind::is_sse)
-}
-
 fn validate_mcp_transport(transport: Option<&str>) -> Result<()> {
     McpTransportKind::parse(transport).map(|_| ())
 }
@@ -1921,6 +2111,7 @@ impl McpTransport for SseTransport {
                     self.store_endpoint(&endpoint)?;
                 }
                 SseInbound::Message(msg) => return Ok(msg),
+                SseInbound::Failed(err) => return Err(err),
             }
         }
     }
@@ -1972,10 +2163,17 @@ impl McpConnection {
             // Per-domain network policy gate (#135). Only the HTTP/SSE transport
             // is gated; STDIO MCP servers run as local subprocesses and never
             // touch the network from this code path.
-            if let Some(decider) = network_policy
+            if let Some(decider) = network_policy.cloned()
                 && let Some(host) = host_from_url(url)
             {
-                match decider.evaluate(&host, "mcp") {
+                // The evaluation appends to the network audit log — a file
+                // write — so it runs on the blocking pool. If it cannot run,
+                // the connection is refused.
+                let host_for_check = host.clone();
+                let decision =
+                    tokio::task::spawn_blocking(move || decider.evaluate(&host_for_check, "mcp"))
+                        .await;
+                match decision.unwrap_or(Decision::Deny) {
                     Decision::Allow => {}
                     Decision::Deny => {
                         anyhow::bail!(
@@ -1983,9 +2181,14 @@ impl McpConnection {
                         );
                     }
                     Decision::Prompt => {
+                        // The pool's decider is the policy snapshot the
+                        // engine loaded at startup: `/network allow` edits
+                        // config.toml, which a running session never re-reads.
                         anyhow::bail!(
                             "MCP server '{name}' connection to '{host}' requires approval; \
-                             re-run after `/network allow {host}` or set network.default = \"allow\" in config"
+                             after `/network allow {host}` (or network.default = \"allow\" in config) \
+                             it is allowed from the next session start — the running session \
+                             keeps the policy it loaded"
                         );
                     }
                 }
@@ -2074,7 +2277,16 @@ impl McpConnection {
                 }
             }
             if kind.is_websocket() {
-                Box::new(WebSocketTransport::connect(url.clone(), connect_headers.clone()).await?)
+                // Connect (TCP + TLS + handshake) is bounded like the HTTP
+                // transports: a host that drops SYNs otherwise parks the tool
+                // call until the OS connect timeout.
+                let transport = tokio::time::timeout(
+                    Duration::from_secs(connect_timeout_secs),
+                    WebSocketTransport::connect(url.clone(), connect_headers.clone()),
+                )
+                .await
+                .context("MCP WebSocket connect timed out")??;
+                Box::new(transport)
             } else if kind.is_sse() {
                 // Bound the connect phase (GET + endpoint discovery) at
                 // connect_timeout: the client's read_timeout no longer
@@ -2219,7 +2431,13 @@ impl McpConnection {
         }))
         .await?;
 
-        self.recv(init_id).await?;
+        let init_response = self.recv(init_id).await?;
+        // A server that answers `initialize` with an error (its own upstream
+        // login missing, say) used to be published Ready with no tools and no
+        // diagnostic anywhere.
+        if let Some(error) = init_response.get("error") {
+            anyhow::bail!("MCP server '{}' rejected initialize: {error}", self.name);
+        }
 
         // Send initialized notification (no id, no response expected)
         self.send(serde_json::json!({
@@ -2260,6 +2478,16 @@ impl McpConnection {
             .await?;
 
             let response = self.recv(list_id).await?;
+            if let Some(error) = response.get("error") {
+                // Not fatal (an older server may refuse the page), but the
+                // catalog is incomplete and the server should say why.
+                tracing::warn!(
+                    target: "mcp",
+                    server = %self.name,
+                    error = %error,
+                    "MCP tools/list returned an error; the catalog is incomplete"
+                );
+            }
             let Some(result) = response.get("result") else {
                 break;
             };
@@ -2669,8 +2897,44 @@ impl McpAuthCache {
             .unwrap_or_default()
     }
 
-    fn fresh_entry(&self, server: &str) -> Option<&McpAuthCacheEntry> {
+    /// [`Self::load`] off the runtime thread: it reads the cache file.
+    async fn load_off_thread() -> Self {
+        tokio::task::spawn_blocking(Self::load)
+            .await
+            .unwrap_or_default()
+    }
+
+    /// [`Self::mark`] off the runtime thread: it writes the cache file.
+    async fn mark_off_thread(server: &str, config: &McpServerConfig, reason: String) {
+        let (server, config) = (server.to_string(), config.clone());
+        let _ = tokio::task::spawn_blocking(move || Self::mark(&server, &config, &reason)).await;
+    }
+
+    /// Record an auth failure and build the error the caller returns: the
+    /// cached entry's when the cache holds it, the failure itself otherwise.
+    /// The write can fail (an unwritable home directory) — the entry then
+    /// does not exist, and the old `expect` on it panicked inside the call.
+    async fn mark_auth_failure(
+        server: &str,
+        config: &McpServerConfig,
+        err: anyhow::Error,
+    ) -> anyhow::Error {
+        Self::mark_off_thread(server, config, format!("{err:#}")).await;
+        match Self::load_off_thread().await.fresh_entry(server, config) {
+            Some(entry) => needs_auth_error(server, entry),
+            None => err,
+        }
+    }
+
+    /// The server's cached failure when it is fresh AND still describes
+    /// this server: the entry records the URL and transport that failed, so
+    /// a config that changed either is not the one that was refused.
+    fn fresh_entry(&self, server: &str, config: &McpServerConfig) -> Option<&McpAuthCacheEntry> {
         let entry = self.servers.get(server)?;
+        let current_url = config.url.as_deref().map(mask_url_secrets);
+        if entry.url != current_url || entry.transport != config.transport {
+            return None;
+        }
         let age = Duration::from_millis(now_millis().saturating_sub(entry.marked_at_ms));
         (age < MCP_AUTH_CACHE_TTL).then_some(entry)
     }
@@ -2689,26 +2953,49 @@ impl McpAuthCache {
                 reason: reason.to_string(),
             },
         );
+        cache.write(&path);
+    }
+
+    /// Forget `server`'s entry: a fresh token was just stored
+    /// (`codesmith mcp auth`), or its URL or headers were fixed. Without
+    /// this the cached refusal kept the server blocked for the whole TTL.
+    fn clear(server: &str) {
+        let Some(path) = default_mcp_auth_cache_path() else {
+            return;
+        };
+        let mut cache = Self::load();
+        if cache.servers.remove(server).is_none() {
+            return;
+        }
+        cache.write(&path);
+    }
+
+    fn write(&self, path: &Path) {
         if let Some(parent) = path.parent()
             && let Err(err) = fs::create_dir_all(parent)
         {
             tracing::warn!(target: "mcp", ?err, path = %parent.display(), "failed to create MCP auth cache directory");
             return;
         }
-        match serde_json::to_string_pretty(&cache) {
+        match serde_json::to_string_pretty(self) {
             Ok(contents) => {
-                if let Err(err) = write_atomic(&path, contents.as_bytes()) {
+                if let Err(err) = write_atomic(path, contents.as_bytes()) {
                     tracing::warn!(target: "mcp", ?err, path = %path.display(), "failed to write MCP auth cache");
                 }
                 #[cfg(unix)]
                 {
                     use std::os::unix::fs::PermissionsExt;
-                    let _ = fs::set_permissions(&path, fs::Permissions::from_mode(0o600));
+                    let _ = fs::set_permissions(path, fs::Permissions::from_mode(0o600));
                 }
             }
             Err(err) => tracing::warn!(target: "mcp", ?err, "failed to serialize MCP auth cache"),
         }
     }
+}
+
+/// Forget a server's cached needs-auth refusal (see [`McpAuthCache::clear`]).
+pub fn forget_needs_auth(server: &str) {
+    McpAuthCache::clear(server);
 }
 
 fn needs_auth_error(server: &str, entry: &McpAuthCacheEntry) -> anyhow::Error {
@@ -2733,6 +3020,30 @@ enum PoolSlot {
     /// wait on the mutex (the claimant holds it until it publishes or
     /// removes the slot), then re-check the table.
     Connecting(Arc<TokioMutex<()>>),
+}
+
+/// A `get_or_connect` claim while it connects. `Drop` removes the
+/// `Connecting` slot when this claim still owns it, so a dropped future or a
+/// failed connect never leaves one behind: a stale slot made every later call
+/// for that server wait on a mutex nobody holds, spinning until cancelled.
+struct ConnectClaim<'a> {
+    state: &'a std::sync::Mutex<PoolState>,
+    server_name: &'a str,
+    wait: Arc<TokioMutex<()>>,
+    /// The claim mutex, released after `Drop` removed the slot: a waiter
+    /// re-checks the table only once the slot is gone.
+    _held: tokio::sync::MutexGuard<'a, ()>,
+}
+
+impl Drop for ConnectClaim<'_> {
+    fn drop(&mut self) {
+        let mut state = self.state.lock().unwrap();
+        if let Some(PoolSlot::Connecting(claimed)) = state.connections.get(self.server_name)
+            && Arc::ptr_eq(claimed, &self.wait)
+        {
+            state.connections.remove(self.server_name);
+        }
+    }
 }
 
 struct ReadySlot {
@@ -2809,7 +3120,9 @@ async fn connect_task(
     policy: Option<NetworkPolicyDecider>,
 ) -> (String, Result<McpConnection>) {
     let result = if task.config.url.is_some()
-        && let Some(entry) = McpAuthCache::load().fresh_entry(&task.name)
+        && let Some(entry) = McpAuthCache::load_off_thread()
+            .await
+            .fresh_entry(&task.name, &task.config)
     {
         Err(needs_auth_error(&task.name, entry))
     } else {
@@ -2823,13 +3136,7 @@ async fn connect_task(
         match connected {
             Ok(conn) => Ok(conn),
             Err(err) if task.config.url.is_some() && is_mcp_auth_error(&err) => {
-                McpAuthCache::mark(&task.name, &task.config, &format!("{err:#}"));
-                Err(needs_auth_error(
-                    &task.name,
-                    McpAuthCache::load()
-                        .fresh_entry(&task.name)
-                        .expect("auth cache entry just written"),
-                ))
+                Err(McpAuthCache::mark_auth_failure(&task.name, &task.config, err).await)
             }
             Err(err) => Err(err),
         }
@@ -2921,22 +3228,33 @@ impl McpPool {
             };
             path
         };
-        let current_mtime = match mcp_config_mtime(&path) {
-            Some(m) => m,
-            None => return Ok(false),
+        if validate_mcp_config_path(&path).is_err() {
+            return Ok(false);
+        }
+        let current_mtime = match tokio::fs::metadata(&path).await {
+            Ok(metadata) => match metadata.modified() {
+                Ok(mtime) => mtime,
+                // The platform exposes no mtime: skip the check.
+                Err(_) => return Ok(false),
+            },
+            // Missing, or stat failed: skip the check this turn.
+            Err(_) => return Ok(false),
         };
         if self.state.lock().unwrap().last_mtime == Some(current_mtime) {
             return Ok(false);
         }
-        // mtime moved — we owe a re-read. Done outside the table lock so a
-        // slow filesystem cannot stall concurrent tool dispatch.
-        let new_config: McpConfig = if path.exists() {
-            let contents = fs::read_to_string(&path)
-                .with_context(|| format!("Failed to re-read MCP config: {}", path.display()))?;
-            serde_json::from_str(&contents)
-                .with_context(|| format!("Failed to re-parse MCP config: {}", path.display()))?
-        } else {
-            McpConfig::default()
+        // mtime moved — we owe a re-read. Done outside the table lock, and
+        // with async IO, so a slow filesystem cannot stall the runtime
+        // thread or concurrent tool dispatch.
+        let new_config: McpConfig = match tokio::fs::read_to_string(&path).await {
+            Ok(contents) => serde_json::from_str(&contents)
+                .with_context(|| format!("Failed to re-parse MCP config: {}", path.display()))?,
+            // Gone since the stat: the empty config a missing file loads.
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => McpConfig::default(),
+            Err(err) => {
+                return Err(err)
+                    .with_context(|| format!("Failed to re-read MCP config: {}", path.display()));
+            }
         };
         let new_hash = hash_mcp_config(&new_config);
         let mut state = self.state.lock().unwrap();
@@ -2994,7 +3312,9 @@ impl McpPool {
         }
 
         if server_config.url.is_some()
-            && let Some(entry) = McpAuthCache::load().fresh_entry(server_name)
+            && let Some(entry) = McpAuthCache::load_off_thread()
+                .await
+                .fresh_entry(server_name, &server_config)
         {
             return Err(needs_auth_error(server_name, entry));
         }
@@ -3009,13 +3329,7 @@ impl McpPool {
         {
             Ok(connection) => Ok(connection),
             Err(err) if server_config.url.is_some() && is_mcp_auth_error(&err) => {
-                McpAuthCache::mark(server_name, &server_config, &format!("{err:#}"));
-                Err(needs_auth_error(
-                    server_name,
-                    McpAuthCache::load()
-                        .fresh_entry(server_name)
-                        .expect("auth cache entry just written"),
-                ))
+                Err(McpAuthCache::mark_auth_failure(server_name, &server_config, err).await)
             }
             Err(err) => Err(err),
         }
@@ -3098,7 +3412,7 @@ impl McpPool {
             // unfinished claim. It is never taken while holding the table
             // lock.
             let wait = Arc::new(TokioMutex::new(()));
-            let _claim_guard = wait.lock().await;
+            let held = wait.lock().await;
             let lost_claim = {
                 let mut state = self.state.lock().unwrap();
                 match state.connections.get(server_name) {
@@ -3113,33 +3427,27 @@ impl McpPool {
                 }
             };
             if let Some(other) = lost_claim {
-                drop(_claim_guard);
+                drop(held);
                 // The claimant releases when it publishes or removes the
                 // slot; then we re-check the table.
                 let _ = other.lock().await;
                 continue;
             }
 
+            // From here the claim guard owns the slot: it removes the
+            // `Connecting` entry on every exit that leaves it in place —
+            // the connect failing, the future dropped (turn cancelled, early
+            // task aborted), a panic — unless `publish_ready` replaced it.
+            let _claim = ConnectClaim {
+                state: &self.state,
+                server_name,
+                wait: Arc::clone(&wait),
+                _held: held,
+            };
             let built_hash = self.current_config_hash();
             match self.connect_one(server_name).await {
-                Ok(conn) => {
-                    let live = self.publish_ready(server_name, conn, built_hash);
-                    drop(_claim_guard);
-                    return Ok(live);
-                }
-                Err(err) => {
-                    {
-                        let mut state = self.state.lock().unwrap();
-                        if let Some(PoolSlot::Connecting(claimed)) =
-                            state.connections.get(server_name)
-                            && Arc::ptr_eq(claimed, &wait)
-                        {
-                            state.connections.remove(server_name);
-                        }
-                    }
-                    drop(_claim_guard);
-                    return Err(err);
-                }
+                Ok(conn) => return Ok(self.publish_ready(server_name, conn, built_hash)),
+                Err(err) => return Err(err),
             }
         }
     }
@@ -3674,7 +3982,9 @@ impl McpPool {
             .server_config_snapshot(server_name)
             .ok_or_else(|| anyhow::anyhow!("Failed to find MCP server: {server_name}"))?;
         if server_config_for_auth.url.is_some()
-            && let Some(entry) = McpAuthCache::load().fresh_entry(server_name)
+            && let Some(entry) = McpAuthCache::load_off_thread()
+                .await
+                .fresh_entry(server_name, &server_config_for_auth)
         {
             return Err(needs_auth_error(server_name, entry));
         }
@@ -3710,15 +4020,9 @@ impl McpPool {
                 let timeout = conn.config().effective_execute_timeout(&global_timeouts);
                 conn.call_tool(tool_name, arguments, timeout).await
             }
-            Err(err) if is_mcp_auth_error(&err) && server_config_for_auth.url.is_some() => {
-                McpAuthCache::mark(server_name, &server_config_for_auth, &format!("{err:#}"));
-                Err(needs_auth_error(
-                    server_name,
-                    McpAuthCache::load()
-                        .fresh_entry(server_name)
-                        .expect("auth cache entry just written"),
-                ))
-            }
+            Err(err) if is_mcp_auth_error(&err) && server_config_for_auth.url.is_some() => Err(
+                McpAuthCache::mark_auth_failure(server_name, &server_config_for_auth, err).await,
+            ),
             Err(err) => Err(err),
         }
     }
@@ -3895,10 +4199,37 @@ pub fn load_config(path: &Path) -> Result<McpConfig> {
 /// for byte-identical input.
 fn hash_mcp_config(config: &McpConfig) -> u64 {
     use std::hash::{Hash, Hasher};
-    let bytes = serde_json::to_vec(config).unwrap_or_default();
+    // Through a canonical JSON value — every object in sorted key order.
+    // Serializing the config directly iterates its `HashMap`s, so two
+    // separately deserialized copies of one file hashed differently about
+    // half the time, which read as a content change and dropped every live
+    // connection.
+    let bytes = serde_json::to_vec(&canonical_json(
+        &serde_json::to_value(config).unwrap_or_default(),
+    ))
+    .unwrap_or_default();
     let mut hasher = std::collections::hash_map::DefaultHasher::new();
     bytes.hash(&mut hasher);
     hasher.finish()
+}
+
+/// The same JSON value with every object rebuilt in sorted key order.
+fn canonical_json(value: &serde_json::Value) -> serde_json::Value {
+    match value {
+        serde_json::Value::Object(map) => {
+            let mut keys: Vec<&String> = map.keys().collect();
+            keys.sort();
+            serde_json::Value::Object(
+                keys.into_iter()
+                    .map(|key| (key.clone(), canonical_json(&map[key])))
+                    .collect(),
+            )
+        }
+        serde_json::Value::Array(items) => {
+            serde_json::Value::Array(items.iter().map(canonical_json).collect())
+        }
+        other => other.clone(),
+    }
 }
 
 /// Best-effort fetch of the MCP config file's last-modified time. Returns
@@ -4980,6 +5311,17 @@ mod tests {
         );
     }
 
+    /// Two separately deserialized copies of one file iterate their maps in
+    /// different orders; the content is one, so the hash must be too.
+    #[test]
+    fn hash_mcp_config_is_order_independent() {
+        let text = r#"{"servers":{"b":{"command":"echo"},"a":{"command":"echo","env":{"K":"1","J":"2"}}}}"#;
+        let hashes: std::collections::HashSet<u64> = (0..40)
+            .map(|_| hash_mcp_config(&serde_json::from_str::<McpConfig>(text).unwrap()))
+            .collect();
+        assert_eq!(hashes.len(), 1, "one file, one hash");
+    }
+
     /// #1319: discovered tools must be sorted by name so the prompt prefix
     /// is stable across runs (cache-hit stability), even when the server
     /// returns them in arbitrary or paginated order.
@@ -5188,20 +5530,26 @@ mod tests {
         }
     }
 
-    /// Transport whose response arrives only after a fixed delay — used to
-    /// observe whether two pool calls overlap in time.
-    struct DelayingValueTransport {
-        delay: std::time::Duration,
+    /// Transport whose answer waits at a two-party barrier: both calls have
+    /// to be in a round trip at once for either to get one.
+    struct RendezvousTransport {
+        barrier: Arc<tokio::sync::Barrier>,
     }
 
     #[async_trait::async_trait]
-    impl McpTransport for DelayingValueTransport {
+    impl McpTransport for RendezvousTransport {
         async fn send(&mut self, _msg: Vec<u8>) -> Result<()> {
             Ok(())
         }
 
         async fn recv(&mut self) -> Result<Vec<u8>> {
-            tokio::time::sleep(self.delay).await;
+            // Bounded: a serialized pool fails its first call here instead
+            // of hanging the test.
+            tokio::time::timeout(Duration::from_secs(5), self.barrier.wait())
+                .await
+                .map_err(|_| {
+                    anyhow::anyhow!("the other server's call never entered its round trip")
+                })?;
             Ok(json_frame(serde_json::json!({
                 "jsonrpc": "2.0",
                 "id": 1,
@@ -5211,38 +5559,32 @@ mod tests {
     }
 
     /// Concurrency regression for the pool-wide lock removal: calls to two
-    /// *different* servers must overlap. Each transport stalls 200 ms, so a
-    /// pool-level serialization across the round trip would take ≥400 ms;
-    /// the overlap margin fails loud well before that. Calls to the *same*
+    /// *different* servers must overlap — each transport's answer waits for
+    /// the other's, so a serialization across the round trip fails the
+    /// calls at the bound, with no clock to keep. Calls to the *same*
     /// server still serialize by design (one request-ID correlation loop
     /// per connection).
     #[tokio::test]
     async fn concurrent_calls_to_different_servers_overlap() {
-        let conn_alpha = test_connection(Box::new(DelayingValueTransport {
-            delay: std::time::Duration::from_millis(200),
-        }));
-        let conn_beta = test_connection(Box::new(DelayingValueTransport {
-            delay: std::time::Duration::from_millis(200),
-        }));
+        let barrier = Arc::new(tokio::sync::Barrier::new(2));
+        let rendezvous = || {
+            test_connection(Box::new(RendezvousTransport {
+                barrier: Arc::clone(&barrier),
+            }))
+        };
 
         let pool = McpPool::new(McpConfig::default());
         pool.add_server_for_test("alpha", test_server_config());
         pool.add_server_for_test("beta", test_server_config());
-        pool.insert_ready_for_test("alpha", conn_alpha);
-        pool.insert_ready_for_test("beta", conn_beta);
+        pool.insert_ready_for_test("alpha", rendezvous());
+        pool.insert_ready_for_test("beta", rendezvous());
 
-        let started = std::time::Instant::now();
         let (alpha, beta) = tokio::join!(
             pool.call_tool("mcp__alpha__mock", serde_json::json!({})),
             pool.call_tool("mcp__beta__mock", serde_json::json!({})),
         );
         alpha.expect("alpha call");
         beta.expect("beta call");
-        let elapsed = started.elapsed();
-        assert!(
-            elapsed < std::time::Duration::from_millis(300),
-            "cross-server MCP calls serialized on a pool-wide lock: {elapsed:?}"
-        );
     }
 
     // ENV_LOCK serializes the whole async test (env mutation): the guard
@@ -5251,13 +5593,12 @@ mod tests {
     #[allow(clippy::await_holding_lock)]
     async fn auth_failures_are_cached_as_needs_auth() {
         let _guard = env_lock();
+        // `codesmith_home()` reads CODESMITH_HOME before the home directory:
+        // scoped here, an exported override cannot send the mark to the real
+        // one.
         let home = tempfile::tempdir().unwrap();
-        let previous_home = std::env::var_os("HOME");
-        let previous_userprofile = std::env::var_os("USERPROFILE");
-        unsafe {
-            std::env::set_var("HOME", home.path());
-            std::env::set_var("USERPROFILE", home.path());
-        }
+        let _scoped =
+            crate::test_support::EnvVarGuard::set("CODESMITH_HOME", home.path().as_os_str());
 
         let mut config = test_server_config();
         config.url = Some("https://user:secret@example.invalid/mcp".to_string());
@@ -5269,7 +5610,7 @@ mod tests {
         let mut entry = None;
         for _ in 0..20 {
             let cache = McpAuthCache::load();
-            if let Some(found) = cache.fresh_entry("remote") {
+            if let Some(found) = cache.fresh_entry("remote", &config) {
                 entry = Some(found.clone());
                 break;
             }
@@ -5294,17 +5635,140 @@ mod tests {
             Err(err) => err,
         };
         assert!(format!("{err:#}").contains("needs-auth"));
+    }
 
-        unsafe {
-            match previous_home {
-                Some(value) => std::env::set_var("HOME", value),
-                None => std::env::remove_var("HOME"),
+    /// The cache write can fail — a home directory that cannot be
+    /// written. The connect error then used to be replaced by a panic on
+    /// the entry that was never written.
+    #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
+    async fn an_auth_failure_survives_an_unwritable_cache() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let _guard = env_lock();
+        let home = tempfile::tempdir().unwrap();
+        // `codesmith_home()` is CODESMITH_HOME — the variable production
+        // reads before it falls back to the home directory. Set to a file,
+        // the cache directory cannot be created.
+        let blocker = home.path().join("not-a-directory");
+        std::fs::write(&blocker, "x").unwrap();
+        let _scoped = crate::test_support::EnvVarGuard::set("CODESMITH_HOME", &blocker);
+        let _lock = lock_mcp_loopback_tests().await;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut request = Vec::new();
+            let mut buf = [0; 1024];
+            loop {
+                let n = socket.read(&mut buf).await.unwrap();
+                if n == 0 {
+                    return;
+                }
+                request.extend_from_slice(&buf[..n]);
+                if request.windows(4).any(|window| window == b"\r\n\r\n") {
+                    break;
+                }
             }
-            match previous_userprofile {
-                Some(value) => std::env::set_var("USERPROFILE", value),
-                None => std::env::remove_var("USERPROFILE"),
-            }
-        }
+            socket
+                .write_all(
+                    b"HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                )
+                .await
+                .unwrap();
+        });
+
+        let pool = McpPool::new(McpConfig::default());
+        let mut config = test_server_config();
+        config.url = Some(format!("http://{addr}/sse"));
+        config.transport = Some("sse".to_string());
+        pool.add_server_for_test("remote", config);
+        let err = match pool.get_or_connect("remote").await {
+            Err(err) => err,
+            Ok(_) => panic!("the server refuses the connection"),
+        };
+        let err = format!("{err:#}");
+        // The needs-auth error carries the original chain as its reason, so
+        // `401` is on both branches: the wrapper is what tells them apart.
+        assert!(err.contains("401"), "the connect error is returned: {err}");
+        assert!(
+            !err.contains("needs-auth"),
+            "the original connect error, not a cached refusal: {err}"
+        );
+        assert!(
+            !blocker.join("mcp-needs-auth-cache.json").exists(),
+            "precondition: the cache must not be writable"
+        );
+        server.await.unwrap();
+    }
+
+    /// A stored token (`mcp auth`) or a fixed URL must lift the cached
+    /// refusal; nothing ever removed the entry, so the server stayed
+    /// "needs-auth" for the whole TTL.
+    #[test]
+    fn a_cleared_or_mismatched_auth_entry_no_longer_applies() {
+        let _guard = env_lock();
+        let home = tempfile::tempdir().unwrap();
+        let _scoped =
+            crate::test_support::EnvVarGuard::set("CODESMITH_HOME", home.path().as_os_str());
+
+        let mut config = test_server_config();
+        config.url = Some("https://user:secret@example.invalid/mcp".to_string());
+        config.transport = Some("ws".to_string());
+        McpAuthCache::mark("remote", &config, "401 Unauthorized");
+        assert!(
+            McpAuthCache::load()
+                .fresh_entry("remote", &config)
+                .is_some()
+        );
+
+        // Another URL or transport: not the server that was refused.
+        let mut moved = config.clone();
+        moved.url = Some("https://user:secret@example.invalid/other".to_string());
+        assert!(
+            McpAuthCache::load().fresh_entry("remote", &moved).is_none(),
+            "an entry for another URL must not apply"
+        );
+        let mut retuned = config.clone();
+        retuned.transport = Some("sse".to_string());
+        assert!(
+            McpAuthCache::load()
+                .fresh_entry("remote", &retuned)
+                .is_none()
+        );
+
+        forget_needs_auth("remote");
+        assert!(
+            McpAuthCache::load()
+                .fresh_entry("remote", &config)
+                .is_none(),
+            "a cleared entry is gone"
+        );
+    }
+
+    /// A server that answers `initialize` with a JSON-RPC error used to
+    /// connect "successfully" with an empty catalog.
+    #[tokio::test]
+    async fn an_initialize_error_fails_the_handshake() {
+        let transport = ScriptedValueTransport {
+            sent: Arc::new(Mutex::new(Vec::new())),
+            responses: VecDeque::from([json_frame(serde_json::json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "error": { "code": -32603, "message": "Internal error: upstream login missing" }
+            }))]),
+        };
+        let mut conn = test_connection(Box::new(transport));
+        let err = conn
+            .initialize()
+            .await
+            .expect_err("an error response fails initialize");
+        assert!(
+            err.to_string().contains("upstream login missing"),
+            "{err:#}"
+        );
     }
 
     #[test]
@@ -5561,6 +6025,28 @@ mod tests {
         assert_eq!(got, expected);
     }
 
+    /// A character split across two network chunks used to decode as two
+    /// U+FFFD replacement characters: each chunk was decoded on its own.
+    #[test]
+    fn sse_feed_carries_a_character_split_across_chunks() {
+        let body = b"event: message\r\ndata: {\"t\":\"\xe4\xb8\xad\xe6\x96\x87\"}\r\n\r\n";
+        // One byte into 中.
+        let split = body
+            .windows(4)
+            .position(|w| w == b"\xe4\xb8\xad\xe6")
+            .unwrap()
+            + 1;
+        let (head, tail) = body.split_at(split);
+        let mut buffer = Utf8SseBuffer::default();
+        buffer.push(head);
+        assert!(buffer.take_complete_blocks().is_empty());
+        buffer.push(tail);
+        assert_eq!(
+            buffer.take_complete_blocks(),
+            vec![("message".to_string(), "{\"t\":\"中文\"}".to_string())]
+        );
+    }
+
     #[test]
     fn response_id_matches_string_and_numeric_echoes() {
         assert!(response_id_matches(Some(&serde_json::json!("1")), "1"));
@@ -5568,24 +6054,89 @@ mod tests {
         assert!(!response_id_matches(Some(&serde_json::json!("2")), "1"));
     }
 
-    #[test]
-    fn legacy_sse_transport_requires_explicit_config() {
+    /// Dispatch follows `transport`, never the URL path: a `/sse` URL with
+    /// no explicit transport opens Streamable HTTP, whose `initialize` is a
+    /// POST to the URL. Legacy SSE would only hold its GET open, waiting for
+    /// an endpoint event this fixture never sends.
+    #[tokio::test]
+    #[allow(clippy::await_holding_lock)] // env guard intentionally spans the awaits
+    async fn legacy_sse_transport_requires_explicit_config() {
+        use tokio::io::AsyncWriteExt;
+        use tokio::net::TcpListener;
+
+        let _env = crate::test_support::lock_test_env();
+        // The client honours the proxy variables: the loopback request must
+        // go direct whatever the shell exports.
+        let _https = crate::test_support::EnvVarGuard::set("HTTPS_PROXY", "");
+        let _http = crate::test_support::EnvVarGuard::set("HTTP_PROXY", "");
+
+        let _lock = lock_mcp_loopback_tests().await;
+
+        // The resolver production dispatch reads…
         let mut server = test_server_config();
         server.url = Some("https://example.com/mcp/abc/sse".to_string());
-
-        assert!(
-            !is_legacy_sse_transport(&server),
+        assert_eq!(
+            transport_kind(&server).unwrap(),
+            McpTransportKind::StreamableHttp,
             "/sse paths must not force legacy SSE without an explicit transport override"
         );
-
         server.transport = Some("sse".to_string());
-        assert!(is_legacy_sse_transport(&server));
-
+        assert!(transport_kind(&server).unwrap().is_sse());
         server.transport = Some("SSE".to_string());
-        assert!(is_legacy_sse_transport(&server));
-
+        assert!(transport_kind(&server).unwrap().is_sse());
         server.transport = Some("http".to_string());
-        assert!(!is_legacy_sse_transport(&server));
+        assert_eq!(
+            transport_kind(&server).unwrap(),
+            McpTransportKind::StreamableHttp
+        );
+
+        // …and the dispatch itself, on the wire.
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let server_seen = Arc::clone(&seen);
+        let server = tokio::spawn(async move {
+            let reply = b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+            loop {
+                let Ok((mut socket, _)) = listener.accept().await else {
+                    break;
+                };
+                let Ok(request) = read_http_request(&mut socket).await else {
+                    continue;
+                };
+                server_seen
+                    .lock()
+                    .unwrap()
+                    .push(request.lines().next().unwrap_or_default().to_string());
+                let _ = socket.write_all(reply).await;
+            }
+        });
+
+        let mut config = test_server_config();
+        config.url = Some(format!("http://{addr}/mcp/abc/sse"));
+        config.transport = None;
+        // The handshake cannot complete against these replies; the dispatch
+        // is on the wire well inside the bound.
+        let _ = tokio::time::timeout(
+            Duration::from_secs(5),
+            McpConnection::connect_with_policy(
+                "legacy".to_string(),
+                config,
+                &McpTimeouts::default(),
+                None,
+            ),
+        )
+        .await;
+        server.abort();
+
+        let requests = seen.lock().unwrap();
+        assert!(
+            requests
+                .iter()
+                .any(|line| line.starts_with("POST /mcp/abc/sse ")),
+            "a /sse URL without a transport must open Streamable HTTP, not legacy SSE; \
+             requests seen: {requests:?}"
+        );
     }
 
     #[test]
@@ -6018,6 +6569,20 @@ mod tests {
     }
 
     #[test]
+    fn mask_url_secrets_drops_the_query_and_fragment() {
+        let masked = mask_url_secrets("https://h.example/mcp?token=s3cret&x=1#frag");
+        assert!(masked.contains("h.example/mcp"), "{masked}");
+        assert!(
+            !masked.contains("s3cret"),
+            "a query credential leaked: {masked}"
+        );
+        assert!(
+            !masked.contains("x=1") && !masked.contains("frag"),
+            "{masked}"
+        );
+    }
+
+    #[test]
     fn mask_url_secrets_passes_through_clean_url() {
         assert_eq!(
             mask_url_secrets("https://api.example.com/mcp"),
@@ -6027,9 +6592,11 @@ mod tests {
 
     #[test]
     fn redact_body_preview_masks_bearer_token() {
-        let redacted = redact_body_preview("Authorization: Bearer abc.def.ghi end");
-        assert!(redacted.contains("Bearer ***"), "redacted: {redacted}");
-        assert!(!redacted.contains("abc.def.ghi"), "leaked: {redacted}");
+        // The header name and the scheme stay legible; the token does not.
+        assert_eq!(
+            redact_body_preview("Authorization: Bearer abc.def.ghi end"),
+            "Authorization: Bearer *** end"
+        );
     }
 
     #[test]
@@ -6070,12 +6637,54 @@ mod tests {
 
     #[test]
     fn redact_body_preview_masks_api_key_param() {
-        let redacted = redact_body_preview("error message api_key=sk-12345&other=val");
-        assert!(redacted.contains("api_key=***"), "redacted: {redacted}");
-        assert!(!redacted.contains("sk-12345"), "leaked: {redacted}");
-        assert!(
-            redacted.contains("other=val"),
-            "non-secret preserved: {redacted}"
+        assert_eq!(
+            redact_body_preview("error message api_key=sk-12345&other=val"),
+            "error message api_key=***&other=val"
+        );
+    }
+
+    #[test]
+    fn redact_body_preview_masks_every_occurrence() {
+        assert_eq!(
+            redact_body_preview("api_key=sk-1&api_key=sk-2 token=t-1&token=t-2"),
+            "api_key=***&api_key=*** token=***&token=***"
+        );
+    }
+
+    #[test]
+    fn redact_body_preview_masks_json_secret_values() {
+        // Values only: the key names and the non-secret neighbours survive.
+        let body = r#"{"access_token":"at-1","refresh_token":"rt-2","token":"tk-3","authorization":"Bearer au-4","password":"pw-5","api_key":"ak-6","token_type":"Bearer","expires_in":3600}"#;
+        assert_eq!(
+            redact_body_preview(body),
+            r#"{"access_token":"***","refresh_token":"***","token":"***","authorization":"Bearer ***","password":"***","api_key":"***","token_type":"Bearer","expires_in":3600}"#
+        );
+    }
+
+    #[test]
+    fn redact_body_preview_masks_authorization_header_shapes() {
+        // Case-insensitive header name; a raw token, and a Bearer or Basic
+        // scheme whose name stays while its credentials go.
+        assert_eq!(
+            redact_body_preview("authorization: abc.def.ghi"),
+            "authorization: ***"
+        );
+        assert_eq!(
+            redact_body_preview("AUTHORIZATION:Bearer tok-1"),
+            "AUTHORIZATION:Bearer ***"
+        );
+        assert_eq!(
+            redact_body_preview("Authorization: Basic dXNlcjpwYXNz"),
+            "Authorization: Basic ***"
+        );
+        assert_eq!(
+            redact_body_preview(r#""Authorization":"Basic dXNlcjpwYXNz""#),
+            r#""Authorization":"Basic ***""#
+        );
+        // A scheme with no header name in front of it.
+        assert_eq!(
+            redact_body_preview("upstream said Bearer tok-9, retry"),
+            "upstream said Bearer ***, retry"
         );
     }
 
@@ -6276,6 +6885,115 @@ mod tests {
 
         cancel_token.cancel();
         server.abort();
+    }
+
+    /// A legacy-SSE server that rejects the discovery GET (expired token,
+    /// wrong path) used to surface as "transport closed before endpoint was
+    /// discovered": the status and body stopped in a log line.
+    #[tokio::test]
+    async fn sse_connect_surfaces_a_rejected_discovery_get() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let _lock = lock_mcp_loopback_tests().await;
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut request = Vec::new();
+            let mut buf = [0; 1024];
+            loop {
+                let n = socket.read(&mut buf).await.unwrap();
+                if n == 0 {
+                    return;
+                }
+                request.extend_from_slice(&buf[..n]);
+                if request.windows(4).any(|window| window == b"\r\n\r\n") {
+                    break;
+                }
+            }
+            socket
+                .write_all(
+                    b"HTTP/1.1 401 Unauthorized\r\nContent-Type: text/plain\r\nContent-Length: 12\r\nConnection: close\r\n\r\nbad token..\n",
+                )
+                .await
+                .unwrap();
+        });
+
+        let err = SseTransport::connect(
+            loopback_client(),
+            format!("http://{addr}/sse"),
+            HashMap::new(),
+            tokio_util::sync::CancellationToken::new(),
+            Duration::from_secs(2),
+            None,
+        )
+        .await
+        .err()
+        .expect("a rejected GET fails the connect");
+        let err = format!("{err:#}");
+        assert!(err.contains("status=401"), "{err}");
+        assert!(err.contains("bad token"), "{err}");
+        server.await.unwrap();
+    }
+
+    /// A connect that gives up waiting for the endpoint (timeout, cancel)
+    /// used to leave the loop task — and its open connection — running for
+    /// the rest of the process.
+    #[tokio::test]
+    async fn a_failed_sse_connect_closes_its_connection() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let _lock = lock_mcp_loopback_tests().await;
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (closed_tx, mut closed_rx) = tokio::sync::watch::channel(false);
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut request = Vec::new();
+            let mut buf = [0; 1024];
+            loop {
+                let n = socket.read(&mut buf).await.unwrap();
+                if n == 0 {
+                    return;
+                }
+                request.extend_from_slice(&buf[..n]);
+                if request.windows(4).any(|window| window == b"\r\n\r\n") {
+                    break;
+                }
+            }
+            socket
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n\r\n")
+                .await
+                .unwrap();
+            // An event stream that never names its endpoint.
+            loop {
+                if socket.write_all(b": keepalive\n\n").await.is_err() {
+                    closed_tx.send(true).ok();
+                    return;
+                }
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+        });
+
+        SseTransport::connect(
+            loopback_client(),
+            format!("http://{addr}/sse"),
+            HashMap::new(),
+            tokio_util::sync::CancellationToken::new(),
+            Duration::from_millis(200),
+            None,
+        )
+        .await
+        .err()
+        .expect("no endpoint arrives");
+
+        tokio::time::timeout(Duration::from_secs(3), closed_rx.wait_for(|closed| *closed))
+            .await
+            .expect("the server must see the connection close once the connect is abandoned")
+            .unwrap();
+        server.await.unwrap();
     }
 
     #[tokio::test]
@@ -7390,6 +8108,10 @@ mod tests {
             socket.write_all(body).await.unwrap();
         });
 
+        // The default store follows CODESMITH_SECRET_BACKEND: exported as
+        // `system` it is the OS keyring, where the fake token below would be
+        // kept for good. Pinned to the file store, under the scratch home.
+        let _backend = crate::test_support::EnvVarGuard::set("CODESMITH_SECRET_BACKEND", "file");
         let secrets = crate::oauth::default_secrets();
         crate::oauth::store_token_with(
             &secrets,
@@ -8171,6 +8893,87 @@ mod tests {
     }
 
     // === Coverage: pool lifecycle and pseudo-tools =====================
+
+    /// A connect dropped mid-flight (turn cancelled, early task aborted)
+    /// used to leave its `Connecting` slot in the table: every later call
+    /// for that server waited on a mutex nobody holds.
+    #[tokio::test]
+    #[allow(clippy::await_holding_lock)] // env guard intentionally spans the awaits
+    async fn a_dropped_connect_leaves_no_connecting_slot() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        // The fixture's second connection answers 401, which the pool records
+        // in the needs-auth cache under CODESMITH_HOME: scope it, or the test
+        // writes the user's real ~/.codesmith/mcp-needs-auth-cache.json.
+        let _env = crate::test_support::lock_test_env();
+        let scratch = tempfile::tempdir().expect("scratch CODESMITH_HOME");
+        let _guard =
+            crate::test_support::EnvVarGuard::set("CODESMITH_HOME", scratch.path().as_os_str());
+
+        let _lock = lock_mcp_loopback_tests().await;
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        // First connection: hold it open and never answer. Second: refuse.
+        let server = tokio::spawn(async move {
+            let (mut held, _) = listener.accept().await.unwrap();
+            tokio::spawn(async move {
+                let mut buf = [0; 1024];
+                let _ = held.read(&mut buf).await;
+                tokio::time::sleep(Duration::from_secs(60)).await;
+            });
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut request = Vec::new();
+            let mut buf = [0; 1024];
+            loop {
+                let n = socket.read(&mut buf).await.unwrap();
+                if n == 0 {
+                    return;
+                }
+                request.extend_from_slice(&buf[..n]);
+                if request.windows(4).any(|window| window == b"\r\n\r\n") {
+                    break;
+                }
+            }
+            socket
+                .write_all(
+                    b"HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                )
+                .await
+                .unwrap();
+        });
+
+        let pool = Arc::new(McpPool::new(McpConfig::default()));
+        let mut config = test_server_config();
+        config.url = Some(format!("http://{addr}/sse"));
+        config.transport = Some("sse".to_string());
+        pool.add_server_for_test("stuck", config);
+
+        let first = tokio::spawn({
+            let pool = Arc::clone(&pool);
+            async move { pool.get_or_connect("stuck").await }
+        });
+        let mut connecting = false;
+        for _ in 0..300 {
+            connecting = matches!(
+                pool.state.lock().unwrap().connections.get("stuck"),
+                Some(PoolSlot::Connecting(_))
+            );
+            if connecting {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(connecting, "the first call claims the slot");
+        first.abort();
+        let _ = first.await;
+
+        let second = tokio::time::timeout(Duration::from_secs(5), pool.get_or_connect("stuck"))
+            .await
+            .expect("the abandoned claim must not block the next call");
+        assert!(second.is_err(), "the second connection is refused");
+        server.abort();
+    }
 
     #[tokio::test]
     async fn get_or_connect_rejects_unknown_and_disabled_servers() {

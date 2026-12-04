@@ -1,25 +1,51 @@
 //! Remaining REPL commands — ports of the smaller `commands/` modules
 //! plus honest degradation notes for composer-bound features (queue,
 //! stash) that have no line-mode equivalent yet.
+//!
+//! Known limitation (the blocking-call convention): `/anchor`, `/note`
+//! and `/attach` do their file work — one small local read or atomic
+//! write each — inline on the runtime. The handlers that walk
+//! directories, take the config lock or read whole logs run theirs on
+//! the blocking pool.
 
 use colored::Colorize;
 
 use super::ReplState;
 use crate::app_state::HuntVerdict;
 use crate::config::ApiProvider;
+use crate::config::MemoryDecider;
 
-/// `/init` — write/update AGENTS.md (reuses the legacy generator).
-pub fn init(state: &ReplState) {
-    let workspace = &state.workspace;
+/// `/init` — write AGENTS.md when it is missing (reuses the legacy generator).
+pub async fn init(state: &ReplState) {
+    // The generator stats the project's manifests and the template is
+    // written synchronously: on the blocking pool, not the runtime.
+    let workspace = state.workspace.clone();
+    tokio::task::spawn_blocking(move || init_sync(&workspace))
+        .await
+        .ok();
+}
+
+/// [`init`]'s body — everything it touches is under `workspace`.
+fn init_sync(workspace: &std::path::Path) {
     super::project_doc::ensure_codesmith_gitignored(workspace);
     let agents_path = workspace.join("AGENTS.md");
-    let already_exists = agents_path.exists();
+    if agents_path.exists() {
+        // Never clobber: AGENTS.md is the memory tier every turn reads, and
+        // the generator only produces the blank template — "refreshing" it
+        // destroyed the project's hand-maintained instructions (and followed
+        // a symlink to do so).
+        println!(
+            "{} AGENTS.md already exists at {} — /init only writes the template when the file is missing; edit it by hand",
+            "✗".red(),
+            agents_path.display()
+        );
+        return;
+    }
     let content = super::project_doc::generate_project_doc(workspace);
     match std::fs::write(&agents_path, content) {
         Ok(()) => {
-            let verb = if already_exists { "Updated" } else { "Created" };
             println!(
-                "{verb} AGENTS.md at {} — edit it to customize agent behavior for this project.",
+                "Created AGENTS.md at {} — edit it to customize agent behavior for this project.",
                 agents_path.display()
             );
         }
@@ -175,9 +201,14 @@ pub async fn mcp(state: &mut ReplState, args: &str) {
     if let Err(err) = crate::main_root::run_mcp_command(&state.config, command).await {
         println!("{} {err}", "✗".red());
     }
-    state.mcp_configured_count = codesmith_agent_runtime::mcp::load_config(&state.mcp_config_path)
-        .map(|cfg| cfg.servers.len())
-        .unwrap_or(0);
+    let mcp_config_path = state.mcp_config_path.clone();
+    state.mcp_configured_count = tokio::task::spawn_blocking(move || {
+        codesmith_agent_runtime::mcp::load_config(&mcp_config_path)
+    })
+    .await
+    .ok()
+    .and_then(|cfg| cfg.ok())
+    .map_or(0, |cfg| cfg.servers.len());
 }
 
 /// The transport words `/mcp add` accepts — the same set the runtime's
@@ -190,16 +221,31 @@ fn is_known_transport(word: &str) -> bool {
 }
 
 /// `/network [list|allow|host>|deny <host>|remove <host>|default <policy>]`
-pub fn network(arg: Option<&str>) {
-    match super::network_store::network_inner(arg) {
-        Ok(message) => println!("{message}"),
-        Err(err) => println!("{} {err}", "✗".red()),
+/// `/network …` edits the session's own config file (the one `--config`
+/// selected), so the rule lands where this configuration reads it.
+pub async fn network(state: &ReplState, arg: Option<&str>) {
+    // The edit is a locked read-modify-write of config.toml: on the
+    // blocking pool, not the runtime.
+    let (config_path, arg) = (state.config_path.clone(), arg.map(str::to_string));
+    match tokio::task::spawn_blocking(move || {
+        super::network_store::network_inner(arg.as_deref(), config_path.as_deref())
+    })
+    .await
+    {
+        Ok(Ok(message)) => println!("{message}"),
+        Ok(Err(err)) => println!("{} {err}", "✗".red()),
+        Err(err) => println!("{} network worker failed: {err}", "✗".red()),
     }
 }
 
 /// `/goal` / `/hunt`
 pub async fn goal(state: &mut ReplState, arg: Option<&str>) {
-    match arg.map(str::trim) {
+    // The keywords are matched without case (`/hunt Done` closes the hunt
+    // instead of starting one whose quarry is the word "Done"); the
+    // objective keeps the text as typed.
+    let keyword = arg.map(|text| text.trim().to_ascii_lowercase());
+    let objective = arg.map(str::trim).unwrap_or("");
+    match keyword.as_deref() {
         Some("clear") | Some("reset") => {
             state.hunt.quarry = None;
             state.hunt.token_budget = None;
@@ -232,7 +278,7 @@ pub async fn goal(state: &mut ReplState, arg: Option<&str>) {
             println!("{}", "hunt closed: ESCAPED".green());
         }
         Some(text) if !text.is_empty() => {
-            let (objective, budget) = parse_hunt_budget(text);
+            let (objective, budget) = parse_hunt_budget(objective);
             if objective.is_empty() {
                 println!("{} usage: /hunt <quarry> [budget: N]", "✗".red());
                 return;
@@ -427,10 +473,18 @@ pub fn balance(state: &ReplState) {
 }
 
 /// `/verify [stats]`
-pub fn verify(arg: Option<&str>) {
+pub async fn verify(arg: Option<&str>) {
     let arg = arg.map(str::trim).filter(|s| !s.is_empty());
     match arg {
-        None | Some("stats") => println!("{}", verify_stats_text()),
+        // The verdict log is read and parsed in full: on the blocking pool.
+        None | Some("stats") => {
+            let text = tokio::task::spawn_blocking(verify_stats_text)
+                .await
+                .unwrap_or_else(|err| {
+                    format!("claim-check stats unavailable (worker failed): {err}")
+                });
+            println!("{text}");
+        }
         Some(other) => println!(
             "{} unknown subcommand '{other}' — usage: /verify [stats]",
             "✗".red()
@@ -646,10 +700,11 @@ pub fn anchor(state: &ReplState, content: Option<&str>) {
         }
         return;
     }
-    if let Some(rest) = input
-        .strip_prefix("remove ")
-        .or_else(|| input.strip_prefix("rm "))
-        .or_else(|| input.strip_prefix("delete "))
+    // The verb is matched without case, as `list` above is.
+    let lower = input.to_ascii_lowercase();
+    if let Some(rest) = ["remove ", "rm ", "delete "]
+        .iter()
+        .find_map(|verb| lower.strip_prefix(verb))
     {
         let Ok(index) = rest.trim().parse::<usize>() else {
             println!("{} usage: /anchor remove <n>", "✗".red());
@@ -909,10 +964,16 @@ checks it (see [verification] result_claims in config.example.toml)."
 /// The full transcript (which may contain secrets or PII pasted during the
 /// session) leaves the machine, so a bare `/share` is a preview: the upload
 /// only runs with an explicit `--yes`.
+/// Whether `/share <arg>` carries the explicit confirmation: the transcript
+/// may hold secrets, so a bare `/share` — or one carrying any other word —
+/// only previews.
+fn share_confirmed(arg: Option<&str>) -> bool {
+    arg.map(str::split_whitespace)
+        .is_some_and(|mut words| words.any(|word| word == "--yes" || word == "-y"))
+}
+
 pub async fn share(state: &mut ReplState, arg: Option<&str>) {
-    let confirmed = arg
-        .map(str::split_whitespace)
-        .is_some_and(|mut words| words.any(|word| word == "--yes" || word == "-y"));
+    let confirmed = share_confirmed(arg);
     let history_json = match serde_json::to_string(&state.api_messages) {
         // `unwrap_or_default` here would upload an empty document and still
         // print a share URL — a misleading success.
@@ -960,20 +1021,28 @@ const CHANGELOG: &str = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/../..
 ///
 /// The summary is capped at [`RECAP_MAX_CHARS`], as Claude Code caps it: a
 /// recap that needs scrolling is a compaction, and `/compact` is that.
-pub async fn recap(state: &ReplState) {
+/// `/recap`'s prompt over the recent exchange: `None` below one exchange
+/// (one message is not a conversation), so nothing is asked of the model.
+fn recap_prompt(state: &ReplState) -> Option<String> {
     if state.api_messages.len() < 2 {
+        return None;
+    }
+    let digest = recent_digest(state, RECAP_SOURCE_MESSAGES);
+    Some(format!(
+        "Summarize this coding session in at most {RECAP_MAX_CHARS} characters, one or two \
+         sentences, for the person who was away: what was worked on, what state it is in now, \
+         and the next step if one is pending. No preamble, no bullet points.\n\n{digest}"
+    ))
+}
+
+pub async fn recap(state: &ReplState) {
+    let Some(prompt) = recap_prompt(state) else {
         println!(
             "{}",
             "nothing to recap yet — the session needs at least one exchange".dimmed()
         );
         return;
-    }
-    let digest = recent_digest(state, RECAP_SOURCE_MESSAGES);
-    let prompt = format!(
-        "Summarize this coding session in at most {RECAP_MAX_CHARS} characters, one or two \
-         sentences, for the person who was away: what was worked on, what state it is in now, \
-         and the next step if one is pending. No preamble, no bullet points.\n\n{digest}"
-    );
+    };
     let messages = vec![crate::models::Message {
         role: "user".to_string(),
         content: vec![crate::models::ContentBlock::Text {
@@ -1130,16 +1199,30 @@ fn changelog_sections(text: &str) -> Vec<(String, String)> {
 /// (`prompts::build_system_prompt`'s `skills_block`), which the session
 /// pins as its cache prefix — so this reports what is on disk now and says
 /// plainly that the model sees it on the next prompt rebuild.
-pub fn reload_skills(state: &mut ReplState) {
-    let registry = codesmith_agent_runtime::skills::discover_for_workspace_and_dir(
-        &state.workspace,
-        &state.skills_dir,
-    );
+pub async fn reload_skills(state: &mut ReplState) {
+    // Discovery walks every skill root and reads each SKILL.md: on the
+    // blocking pool, not the runtime.
+    let (workspace, skills_dir) = (state.workspace.clone(), state.skills_dir.clone());
+    let registry = match tokio::task::spawn_blocking(move || {
+        codesmith_agent_runtime::skills::discover_for_workspace_and_dir(&workspace, &skills_dir)
+    })
+    .await
+    {
+        Ok(registry) => registry,
+        Err(err) => {
+            println!("{} skills worker failed: {err}", "✗".red());
+            return;
+        }
+    };
     let names: Vec<String> = registry
         .list()
         .iter()
         .map(|skill| skill.name.clone())
         .collect();
+    // The baseline is this command's own previous run, not the session
+    // start: the first run records it and says so, instead of reporting
+    // "0 added, 0 removed since startup" for skills installed before it.
+    let first = state.skill_baseline.is_none();
     let baseline = state.skill_baseline.get_or_insert_with(|| names.clone());
     let added: Vec<&String> = names
         .iter()
@@ -1149,17 +1232,24 @@ pub fn reload_skills(state: &mut ReplState) {
         .iter()
         .filter(|name| !names.contains(name))
         .collect();
-    println!(
-        "skills: {} available ({} added, {} removed since startup)",
-        names.len(),
-        added.len(),
-        removed.len()
-    );
-    for name in added {
-        println!("  + {name}");
-    }
-    for name in removed {
-        println!("  - {name}");
+    if first {
+        println!(
+            "skills: {} available (baseline recorded — the next /reload-skills lists what changed since now)",
+            names.len()
+        );
+    } else {
+        println!(
+            "skills: {} available ({} added, {} removed since the last /reload-skills)",
+            names.len(),
+            added.len(),
+            removed.len()
+        );
+        for name in added {
+            println!("  + {name}");
+        }
+        for name in removed {
+            println!("  - {name}");
+        }
     }
     *baseline = names;
     println!(
@@ -1178,11 +1268,16 @@ pub async fn reload_plugins(state: &ReplState, force: bool) {
     println!("{}", "reloading mods, extensions, and skills".bold());
     super::mods_cmds::mods_command(state, "reload").await;
     super::extension_cmds::extension_command(state, "reload").await;
-    let registry = codesmith_agent_runtime::skills::discover_for_workspace_and_dir(
-        &state.workspace,
-        &state.skills_dir,
-    );
-    println!("skills: {} available", registry.list().len());
+    // The skill walk is filesystem work: on the blocking pool.
+    let (workspace, skills_dir) = (state.workspace.clone(), state.skills_dir.clone());
+    let count = tokio::task::spawn_blocking(move || {
+        codesmith_agent_runtime::skills::discover_for_workspace_and_dir(&workspace, &skills_dir)
+            .list()
+            .len()
+    })
+    .await
+    .unwrap_or(0);
+    println!("skills: {count} available");
     if !force {
         println!(
             "{}",
@@ -1311,11 +1406,10 @@ pub async fn stop(state: &mut ReplState) {
     }
 }
 
-/// `/queue` — messages typed while a turn was running.
-///
-/// The queue is the mid-turn composer's: whatever the turn did not pick up
-/// is sent as the next turn, and `Up` on an empty prompt takes it back for
-/// editing instead.
+/// `/queue` — messages typed while a turn was running that it never picked
+/// up. They wait at the prompt rather than going out on their own: `Up` on
+/// an empty prompt takes the newest back for editing, and the next
+/// submission sends the rest first, in the order typed.
 pub fn queue(state: &ReplState) {
     if state.queued_messages.is_empty() {
         println!(
@@ -1327,7 +1421,7 @@ pub fn queue(state: &ReplState) {
     println!(
         "{}",
         format!(
-            "{} queued message(s) — Up takes them back:",
+            "{} queued message(s) — Up takes the newest back, a new submission sends the rest first:",
             state.queued_messages.len()
         )
         .bold()
@@ -1397,7 +1491,7 @@ pub(crate) fn memory_file(state: &ReplState) -> std::path::PathBuf {
 /// `/memory [show|path|clear|edit|help]` — inspect, clear, or open the
 /// memory file. `edit` deliberately just prints the editor command rather
 /// than spawning an editor in-process.
-pub fn memory(state: &ReplState, arg: Option<&str>) {
+pub async fn memory(state: &ReplState, arg: Option<&str>) {
     let sub = arg.map(str::trim).unwrap_or("show").to_ascii_lowercase();
     let path = memory_file(state);
     match sub.as_str() {
@@ -1413,31 +1507,46 @@ pub fn memory(state: &ReplState, arg: Option<&str>) {
                 if enabled { "on".green() } else { "off".red() }
             );
             println!("  store:   {}", path.display());
-            let decider = [
-                "CODESMITH_DISABLE_AUTO_MEMORY",
-                "CODESMITH_SIMPLE",
-                "CODESMITH_REMOTE",
-                "CODESMITH_MEMORY",
-            ]
-            .into_iter()
-            .find(|name| std::env::var_os(name).is_some());
-            match decider {
-                Some(name) => {
-                    println!("  decided by: {name} (the environment wins over [memory] enabled)")
+            // The same cascade that decides, so the readout names the step
+            // that really won (a blank or falsy export decides nothing).
+            let because = match state.config.memory_decision() {
+                MemoryDecider::DisableEnv { .. } => {
+                    "CODESMITH_DISABLE_AUTO_MEMORY (the environment wins over [memory] enabled)"
+                        .to_string()
                 }
-                None => {
-                    println!("  decided by: [memory] enabled in config.toml, else the default (on)")
+                MemoryDecider::Simple => {
+                    "CODESMITH_SIMPLE (simple mode turns auto memory off)".to_string()
                 }
-            }
+                MemoryDecider::RemoteWithoutDir => {
+                    "CODESMITH_REMOTE without CODESMITH_REMOTE_MEMORY_DIR (the environment wins \
+                     over [memory] enabled)"
+                        .to_string()
+                }
+                MemoryDecider::Setting(enabled) => {
+                    format!("[memory] enabled = {enabled} in config.toml, or CODESMITH_MEMORY")
+                }
+                MemoryDecider::Default => {
+                    "the default (on) — set [memory] enabled in config.toml to change it"
+                        .to_string()
+                }
+            };
+            println!("  decided by: {because}");
         }
         "auto on" | "auto off" => {
             let value = sub == "auto on";
-            match super::config_cmds::persist_section_bool(
-                state.config_path.as_deref(),
-                "memory",
-                "enabled",
-                value,
-            ) {
+            // A locked read-modify-write of config.toml: on the blocking pool.
+            let (config_path, value) = (state.config_path.clone(), value);
+            match tokio::task::spawn_blocking(move || {
+                super::config_cmds::persist_section_bool(
+                    config_path.as_deref(),
+                    "memory",
+                    "enabled",
+                    value,
+                )
+            })
+            .await
+            .unwrap_or_else(|err| Err(err.into()))
+            {
                 Ok(written) => {
                     println!(
                         "auto memory = {} — saved to {}; it applies from the next session",
@@ -1455,7 +1564,7 @@ pub fn memory(state: &ReplState, arg: Option<&str>) {
         }
         "" | "show" => {
             println!("memory file: {}", path.display());
-            match std::fs::read_to_string(&path) {
+            match tokio::fs::read_to_string(&path).await {
                 Ok(content) if content.trim().is_empty() => {
                     println!("{}", "(empty)".dimmed());
                 }
@@ -1468,13 +1577,14 @@ pub fn memory(state: &ReplState, arg: Option<&str>) {
         }
         "path" => println!("{}", path.display()),
         "clear" => {
-            if let Some(parent) = path.parent()
-                && let Err(err) = std::fs::create_dir_all(parent)
-            {
-                println!("{} clear failed: {err}", "✗".red());
-                return;
-            }
-            match codesmith_agent_runtime::utils::write_atomic(&path, b"") {
+            // One small truncation, on the blocking pool.
+            let cleared = tokio::task::spawn_blocking({
+                let path = path.clone();
+                move || clear_memory_file(&path)
+            })
+            .await
+            .unwrap_or_else(|err| Err(err.into()));
+            match cleared {
                 Ok(()) => println!("cleared {}", path.display()),
                 Err(err) => println!("{} clear failed: {err}", "✗".red()),
             }
@@ -1497,6 +1607,15 @@ pub fn memory(state: &ReplState, arg: Option<&str>) {
             "✗".red()
         ),
     }
+}
+
+/// Truncate the memory file, creating its directory — the file half of
+/// `/memory clear`.
+fn clear_memory_file(path: &std::path::Path) -> anyhow::Result<()> {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    Ok(codesmith_agent_runtime::utils::write_atomic(path, b"")?)
 }
 
 /// `#`-prefix quick memory: a line starting with exactly one `#` (but not
@@ -1532,6 +1651,7 @@ mod tests {
 
         fn options(workspace: std::path::PathBuf) -> crate::app_state::InteractiveOptions {
             crate::app_state::InteractiveOptions {
+                load_project_presets: false,
                 model: "test-model".to_string(),
                 workspace,
                 config_path: None,
@@ -1608,11 +1728,13 @@ mod tests {
     use super::*;
     use codesmith_agent_runtime::test_support::{EnvVarGuard, lock_test_env};
 
+    /// Element order is load-bearing: the guards restore the variables while
+    /// the lock is still held, and the scratch dir goes last.
     fn scratch_env() -> (
-        tempfile::TempDir,
+        EnvVarGuard,
+        EnvVarGuard,
         std::sync::MutexGuard<'static, ()>,
-        EnvVarGuard,
-        EnvVarGuard,
+        tempfile::TempDir,
     ) {
         let lock = lock_test_env();
         let home = tempfile::tempdir().expect("tempdir");
@@ -1621,11 +1743,38 @@ mod tests {
         let home_guard = EnvVarGuard::set("CODESMITH_HOME", &codesmith_home);
         let config_guard =
             EnvVarGuard::set("CODESMITH_CONFIG_PATH", codesmith_home.join("config.toml"));
-        (home, lock, home_guard, config_guard)
+        (home_guard, config_guard, lock, home)
+    }
+
+    /// `/init` must not clobber a hand-maintained AGENTS.md — the memory
+    /// tier every turn reads. It writes the template only when the file is
+    /// missing.
+    #[test]
+    fn init_never_overwrites_an_existing_agents_md() {
+        let _env = scratch_env();
+        let tmp = tempfile::tempdir().expect("tempdir");
+        std::fs::write(
+            tmp.path().join("AGENTS.md"),
+            "sentinel: hand-maintained guidance\n",
+        )
+        .expect("write");
+        let state = state_in(tmp.path());
+        init_sync(&state.workspace);
+        let after = std::fs::read_to_string(tmp.path().join("AGENTS.md")).expect("read");
+        assert!(
+            after.contains("hand-maintained guidance"),
+            "clobbered: {after}"
+        );
+
+        // Missing: the template is written.
+        let fresh = tempfile::tempdir().expect("tempdir");
+        init_sync(fresh.path());
+        assert!(fresh.path().join("AGENTS.md").is_file());
     }
 
     fn state_in(workspace: &std::path::Path) -> ReplState {
         let options = crate::app_state::InteractiveOptions {
+            load_project_presets: false,
             model: "test-model".to_string(),
             workspace: workspace.to_path_buf(),
             config_path: None,
@@ -1654,17 +1803,18 @@ mod tests {
         hooks(&state, Some("explode"));
     }
 
-    #[test]
-    fn network_command_reports_and_validates() {
+    #[tokio::test]
+    async fn network_command_prints_across_subcommands() {
         let _env = scratch_env();
-        network(None);
-        network(Some("list"));
-        network(Some("deny"));
-        network(Some("bogus subcommand"));
+        let state = state_in(&std::env::temp_dir());
+        network(&state, None).await;
+        network(&state, Some("list")).await;
+        network(&state, Some("deny")).await;
+        network(&state, Some("bogus subcommand")).await;
     }
 
-    #[test]
-    fn readouts_cover_provider_and_empty_states() {
+    #[tokio::test]
+    async fn readouts_cover_provider_and_empty_states() {
         let _env = scratch_env();
         let mut state = state_in(&std::env::temp_dir());
         jobs(&state);
@@ -1674,9 +1824,9 @@ mod tests {
         links(&state);
         home(&state);
         queue(&state);
-        verify(None);
-        verify(Some("stats"));
-        verify(Some("everything"));
+        verify(None).await;
+        verify(Some("stats")).await;
+        verify(Some("everything")).await;
         stash();
         cycles();
         relay();
@@ -1764,6 +1914,25 @@ mod tests {
         );
     }
 
+    /// `/anchor Remove 1` is the remove verb with a capital, not a new
+    /// anchor called "Remove 1".
+    #[test]
+    fn anchor_remove_verb_is_matched_without_case() {
+        let _env = scratch_env();
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let state = state_in(tmp.path());
+        anchor(&state, Some("first anchor"));
+        anchor(&state, Some("Remove 1"));
+        let anchors = tmp.path().join(".codesmith").join("anchors.md");
+        assert!(
+            std::fs::read_to_string(&anchors)
+                .unwrap_or_default()
+                .trim()
+                .is_empty(),
+            "the capitalized verb removed the anchor"
+        );
+    }
+
     #[test]
     fn note_command_full_cycle() {
         let _env = scratch_env();
@@ -1775,12 +1944,29 @@ mod tests {
         note(&state, Some("list")); // empty
         note(&state, Some("write the release notes"));
         note(&state, Some("follow up on the flaky test"));
+        let stored = std::fs::read_to_string(&notes).expect("notes store");
+        assert!(
+            stored.contains("write the release notes")
+                && stored.contains("follow up on the flaky test"),
+            "both notes are on disk: {stored}"
+        );
         note(&state, Some("list"));
         note(&state, Some("show 1"));
         note(&state, Some("show 9")); // out of range
         note(&state, Some("show x")); // not a number
         note(&state, Some("remove 1"));
+        let left = std::fs::read_to_string(&notes).expect("notes store");
+        assert!(
+            !left.contains("write the release notes")
+                && left.contains("follow up on the flaky test"),
+            "remove 1 drops the first note and keeps the second: {left}"
+        );
         note(&state, Some("remove 9"));
+        assert_eq!(
+            std::fs::read_to_string(&notes).expect("notes store"),
+            left,
+            "an out-of-range index removes nothing"
+        );
         note(&state, Some("path"));
         note(&state, Some("help"));
         note(&state, Some("clear"));
@@ -1823,7 +2009,7 @@ mod tests {
     }
 
     #[test]
-    fn release_notes_pick_sections() {
+    fn release_notes_prints_across_argument_shapes() {
         let _env = scratch_env();
         let state = state_in(&std::env::temp_dir());
         release_notes(&state, None);
@@ -1834,12 +2020,12 @@ mod tests {
         release_notes(&state, Some("no-such-version"));
     }
 
-    #[test]
-    fn reload_skills_tracks_baseline_changes() {
+    #[tokio::test]
+    async fn reload_skills_tracks_baseline_changes() {
         let _env = scratch_env();
         let tmp = tempfile::tempdir().expect("tempdir");
         let mut state = state_in(tmp.path());
-        reload_skills(&mut state); // establishes the baseline
+        reload_skills(&mut state).await; // establishes the baseline
         let skill_dir = tmp.path().join("skills").join("fresh-skill");
         std::fs::create_dir_all(&skill_dir).expect("mkdir");
         std::fs::write(
@@ -1847,27 +2033,43 @@ mod tests {
             "---\nname: fresh-skill\ndescription: Appeared later\n---\nBody",
         )
         .expect("write");
-        reload_skills(&mut state); // + fresh-skill
+        reload_skills(&mut state).await; // + fresh-skill
+        assert!(
+            state
+                .skill_baseline
+                .as_ref()
+                .is_some_and(|names| names.contains(&"fresh-skill".to_string())),
+            "the baseline follows what is on disk: {:?}",
+            state.skill_baseline
+        );
         std::fs::remove_dir_all(&skill_dir).expect("remove");
-        reload_skills(&mut state); // - fresh-skill
+        reload_skills(&mut state).await; // - fresh-skill
+        assert!(
+            state
+                .skill_baseline
+                .as_ref()
+                .is_none_or(|names| !names.contains(&"fresh-skill".to_string())),
+            "a removed skill leaves the baseline: {:?}",
+            state.skill_baseline
+        );
     }
 
-    #[test]
-    fn memory_command_subcommands_on_scratch_files() {
+    #[tokio::test]
+    async fn memory_command_subcommands_on_scratch_files() {
         let _env = scratch_env();
         let tmp = tempfile::tempdir().expect("tempdir");
         let state = state_in(tmp.path());
 
-        memory(&state, None); // show (missing file)
-        memory(&state, Some("show"));
-        memory(&state, Some("path"));
-        memory(&state, Some("help"));
-        memory(&state, Some("edit"));
-        memory(&state, Some("clear"));
-        memory(&state, Some("auto"));
-        memory(&state, Some("auto on")); // persists to isolated config.toml
-        memory(&state, Some("auto off"));
-        memory(&state, Some("bogus"));
+        memory(&state, None).await; // show (missing file)
+        memory(&state, Some("show")).await;
+        memory(&state, Some("path")).await;
+        memory(&state, Some("help")).await;
+        memory(&state, Some("edit")).await;
+        memory(&state, Some("clear")).await;
+        memory(&state, Some("auto")).await;
+        memory(&state, Some("auto on")).await; // persists to isolated config.toml
+        memory(&state, Some("auto off")).await;
+        memory(&state, Some("bogus")).await;
     }
 
     #[test]
@@ -1920,6 +2122,22 @@ mod tests {
         assert!(state.hunt.quarry.is_none());
     }
 
+    /// `/hunt Done` closes the hunt; it must not replace the quarry with the
+    /// word "Done" and send that to the model.
+    #[tokio::test]
+    async fn goal_keywords_are_matched_without_case() {
+        let _env = scratch_env();
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let mut state = state_in(tmp.path());
+        state.hunt.quarry = Some("the flaky test".to_string());
+        state.hunt.verdict = HuntVerdict::Hunting;
+
+        goal(&mut state, Some("Done")).await;
+
+        assert_eq!(state.hunt.verdict, HuntVerdict::Hunted);
+        assert_eq!(state.hunt.quarry.as_deref(), Some("the flaky test"));
+    }
+
     #[tokio::test]
     async fn task_command_without_manager_reports_unavailable() {
         let _env = scratch_env();
@@ -1954,12 +2172,44 @@ mod tests {
         share(&mut state, Some("preview only")).await;
     }
 
-    #[tokio::test]
-    async fn recap_needs_two_messages() {
+    /// The guard the test above cannot see (both of its calls take the
+    /// preview branch whether or not `confirmed` is computed right): the
+    /// decision itself.
+    #[test]
+    fn share_uploads_only_with_an_explicit_yes() {
+        assert!(!share_confirmed(None));
+        assert!(!share_confirmed(Some("preview only")));
+        assert!(
+            !share_confirmed(Some("--yesterday")),
+            "a prefix is not the flag"
+        );
+        assert!(share_confirmed(Some("--yes")));
+        assert!(share_confirmed(Some("export -y")));
+    }
+
+    /// The guard itself, on the decision. The test used to run the one-shot,
+    /// which reaches a provider on any host holding a key, and asserted
+    /// nothing.
+    #[test]
+    fn recap_needs_two_messages() {
         let _env = scratch_env();
         let tmp = tempfile::tempdir().expect("tempdir");
         let mut state = state_in(tmp.path());
-        recap(&state).await; // nothing to recap
+        assert!(
+            recap_prompt(&state).is_none(),
+            "an empty session has nothing to recap"
+        );
+        state.api_messages = std::sync::Arc::new(vec![crate::models::Message {
+            role: "user".to_string(),
+            content: vec![crate::models::ContentBlock::Text {
+                text: "hello".to_string(),
+                cache_control: None,
+            }],
+        }]);
+        assert!(
+            recap_prompt(&state).is_none(),
+            "one message is not an exchange"
+        );
         state.api_messages = std::sync::Arc::new(vec![
             crate::models::Message {
                 role: "user".to_string(),
@@ -1976,6 +2226,10 @@ mod tests {
                 }],
             },
         ]);
-        recap(&state).await; // attempts a one-shot; fails cleanly engine-less
+        let prompt = recap_prompt(&state).expect("one exchange is enough");
+        assert!(
+            prompt.contains("hi there"),
+            "the digest carries the recent messages: {prompt}"
+        );
     }
 }

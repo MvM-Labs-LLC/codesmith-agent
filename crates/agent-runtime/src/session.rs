@@ -338,14 +338,23 @@ impl Session {
         self.messages.rebuild(reason, messages);
     }
 
-    /// Rebuild the working set from current messages (best effort).
-    pub fn rebuild_working_set(&mut self) {
-        self.working_set
-            .lock()
-            // Poison-tolerant: the guarded state is plain data; a panic in
-            // another thread must not cascade into every session accessor.
-            .unwrap_or_else(|e| e.into_inner())
-            .rebuild_from_messages(&self.messages, &self.workspace);
+    /// Rebuild the working set from current messages (best effort), with
+    /// the walk on the blocking pool: it stats every path-like token of the
+    /// transcript, which stalled the engine op loop on slow mounts.
+    pub async fn rebuild_working_set(&mut self) {
+        let messages = self.messages.to_vec();
+        let workspace = self.workspace.clone();
+        let working_set = Arc::clone(&self.working_set);
+        tokio::task::spawn_blocking(move || {
+            working_set
+                .lock()
+                // Poison-tolerant: the guarded state is plain data; a panic in
+                // another thread must not cascade into every session accessor.
+                .unwrap_or_else(|e| e.into_inner())
+                .rebuild_from_messages(&messages, &workspace);
+        })
+        .await
+        .expect("the working-set rebuild does not panic");
     }
 
     /// Record a successful `read_file` output for post-compaction reminders.
@@ -833,16 +842,5 @@ mod tests {
         // Each construction mints a fresh ephemeral id (not persisted, not
         // reused across engine constructions).
         assert_ne!(a.telemetry_session_id, b.telemetry_session_id);
-    }
-
-    #[test]
-    fn telemetry_session_id_not_reassigned_on_sync_resume() {
-        // SyncSession resume restores the durable thread `id` but must leave
-        // the ephemeral telemetry id untouched (it is construction-scoped).
-        let mut session = new_test_session();
-        let minted = session.telemetry_session_id.clone();
-        session.id = "restored-thread-id".to_string();
-        assert_eq!(session.telemetry_session_id, minted);
-        assert_ne!(session.id, session.telemetry_session_id);
     }
 }

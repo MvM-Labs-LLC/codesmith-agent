@@ -508,28 +508,28 @@ fn protected_control_plane_subpaths(root: &Path) -> Vec<PathBuf> {
         &[".cursorrules"],
     ];
 
+    // Listed whether or not they exist yet. Seatbelt's
+    // `require-not (subpath …)` also denies creating a missing one — gating
+    // on `exists()` let a sandboxed command plant the next session's
+    // `AGENTS.md`. Backends that must mount the path (bwrap, containers)
+    // skip the ones that do not exist.
     let mut protected = Vec::new();
     for name in PROTECTED_DIRS {
-        let path = root.join(name);
-        if path.exists() {
-            protected.push(path);
-        }
+        protected.push(root.join(name));
     }
     for parts in PROTECTED_NESTED_DIRS {
-        let path = parts
-            .iter()
-            .fold(root.to_path_buf(), |acc, part| acc.join(part));
-        if path.exists() {
-            protected.push(path);
-        }
+        protected.push(
+            parts
+                .iter()
+                .fold(root.to_path_buf(), |acc, part| acc.join(part)),
+        );
     }
     for parts in PROTECTED_FILES {
-        let path = parts
-            .iter()
-            .fold(root.to_path_buf(), |acc, part| acc.join(part));
-        if path.exists() {
-            protected.push(path);
-        }
+        protected.push(
+            parts
+                .iter()
+                .fold(root.to_path_buf(), |acc, part| acc.join(part)),
+        );
     }
     protected
 }
@@ -1095,8 +1095,8 @@ impl SandboxManager {
 
     /// Create a new `SandboxManager` with bwrap preference (#2184).
     ///
-    /// When `prefer_bwrap` is true and `/usr/bin/bwrap` is present on Linux,
-    /// exec_shell commands will be routed through bubblewrap.
+    /// `prefer_bwrap` is deprecated and ignored: bwrap is selected whenever
+    /// it is installed (`select_sandbox`).
     pub fn with_bwrap_preference(prefer_bwrap: bool) -> Self {
         Self {
             prefer_bwrap,
@@ -1396,6 +1396,29 @@ mod tests {
     use std::collections::HashMap;
     use std::path::PathBuf;
     use std::time::Duration;
+
+    /// Protected control-plane entries are listed whether or not they exist
+    /// yet: Seatbelt's `require-not (subpath …)` also denies creating a
+    /// missing one, which closed the hole where a sandboxed command planted
+    /// the next session's `AGENTS.md`.
+    #[test]
+    fn protected_control_plane_entries_are_listed_before_they_exist() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        assert!(!tmp.path().join("AGENTS.md").exists());
+        let protected = protected_control_plane_subpaths(tmp.path());
+        for name in [
+            "AGENTS.md",
+            "CLAUDE.md",
+            ".claude",
+            ".codesmith/config.toml",
+            ".agents/skills",
+        ] {
+            assert!(
+                protected.contains(&tmp.path().join(name)),
+                "{name}: {protected:?}"
+            );
+        }
+    }
 
     #[test]
     fn command_exclusion_is_word_anchored() {
@@ -1707,12 +1730,16 @@ mod tests {
 
     // ── Parity tests (#2187) ──────────────────────────────────────────────
 
+    /// The direction that holds on every host. The reverse does not: a
+    /// bwrap-only Linux host reports no platform backend yet is available
+    /// (`is_sandbox_available`).
     #[test]
-    fn test_parity_platform_sandbox_detection() {
-        let sandbox_type = get_platform_sandbox();
-        let available = is_sandbox_available();
-        if available {
-            assert!(sandbox_type.is_some());
+    fn sandbox_available_whenever_a_platform_backend_is_reported() {
+        if let Some(backend) = get_platform_sandbox() {
+            assert!(
+                is_sandbox_available(),
+                "{backend:?} is reported, so a sandbox must be available"
+            );
         }
     }
 
@@ -1723,34 +1750,62 @@ mod tests {
         assert!(matches!(st, Some(SandboxType::MacosSeatbelt)));
     }
 
+    /// `get_platform_sandbox` consults Landlock alone, so it reports a
+    /// backend exactly when Landlock detection does — and never bwrap, which
+    /// only `select_sandbox` picks. A kernel without Landlock and broken
+    /// detection look alike here; `landlock`'s own tests tell them apart.
     #[test]
     #[cfg(target_os = "linux")]
-    fn test_parity_linux_sandbox_available_reports_available_backend() {
+    fn linux_platform_sandbox_tracks_landlock_detection() {
         let st = get_platform_sandbox();
-        assert!(matches!(st, Some(SandboxType::LinuxLandlock)) || st.is_none());
+        assert_eq!(st.is_some(), landlock::is_available());
+        if landlock::is_available() {
+            assert_eq!(st, Some(SandboxType::LinuxLandlock));
+        }
     }
 
+    /// A command that exited 0 is never a sandbox denial, even when its
+    /// stderr reads like one. Each case pairs denial-shaped stderr with exit
+    /// code 0; the control beside it shows the same text at a non-zero exit
+    /// is a denial, so it is the exit code that flips the answer.
     #[test]
     fn test_parity_denial_zero_exit_never_denied() {
+        // Reads as a denial to the Seatbelt and Landlock detectors.
+        const DENIAL_TEXT: &str = "Operation not permitted";
+
+        // No sandbox, no denial — at any exit code.
         assert!(!SandboxManager::was_denied(
             SandboxType::None,
-            0,
-            "anything"
+            1,
+            DENIAL_TEXT
         ));
+
         #[cfg(target_os = "macos")]
-        assert!(!SandboxManager::was_denied(
-            SandboxType::MacosSeatbelt,
-            0,
-            ""
-        ));
+        {
+            assert!(SandboxManager::was_denied(
+                SandboxType::MacosSeatbelt,
+                1,
+                DENIAL_TEXT
+            ));
+            assert!(!SandboxManager::was_denied(
+                SandboxType::MacosSeatbelt,
+                0,
+                DENIAL_TEXT
+            ));
+        }
         #[cfg(target_os = "linux")]
-        assert!(!SandboxManager::was_denied(
-            SandboxType::LinuxLandlock,
-            0,
-            ""
-        ));
+        {
+            for backend in [SandboxType::LinuxLandlock, SandboxType::LinuxBwrap] {
+                assert!(SandboxManager::was_denied(backend, 1, DENIAL_TEXT));
+                assert!(!SandboxManager::was_denied(backend, 0, DENIAL_TEXT));
+            }
+        }
         #[cfg(target_os = "windows")]
-        assert!(!SandboxManager::was_denied(SandboxType::Windows, 0, ""));
+        {
+            const DENIED: &str = "Access is denied";
+            assert!(SandboxManager::was_denied(SandboxType::Windows, 1, DENIED));
+            assert!(!SandboxManager::was_denied(SandboxType::Windows, 0, DENIED));
+        }
     }
 
     #[test]
@@ -1784,34 +1839,57 @@ mod tests {
         ));
     }
 
+    /// `prefer_bwrap` is deprecated and ignored: it must not change the
+    /// backend a policy gets, on any host.
     #[test]
-    fn test_parity_manager_default_no_bwrap() {
-        let manager = SandboxManager::default();
-        let spec = CommandSpec::shell("true", PathBuf::from("/tmp"), Duration::from_secs(5))
-            .with_policy(SandboxPolicy::default());
-        let env = manager.prepare(&spec).expect("prepare");
-        #[cfg(target_os = "linux")]
-        {
-            let marker = env.env.get("DEEPSEEK_SANDBOX");
-            assert!(marker.is_none_or(|v| v != "bwrap"));
+    fn bwrap_preference_does_not_change_the_selected_backend() {
+        let policy = SandboxPolicy::default();
+        let selected = SandboxManager::default().select_sandbox(&policy);
+        for prefer in [true, false] {
+            assert_eq!(
+                SandboxManager::with_bwrap_preference(prefer).select_sandbox(&policy),
+                selected,
+                "prefer_bwrap = {prefer} must not change the backend"
+            );
         }
-        let _ = env;
+        let mut manager = SandboxManager::default();
+        manager.set_prefer_bwrap(true);
+        assert_eq!(manager.select_sandbox(&policy), selected);
     }
 
+    /// bwrap is selected whenever it is installed — whatever the deprecated
+    /// preference says. "Installed" is read from the disk, not from the
+    /// detection under test: a detector answering `false` on a host that has
+    /// bubblewrap would otherwise agree with the selection it broke, and the
+    /// host would silently fall back to Landlock (no network denial). Without
+    /// bubblewrap the backend is Landlock on a Landlock kernel, none on a
+    /// kernel without it.
     #[test]
-    fn test_parity_manager_with_bwrap() {
-        let manager = SandboxManager::with_bwrap_preference(true);
-        let spec = CommandSpec::shell("true", PathBuf::from("/tmp"), Duration::from_secs(5))
-            .with_policy(SandboxPolicy::default());
-        let env = manager.prepare(&spec).expect("prepare");
-        #[cfg(target_os = "linux")]
-        {
-            if crate::runtime::bwrap::is_available() {
-                let marker = env.env.get("DEEPSEEK_SANDBOX");
-                assert_eq!(marker.map(String::as_str), Some("bwrap"));
-            }
+    #[cfg(target_os = "linux")]
+    fn bwrap_is_selected_whenever_installed_whatever_the_preference() {
+        let installed = std::path::Path::new(bwrap::BWRAP_PATH).exists();
+        let expected = if installed {
+            (SandboxType::LinuxBwrap, Some("bwrap"))
+        } else if landlock::is_available() {
+            (SandboxType::LinuxLandlock, Some("landlock"))
+        } else {
+            (SandboxType::None, None)
+        };
+        for manager in [
+            SandboxManager::default(),
+            SandboxManager::with_bwrap_preference(true),
+        ] {
+            let spec = CommandSpec::shell("true", PathBuf::from("/tmp"), Duration::from_secs(5))
+                .with_policy(SandboxPolicy::default());
+            let env = manager.prepare(&spec).expect("prepare");
+            assert_eq!(
+                (
+                    env.sandbox_type,
+                    env.env.get("DEEPSEEK_SANDBOX").map(String::as_str)
+                ),
+                expected
+            );
         }
-        let _ = env;
     }
 
     #[test]

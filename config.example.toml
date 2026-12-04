@@ -677,8 +677,7 @@ exec_policy = true
 # the main model's budget is spent on the actual conversation:
 #   - workshop large-output synthesis (#548): tool results above the
 #     `large_output_threshold_tokens` threshold are condensed by this model;
-#     only the synthesis enters the parent context (the raw output is kept in
-#     the workshop variable `last_tool_result`)
+#     only the synthesis enters the parent context (the raw output is not kept)
 #   - Flash seams (`[context] seam_model` default)
 #   - the auto-route classifier brain — ONLY under `[auto] cost_saving = true`;
 #     by default the classifier runs on the provider's heavy tier (strongest
@@ -725,6 +724,8 @@ max_retries = 3
 initial_delay = 1.0
 max_delay = 60.0
 exponential_base = 2.0
+# Wall-clock cap on one call's whole retry process, in seconds (0 = no cap).
+total_timeout = 0.0
 
 # ─────────────────────────────────────────────────────────────────────────────────
 # Result Claim Verifier (P3-8)
@@ -824,9 +825,8 @@ seam_model = "deepseek-v4-flash"
 # ─────────────────────────────────────────────────────────────────────────────────
 # Tool outputs exceeding `large_output_threshold_tokens` are routed through a
 # synthesis sub-agent powered by [utility_model] (main model when unconfigured).
-# Only the synthesis reaches the parent context; the raw text is stored in the
-# workshop variable `last_tool_result` so the parent can call
-# `promote_to_context` later if it needs the full content.
+# Only the synthesis reaches the parent context; the raw text is not kept
+# anywhere.
 #
 # Per-tool overrides let high-volume tools (e.g. exec_shell) use tighter
 # thresholds without changing the global default.

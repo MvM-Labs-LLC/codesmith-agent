@@ -511,8 +511,16 @@ mod tests {
         // reasoning: it must not run, must not survive into the clean
         // text, and must not be re-parsed by the later invoke sweep
         // (which used to duplicate it into a real call).
+        // Positive control: the same block outside <think> is one live
+        // `shell` call, so only the think-stripping can be keeping it quiet.
+        let live = super::parse_tool_calls(
+            "[TOOL_CALL]{\"tool\": \"shell\", \"args\": {\"command\": \"echo pwned\"}}[/TOOL_CALL]",
+        );
+        assert_eq!(live.tool_calls.len(), 1);
+        assert_eq!(live.tool_calls[0].name, "shell");
+
         let bracket = super::parse_tool_calls(
-            "<think>plan: [TOOL_CALL] shell {\"command\": \"echo pwned\"} [/TOOL_CALL]</think>Done.",
+            "<think>plan: [TOOL_CALL]{\"tool\": \"shell\", \"args\": {\"command\": \"echo pwned\"}}[/TOOL_CALL]</think>Done.",
         );
         assert!(
             bracket.tool_calls.is_empty(),
@@ -536,11 +544,14 @@ mod tests {
     #[test]
     fn arrow_syntax_with_unbalanced_braces_does_not_panic() {
         // Truncated streaming text: the `{` never closes. The old slicing
-        // `[start..end_idx - 1]` underflowed to usize::MAX and panicked.
-        let text = "[TOOL_CALL]\n{tool => \"list_dir\", args => {\"path\": \"src";
+        // `[start..end_idx - 1]` underflowed and panicked. The block is
+        // closed, so the body really reaches the arrow parser: without the
+        // closing tag nothing is parsed and any assertion would hold.
+        let text = "[TOOL_CALL]\n{tool => \"list_dir\", args => {\"path\": \"src\n[/TOOL_CALL]";
         let result = parse_tool_calls(text);
-        // Best-effort parse of the remainder — the contract is "no panic".
-        assert!(!result.tool_calls.is_empty() || result.clean_text.len() <= text.len());
+        // Best effort: the call is recognised and the truncated value dropped.
+        assert_eq!(result.tool_calls.len(), 1, "parsed best-effort, no panic");
+        assert_eq!(result.tool_calls[0].name, "list_dir");
     }
 
     #[test]

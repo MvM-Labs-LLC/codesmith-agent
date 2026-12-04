@@ -12,6 +12,7 @@ use anyhow::{Result, anyhow};
 use std::collections::HashMap;
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use codesmith_agent_runtime::tools::git_env::merge_git_scrub_env;
@@ -78,7 +79,9 @@ fn command_would_be_sandboxed(context: &ToolContext, command: &str) -> bool {
 
 use async_trait::async_trait;
 use codesmith_agent_runtime::command_safety::{SafetyLevel, analyze_command};
-use codesmith_agent_runtime::execpolicy::{ExecPolicyDecision, load_default_policy};
+use codesmith_agent_runtime::execpolicy::{
+    ExecPolicyDecision, default_execpolicy_path, load_default_policy, load_policy_at,
+};
 use codesmith_agent_runtime::features::Feature;
 use codesmith_agent_runtime::tools::cargo_failure_summary::summarize_cargo_failure;
 use codesmith_agent_runtime::tools::spec::{
@@ -454,6 +457,34 @@ impl<'a> ShellProgress<'a> {
     }
 }
 
+/// Run one synchronous shell-manager call on the blocking pool. For a
+/// task-plane backend `spawn` / `poll` / `kill` are child processes
+/// (`docker run`, `docker inspect`), not the microsecond fork of the local
+/// backends.
+async fn offload_manager_call<T, F>(manager: &Arc<dyn ShellManagerApi>, call: F) -> Result<T>
+where
+    F: FnOnce(Arc<dyn ShellManagerApi>) -> Result<T> + Send + 'static,
+    T: Send + 'static,
+{
+    let manager = Arc::clone(manager);
+    tokio::task::spawn_blocking(move || call(manager))
+        .await
+        .map_err(|err| anyhow!("shell manager task failed: {err}"))?
+}
+
+/// One `get_output_delta` on the blocking pool.
+async fn output_delta_offloaded(
+    manager: &Arc<dyn ShellManagerApi>,
+    task_id: &str,
+    timeout_ms: u64,
+) -> Result<ShellDeltaResult> {
+    let task_id = task_id.to_string();
+    offload_manager_call(manager, move |manager| {
+        manager.get_output_delta(&task_id, false, timeout_ms)
+    })
+    .await
+}
+
 /// The last `max` bytes of `text`, moved forward to a char boundary.
 fn tail_capped(text: &str, max: usize) -> &str {
     if text.len() <= max {
@@ -464,6 +495,36 @@ fn tail_capped(text: &str, max: usize) -> &str {
         start += 1;
     }
     &text[start..]
+}
+
+/// Kills the job when a foreground wait is dropped before it observed the
+/// job's end — a cancelled verification replay, an aborted turn: the job is a
+/// detached shell-manager process and would otherwise run on (holding build
+/// locks and CPU) after its caller stopped waiting. Disarmed on the returns
+/// that leave the job finished or intentionally running (Ctrl+B).
+struct ForegroundWaitGuard {
+    manager: Arc<dyn ShellManagerApi>,
+    task_id: String,
+    armed: bool,
+}
+
+impl ForegroundWaitGuard {
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for ForegroundWaitGuard {
+    fn drop(&mut self) {
+        if !self.armed {
+            return;
+        }
+        // Synchronous by necessity: a `Drop` cannot await, and a blocking-pool
+        // hand-off may never run while the runtime shuts down. Same
+        // kill-and-reap as `BackgroundShell`'s own `Drop`; a job that already
+        // ended answers with an error, which is fine here.
+        let _ = self.manager.kill(&self.task_id);
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -479,28 +540,51 @@ async fn execute_foreground_via_background(
     sandbox_runtime: SandboxRuntimeConfig,
 ) -> Result<ShellResult> {
     let timeout_ms = timeout_ms.clamp(1000, 600_000);
-    let spawned = {
-        let manager = &context.shell_manager;
-        manager.clear_foreground_background_request();
-        manager.set_sandbox_runtime(sandbox_runtime);
-        manager.execute_with_options_env(
-            command,
-            working_dir,
+    // Owned: the manager calls run on the blocking pool.
+    let (command, working_dir, stdin_data) = (
+        command.to_string(),
+        working_dir.map(str::to_string),
+        stdin_data.map(str::to_string),
+    );
+    let close_stdin = stdin_data.is_some();
+    let manager = &context.shell_manager;
+    manager.clear_foreground_background_request();
+    manager.set_sandbox_runtime(sandbox_runtime);
+    let spawned = offload_manager_call(manager, move |manager| {
+        let spawned = manager.execute_with_options_env(
+            &command,
+            working_dir.as_deref(),
             timeout_ms,
             true,
-            stdin_data,
+            stdin_data.as_deref(),
             tty,
             policy_override,
             extra_env,
-        )?
-    };
+        )?;
+        // This wait delivers the job's outcome as its own tool result. Mark
+        // the job in the same manager hop, so the engine's shell-job watcher
+        // never bridges that outcome a second time as a background job.
+        if let Some(task_id) = spawned.task_id.as_deref() {
+            manager.set_foreground_wait(task_id, true);
+        }
+        Ok(spawned)
+    })
+    .await?;
     let task_id = spawned
         .task_id
         .ok_or_else(|| anyhow!("foreground shell did not return a process id"))?;
 
-    if stdin_data.is_some() {
-        let manager = &context.shell_manager;
-        manager.write_stdin(&task_id, "", true)?;
+    let mut wait_guard = ForegroundWaitGuard {
+        manager: Arc::clone(manager),
+        task_id: task_id.clone(),
+        armed: true,
+    };
+    if close_stdin {
+        let task_for_call = task_id.clone();
+        offload_manager_call(manager, move |manager| {
+            manager.write_stdin(&task_for_call, "", true)
+        })
+        .await?;
     }
 
     let deadline = Instant::now() + Duration::from_millis(timeout_ms);
@@ -511,19 +595,36 @@ async fn execute_foreground_via_background(
             .as_ref()
             .is_some_and(|token| token.is_cancelled())
         {
-            let manager = &context.shell_manager;
-            return manager.kill(&task_id);
+            wait_guard.disarm();
+            let task_for_call = task_id.clone();
+            return offload_manager_call(manager, move |manager| manager.kill(&task_for_call))
+                .await;
         }
 
         let snapshot = {
-            let manager = &context.shell_manager;
-            if manager.take_foreground_background_request() {
-                return manager.get_output(&task_id, false, 0);
+            let final_snapshot = manager.take_foreground_background_request();
+            let task_for_call = task_id.clone();
+            let snapshot = offload_manager_call(manager, move |manager| {
+                manager.get_output(&task_for_call, false, 0)
+            })
+            .await;
+            if final_snapshot {
+                // Detached (Ctrl+B): the job runs on as a real background
+                // job, so its completion bridges like any other's.
+                let task_for_call = task_id.clone();
+                let _ = offload_manager_call(manager, move |manager| {
+                    manager.set_foreground_wait(&task_for_call, false);
+                    Ok(())
+                })
+                .await;
+                wait_guard.disarm();
+                return snapshot;
             }
-            manager.get_output(&task_id, false, 0)?
+            snapshot?
         };
 
         if snapshot.status != ShellStatus::Running {
+            wait_guard.disarm();
             return Ok(snapshot);
         }
 
@@ -539,8 +640,10 @@ async fn execute_foreground_via_background(
             .await;
 
         if Instant::now() >= deadline {
-            let manager = &context.shell_manager;
-            let mut result = manager.kill(&task_id)?;
+            wait_guard.disarm();
+            let task_for_call = task_id.clone();
+            let mut result =
+                offload_manager_call(manager, move |manager| manager.kill(&task_for_call)).await?;
             result.status = ShellStatus::TimedOut;
             return Ok(result);
         }
@@ -625,6 +728,9 @@ impl ToolSpec for ExecShellTool {
         };
         // An execpolicy `AskUser` decision ("no allow rule matched") must
         // reach the user: a predicted sandbox never overrides the policy.
+        // Known limitation: this gate is synchronous by trait, so its policy
+        // load (a small file read and parse) runs inline; `execute` below
+        // moves the same work to the blocking pool.
         if context.features.enabled(Feature::ExecPolicy)
             && let Ok(Some(policy)) = load_default_policy()
             && matches!(policy.evaluate(command), ExecPolicyDecision::AskUser(_))
@@ -686,12 +792,26 @@ impl ToolSpec for ExecShellTool {
         let background = background || tty;
 
         let mut execpolicy_decision: Option<ExecPolicyDecision> = None;
-        if context.features.enabled(Feature::ExecPolicy)
-            && let Some(policy) = load_default_policy()
-                .map_err(|e| ToolError::execution_failed(format!("execpolicy load failed: {e}")))?
-        {
-            let decision = policy.evaluate(command);
-            execpolicy_decision = Some(decision.clone());
+        if context.features.enabled(Feature::ExecPolicy) {
+            // A file read, a TOML parse and a tree-sitter parse: on the
+            // blocking pool, off the runtime thread.
+            let policy_command = command.to_string();
+            // The home directory is resolved on the caller's thread, as
+            // before the hop: one read per call, not whatever the blocking
+            // pool sees.
+            let policy_path = default_execpolicy_path();
+            execpolicy_decision = tokio::task::spawn_blocking(move || {
+                let policy = load_policy_at(policy_path.as_deref()).map_err(|e| {
+                    ToolError::execution_failed(format!("execpolicy load failed: {e}"))
+                })?;
+                Ok::<_, ToolError>(policy.map(|policy| policy.evaluate(&policy_command)))
+            })
+            .await
+            .map_err(|err| {
+                ToolError::execution_failed(format!("execpolicy task failed: {err}"))
+            })??;
+        }
+        if let Some(decision) = &execpolicy_decision {
             match decision {
                 ExecPolicyDecision::Deny(reason) => {
                     return Ok(ToolResult {
@@ -786,15 +906,21 @@ impl ToolSpec for ExecShellTool {
             None => None,
         };
 
-        // #456 — collect env from any configured `shell_env` hooks. Runs
-        // synchronously, captures stdout, parses `KEY=VAL` lines, audit-logs
-        // the keys (never the values). Empty / no-op when no hook is
-        // configured.
-        let extra_env = if let Some(hook_executor) = &context.runtime.hook_executor {
+        // #456 — collect env from any configured `shell_env` hooks. Runs on
+        // the blocking pool, captures stdout, parses `KEY=VAL` lines,
+        // audit-logs the keys (never the values). Empty / no-op when no hook
+        // is configured.
+        let extra_env = if let Some(hook_executor) = context.runtime.hook_executor.clone() {
             let hook_ctx = codesmith_agent_runtime::hooks::HookContext::new()
                 .with_tool_name("exec_shell")
                 .with_tool_args(&input);
-            hook_executor.collect_shell_env(&hook_ctx)
+            // The hook is a child process that may run for seconds: off the
+            // runtime thread, like every other subprocess here.
+            tokio::task::spawn_blocking(move || hook_executor.collect_shell_env(&hook_ctx))
+                .await
+                .map_err(|err| {
+                    ToolError::execution_failed(format!("shell_env hook task failed: {err}"))
+                })?
         } else {
             std::collections::HashMap::new()
         };
@@ -1044,18 +1170,24 @@ impl ToolSpec for ExecShellTool {
                 Err(e) => Err(anyhow!("interactive shell task failed: {e}")),
             }
         } else if background {
-            let manager = &context.shell_manager;
+            let manager = context.shell_manager.clone();
             manager.set_sandbox_runtime(effective_runtime.clone());
-            manager.execute_with_options_env(
-                command,
-                working_dir.as_deref(),
-                timeout_ms,
-                true,
-                stdin_data.as_deref(),
-                tty,
-                policy_override,
-                extra_env,
-            )
+            let command_text = command.to_string();
+            let spawned = tokio::task::spawn_blocking(move || {
+                manager.execute_with_options_env(
+                    &command_text,
+                    working_dir.as_deref(),
+                    timeout_ms,
+                    true,
+                    stdin_data.as_deref(),
+                    tty,
+                    policy_override,
+                    extra_env,
+                )
+            });
+            spawned.await.map_err(|err| {
+                ToolError::execution_failed(format!("background shell task failed: {err}"))
+            })?
         } else {
             // P2-6 session-aware cwd: an explicit `cwd` param wins; else the
             // session slot (a `cd` from an earlier call this session); else
@@ -1492,9 +1624,8 @@ async fn wait_for_shell_delta_cancellable(
             .as_ref()
             .is_some_and(|token| token.is_cancelled())
         {
-            let manager = &context.shell_manager;
-            let delta = manager
-                .get_output_delta(task_id, false, 0)
+            let delta = output_delta_offloaded(&context.shell_manager, task_id, 0)
+                .await
                 .map_err(|err| ToolError::execution_failed(err.to_string()))?;
             append_shell_delta_output(&mut stdout_accum, &mut stderr_accum, &delta.result);
             return Ok((
@@ -1510,12 +1641,9 @@ async fn wait_for_shell_delta_cancellable(
             ));
         }
 
-        let delta = {
-            let manager = &context.shell_manager;
-            manager
-                .get_output_delta(task_id, false, 0)
-                .map_err(|err| ToolError::execution_failed(err.to_string()))?
-        };
+        let delta = output_delta_offloaded(&context.shell_manager, task_id, 0)
+            .await
+            .map_err(|err| ToolError::execution_failed(err.to_string()))?;
 
         let stdout_total_len = delta.stdout_total_len;
         let stderr_total_len = delta.stderr_total_len;
@@ -1813,9 +1941,8 @@ impl ToolSpec for ShellWaitTool {
         let (delta, wait_canceled) = if wait {
             wait_for_shell_delta_cancellable(context, task_id, timeout_ms, self.name).await?
         } else {
-            let manager = &context.shell_manager;
-            let delta = manager
-                .get_output_delta(task_id, false, timeout_ms)
+            let delta = output_delta_offloaded(&context.shell_manager, task_id, timeout_ms)
+                .await
                 .map_err(|err| ToolError::execution_failed(err.to_string()))?;
             (delta, false)
         };
@@ -1922,9 +2049,8 @@ impl ToolSpec for ShellInteractTool {
                 .as_ref()
                 .is_some_and(|token| token.is_cancelled())
             {
-                let manager = &context.shell_manager;
-                let delta = manager
-                    .get_output_delta(task_id, false, 0)
+                let delta = output_delta_offloaded(&context.shell_manager, task_id, 0)
+                    .await
                     .map_err(|err| ToolError::execution_failed(err.to_string()))?;
                 let mut result = build_shell_delta_tool_result(delta, context).await;
                 if let Some(metadata) = result.metadata.as_mut()
@@ -1935,12 +2061,9 @@ impl ToolSpec for ShellInteractTool {
                 return Ok(result);
             }
 
-            let delta = {
-                let manager = &context.shell_manager;
-                manager
-                    .get_output_delta(task_id, false, 0)
-                    .map_err(|err| ToolError::execution_failed(err.to_string()))?
-            };
+            let delta = output_delta_offloaded(&context.shell_manager, task_id, 0)
+                .await
+                .map_err(|err| ToolError::execution_failed(err.to_string()))?;
 
             if !delta.result.stdout.is_empty()
                 || !delta.result.stderr.is_empty()

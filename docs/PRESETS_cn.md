@@ -151,7 +151,7 @@ REPL 中最近一次选择的预设（持久化在 settings.toml）> 出厂默�
 - **YOLO**：启用 shell + 信任模式并自动批准所有工具。仅在受信任的仓库中使用。
 - **Coordinator**（实验性）：Router/Worker 姿态——会话负责路由与综合，后台 worker 负责执行；每个 worker 自动获得带状态看板的 ticket（见 `docs/SUBAGENTS_cn.md`）。进入该模式需 `coordinator_mode` feature（`experiment` 预设开启该 flag 并把模式加进 Shift+Tab 环，但会话仍从 Agent 启动——用 `/mode coordinator` 进入）。
 
-所有具备执行能力的模式都可以通过 `rlm_open`、`rlm_eval`、`rlm_configure` 和 `rlm_close` 访问持久的 RLM 会话。在 RLM Python REPL 中，`sub_query_batch` 可以并发发出 1-16 个固定使用 `deepseek-v4-flash` 的廉价并行子调用。当工作对于父对话来说过于庞大或重复时，模型会主动使用它。
+所有具备执行能力的模式都可以通过 `rlm_open`、`rlm_eval`、`rlm_configure` 和 `rlm_close` 访问持久的 RLM 会话。在 RLM Python REPL 中，`sub_query_batch` 可以并发发出 1-16 个走 provider 轻量档模型（DeepSeek 上是 `deepseek-v4-flash`）的廉价并行子调用。当工作对于父对话来说过于庞大或重复时，模型会主动使用它。
 
 快速的轻量档路径（DeepSeek 端点上的 `deepseek-v4-flash`）+ 关闭思考，在产品
 语言中称为 Fin。Fin 是快速工具调用、摘要和廉价子调用的接缝；它不会改变审批
@@ -227,14 +227,19 @@ flash/pro 对；在透传 provider（OpenAI 兼容网关、Ollama、自定义端
 
 - `suggest`（默认）：使用上述各模式的规则。
 - `auto`：自动批准所有工具（类似 YOLO 的审批行为，但不强制进入 YOLO 模式）。
+  它不会关闭沙箱。被沙箱拒绝的命令会交回来做一次决定：灾难性命令（`rm -rf /`、
+  fork bomb、shell `eval`、管道接 shell）直接拒绝、绝不重跑；其它命令只有在
+  trust / YOLO 的显式选择下才会用更宽的沙箱重跑——否则拒绝维持原样，模型读到的
+  就是这次拒绝。这道检查是被动的：沙箱**没有**拒绝的危险命令仍会不经审查地运行，
+  因为 `auto` 下 shell 工具会跳过自己的危险命令拦截。
 - `never`：阻止任何不被视为安全/只读的工具。
 
 ## 状态行行为
 
 REPL 的状态行是固定的一行——运行状态、预设档位、上下文窗口占用、模式、
 子代理数量、模型、思考档位（`reasoning_effort`）和版本——因此不会随终端
-高度自适应。`/queue` 会打印一条
-提示：离线队列是 composer 功能，目前尚无行模式等价物。
+高度自适应。`/queue` 列出上一回合结束后仍在提示符处等待的消息：在空提示符按 `Up`
+把最新一条取回编辑器，下一次提交会先按序发出其余的。
 
 ## 工作区边界与信任模式
 
@@ -283,7 +288,7 @@ MCP 工具以 `mcp__<server>__<tool>` 的形式暴露（双下划线；旧的单
 - `--profile <NAME>`：选择配置 profile
 - `--preset <NAME>`：选择配置预设（simple | middle | all | experiment | plan | 自定义名）；见上文[配置预设](#配置预设preset-name)一节。改名前的 `--mode` 写法仍有效。
 - `--config <PATH>`：配置文件路径
-- `-v, --verbose`：详细日志
+- `-v, --verbose`：详细日志；`--verbose` 同时把本次运行的文件日志（`~/.codesmith/logs/codesmith.log`）提到 `debug` 级
 
 ## 分支与回滚
 

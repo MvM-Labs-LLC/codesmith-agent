@@ -39,6 +39,8 @@ const TURN_STALL_TIMEOUT: Duration = Duration::from_secs(30 * 60);
 /// Grace period after a successfully delivered interrupt for the runtime to
 /// emit a terminal `turn.completed` before the executor abandons the turn.
 const CANCEL_GRACE_TIMEOUT: Duration = Duration::from_secs(60);
+/// Longest a running task's record may trail its streamed text on disk.
+const STREAM_PERSIST_INTERVAL: Duration = Duration::from_millis(250);
 
 pub use codesmith_agent_runtime::host_services::TaskManagerHost;
 pub use codesmith_agent_runtime::tools::task_types::{
@@ -262,6 +264,10 @@ impl TaskExecutor for EngineTaskExecutor {
         let mut last_progress_at = std::time::Instant::now();
         let mut terminal_status: Option<RuntimeTurnStatus> = None;
         let mut terminal_error: Option<String> = None;
+        // `item.completed` names the runtime item, not the wire tool-use id
+        // `item.started` announced: remember the pair so a completion finds
+        // the call it belongs to.
+        let mut tool_ids: HashMap<String, String> = HashMap::new();
 
         loop {
             if cancel.is_cancelled() && !interrupt_delivered {
@@ -291,9 +297,17 @@ impl TaskExecutor for EngineTaskExecutor {
                 }
             }
 
-            let batch = match self
-                .runtime_threads
-                .events_since(&thread.id, Some(seen_seq))
+            // `events_since` reads the whole journal file: blocking work.
+            let polled = {
+                let runtime_threads = self.runtime_threads.clone();
+                let thread_id = thread.id.clone();
+                tokio::task::spawn_blocking(move || {
+                    runtime_threads.events_since(&thread_id, Some(seen_seq))
+                })
+                .await
+            };
+            let batch = match polled
+                .unwrap_or_else(|err| Err(anyhow!("journal poll task failed: {err}")))
             {
                 Ok(batch) => batch,
                 Err(err) => {
@@ -376,6 +390,9 @@ impl TaskExecutor for EngineTaskExecutor {
                                 .unwrap_or_default()
                                 .to_string();
                             let input = tool.get("input").cloned().unwrap_or_else(|| json!({}));
+                            if let Some(item_id) = event.item_id.as_deref() {
+                                tool_ids.insert(item_id.to_string(), id.clone());
+                            }
                             let _ =
                                 events.send(TaskExecutionEvent::ToolStarted { id, name, input });
                         }
@@ -387,11 +404,11 @@ impl TaskExecutor for EngineTaskExecutor {
                                 || kind == "file_change"
                                 || kind == "command_execution"
                             {
-                                let id = item
-                                    .get("id")
-                                    .and_then(Value::as_str)
-                                    .unwrap_or_default()
-                                    .to_string();
+                                let id = completed_tool_id(
+                                    &mut tool_ids,
+                                    event.item_id.as_deref(),
+                                    item.get("id").and_then(Value::as_str),
+                                );
                                 let name = item
                                     .get("summary")
                                     .and_then(Value::as_str)
@@ -568,6 +585,9 @@ struct ManagerState {
     tasks: HashMap<String, TaskRecord>,
     queue: VecDeque<String>,
     running_cancel: HashMap<String, CancellationToken>,
+    /// When a running task's record was last written for streamed text
+    /// alone (see `apply_execution_events`).
+    stream_persisted_at: HashMap<String, std::time::Instant>,
 }
 
 #[derive(Debug, Serialize, Deserialize, Default)]
@@ -617,7 +637,7 @@ impl TaskManager {
             )
         })?;
 
-        let (tasks, queue) = load_state(&tasks_dir, &queue_path)?;
+        let (tasks, queue, recovered) = load_state(&tasks_dir, &queue_path)?;
 
         let cancel_token = CancellationToken::new();
         let default_workspace = cfg.default_workspace.clone();
@@ -632,6 +652,7 @@ impl TaskManager {
                 tasks,
                 queue,
                 running_cancel: HashMap::new(),
+                stream_persisted_at: HashMap::new(),
             }),
             notify: Notify::new(),
             cancel_token: cancel_token.clone(),
@@ -639,7 +660,16 @@ impl TaskManager {
 
         {
             let state = manager.state.lock().await;
-            manager.persist_all_locked(&state)?;
+            // Recovery rebuilt the queue and re-queued the records that
+            // were running; only those are rewritten. The full rewrite of
+            // every record that used to run here cost two fsyncs per task
+            // ever created, at every startup.
+            manager.persist_queue_locked(&state.queue)?;
+            for id in &recovered {
+                if let Some(task) = state.tasks.get(id) {
+                    manager.persist_task_locked(task)?;
+                }
+            }
         }
 
         for _ in 0..workers {
@@ -731,7 +761,17 @@ impl TaskManager {
             let mut state = self.state.lock().await;
             state.queue.push_back(task.id.clone());
             state.tasks.insert(task.id.clone(), task.clone());
-            self.persist_all_locked(&state)?;
+            // The record first, then the queue: a crash between the two
+            // leaves an orphan record, never a queued id without one. A
+            // failed write undoes the insert, so `Err` means "not queued".
+            if let Err(err) = self
+                .persist_task_locked(&task)
+                .and_then(|()| self.persist_queue_locked(&state.queue))
+            {
+                state.queue.retain(|queued_id| queued_id != &task.id);
+                state.tasks.remove(&task.id);
+                return Err(err);
+            }
         }
         self.notify.notify_one();
         Ok(task)
@@ -805,7 +845,18 @@ impl TaskManager {
             token.cancel();
         }
 
-        self.persist_all_locked(&state)?;
+        // Only this task and the queue changed. The cancel has already
+        // taken effect in memory (a running task's token is cancelled),
+        // so a failed write is logged, not reported as "not canceled".
+        if let Err(err) = self.persist_queue_locked(&state.queue).and_then(|()| {
+            state
+                .tasks
+                .get(&id)
+                .ok_or_else(|| anyhow!("Task not found: {id}"))
+                .and_then(|task| self.persist_task_locked(task))
+        }) {
+            tracing::warn!("Task {id} canceled but not persisted: {err}");
+        }
         state
             .tasks
             .get(&id)
@@ -937,7 +988,16 @@ impl TaskManager {
                             let cancel = CancellationToken::new();
                             state.running_cancel.insert(task_id.clone(), cancel.clone());
 
-                            if let Err(err) = self.persist_all_locked(&state) {
+                            // The queue lost its head and this task changed.
+                            if let Err(err) =
+                                self.persist_queue_locked(&state.queue).and_then(|()| {
+                                    state
+                                        .tasks
+                                        .get(&task_id)
+                                        .ok_or_else(|| anyhow!("Task not found: {task_id}"))
+                                        .and_then(|task| self.persist_task_locked(task))
+                                })
+                            {
                                 tracing::error!("Failed to persist task start: {err}");
                             }
                             Some((task_id, request, cancel))
@@ -974,10 +1034,16 @@ impl TaskManager {
         let result = loop {
             tokio::select! {
                 maybe_event = event_rx.recv() => {
-                    if let Some(event) = maybe_event
-                        && let Err(err) = self.apply_execution_event(&task_id, event).await
-                    {
-                        tracing::error!("Failed to apply task event for {task_id}: {err}");
+                    if let Some(event) = maybe_event {
+                        // Everything the executor has queued so far: one
+                        // record write for the batch, not one per event.
+                        let mut batch = vec![event];
+                        while let Ok(event) = event_rx.try_recv() {
+                            batch.push(event);
+                        }
+                        if let Err(err) = self.apply_execution_events(&task_id, batch).await {
+                            tracing::error!("Failed to apply task events for {task_id}: {err}");
+                        }
                     }
                 }
                 exec_result = &mut exec_fut => {
@@ -986,10 +1052,14 @@ impl TaskManager {
             }
         };
 
+        let mut trailing = Vec::new();
         while let Ok(event) = event_rx.try_recv() {
-            if let Err(err) = self.apply_execution_event(&task_id, event).await {
-                tracing::error!("Failed to apply trailing task event for {task_id}: {err}");
-            }
+            trailing.push(event);
+        }
+        if !trailing.is_empty()
+            && let Err(err) = self.apply_execution_events(&task_id, trailing).await
+        {
+            tracing::error!("Failed to apply trailing task events for {task_id}: {err}");
         }
 
         if let Err(err) = self
@@ -1000,10 +1070,57 @@ impl TaskManager {
         }
     }
 
-    async fn apply_execution_event(&self, task_id: &str, event: TaskExecutionEvent) -> Result<()> {
-        let mut state = self.state.lock().await;
-        let Some(task) = state.tasks.get_mut(task_id) else {
-            return Ok(());
+    /// Apply a drained batch of executor events and write the record once.
+    /// Deltas arrive many times a second and add no timeline entry of their
+    /// own; a batch that carried nothing but streamed text is written at
+    /// most every [`STREAM_PERSIST_INTERVAL`], so the record on disk may
+    /// trail the stream by that much — the next other event and
+    /// `finish_task` write it. Every other batch is written at once.
+    async fn apply_execution_events(
+        &self,
+        task_id: &str,
+        events: Vec<TaskExecutionEvent>,
+    ) -> Result<()> {
+        let mut streamed_only = true;
+        {
+            let mut state = self.state.lock().await;
+            let ManagerState {
+                tasks,
+                stream_persisted_at,
+                ..
+            } = &mut *state;
+            let Some(task) = tasks.get_mut(task_id) else {
+                return Ok(());
+            };
+            for event in events {
+                streamed_only &= self.apply_execution_event(task, event)?;
+            }
+            let now = std::time::Instant::now();
+            let due = !streamed_only
+                || stream_persisted_at
+                    .get(task_id)
+                    .is_none_or(|last| now.duration_since(*last) >= STREAM_PERSIST_INTERVAL);
+            if due {
+                stream_persisted_at.insert(task_id.to_string(), now);
+                self.persist_task_locked(task)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Apply one event to a task record. Returns whether it was streamed
+    /// text only (a delta), which may be persisted lazily.
+    fn apply_execution_event(
+        &self,
+        task: &mut TaskRecord,
+        event: TaskExecutionEvent,
+    ) -> Result<bool> {
+        let streamed = match &event {
+            TaskExecutionEvent::MessageDelta { .. } | TaskExecutionEvent::ToolProgress { .. } => {
+                true
+            }
+            TaskExecutionEvent::RuntimeEvent { event, .. } => event == "item.delta",
+            _ => false,
         };
 
         match event {
@@ -1027,12 +1144,7 @@ impl TaskManager {
             }
             TaskExecutionEvent::MessageDelta { content } => {
                 if !content.trim().is_empty() {
-                    task.timeline.push(TaskTimelineEntry {
-                        timestamp: Utc::now(),
-                        kind: "message".to_string(),
-                        summary: summarize_text(&content, TIMELINE_SUMMARY_LIMIT),
-                        detail_path: None,
-                    });
+                    append_streamed(&mut task.timeline, "message", "", &content);
                 }
             }
             TaskExecutionEvent::ToolStarted { id, name, input } => {
@@ -1060,15 +1172,12 @@ impl TaskManager {
                 });
             }
             TaskExecutionEvent::ToolProgress { id, output } => {
-                task.timeline.push(TaskTimelineEntry {
-                    timestamp: Utc::now(),
-                    kind: "tool_progress".to_string(),
-                    summary: format!(
-                        "{id}: {}",
-                        summarize_text(&output, TIMELINE_SUMMARY_LIMIT.saturating_sub(8))
-                    ),
-                    detail_path: None,
-                });
+                append_streamed(
+                    &mut task.timeline,
+                    "tool_progress",
+                    &format!("{id}: "),
+                    &output,
+                );
             }
             TaskExecutionEvent::ToolCompleted {
                 id,
@@ -1078,7 +1187,7 @@ impl TaskManager {
                 metadata,
             } => {
                 let now = Utc::now();
-                let detail_path = self.artifact_if_large(task_id, &name, &output)?;
+                let detail_path = self.artifact_if_large(&task.id, &name, &output)?;
                 let output_summary = summarize_text(&output, TIMELINE_SUMMARY_LIMIT);
                 let patch_ref = if name == "apply_patch" {
                     detail_path.clone()
@@ -1140,17 +1249,21 @@ impl TaskManager {
                 summary,
             } => {
                 task.runtime_event_count = task.runtime_event_count.saturating_add(1);
-                task.timeline.push(TaskTimelineEntry {
-                    timestamp: Utc::now(),
-                    kind: "runtime_event".to_string(),
-                    summary: format!("#{seq} {event}: {summary}"),
-                    detail_path: None,
-                });
+                // A delta is already captured as message / tool-progress
+                // text. One line per delta grew the record without bound,
+                // and every line meant a rewrite of the whole record.
+                if event != "item.delta" {
+                    task.timeline.push(TaskTimelineEntry {
+                        timestamp: Utc::now(),
+                        kind: "runtime_event".to_string(),
+                        summary: format!("#{seq} {event}: {summary}"),
+                        detail_path: None,
+                    });
+                }
             }
         }
 
-        self.persist_task_locked(task)?;
-        Ok(())
+        Ok(streamed)
     }
 
     async fn finish_task(
@@ -1162,6 +1275,7 @@ impl TaskManager {
     ) -> Result<()> {
         let mut state = self.state.lock().await;
         state.running_cancel.remove(task_id);
+        state.stream_persisted_at.remove(task_id);
         let Some(task) = state.tasks.get_mut(task_id) else {
             return Ok(());
         };
@@ -1220,7 +1334,8 @@ impl TaskManager {
             task.result_summary = Some("(no textual output)".to_string());
         }
 
-        self.persist_all_locked(&state)?;
+        // The queue did not change here: the id left it at pick-up.
+        self.persist_task_locked(task)?;
         Ok(())
     }
 
@@ -1352,14 +1467,6 @@ impl TaskManager {
         Ok(())
     }
 
-    fn persist_all_locked(&self, state: &ManagerState) -> Result<()> {
-        self.persist_queue_locked(&state.queue)?;
-        for task in state.tasks.values() {
-            self.persist_task_locked(task)?;
-        }
-        Ok(())
-    }
-
     fn persist_queue_locked(&self, queue: &VecDeque<String>) -> Result<()> {
         write_json_atomic(
             &self.queue_path,
@@ -1375,11 +1482,16 @@ impl TaskManager {
     }
 }
 
-fn load_state(
-    tasks_dir: &Path,
-    queue_path: &Path,
-) -> Result<(HashMap<String, TaskRecord>, VecDeque<String>)> {
+/// What [`load_state`] reads back: the records, the queue, and the
+/// ids of the records recovery re-queued.
+type LoadedState = (HashMap<String, TaskRecord>, VecDeque<String>, Vec<String>);
+
+/// Load the records and the queue, re-queuing the records that were
+/// running when the process went away. The third element names those,
+/// so startup rewrites only what recovery changed.
+fn load_state(tasks_dir: &Path, queue_path: &Path) -> Result<LoadedState> {
     let mut tasks = HashMap::new();
+    let mut recovered = Vec::new();
     if tasks_dir.exists() {
         for entry in fs::read_dir(tasks_dir)
             .with_context(|| format!("Failed to read tasks dir {}", tasks_dir.display()))?
@@ -1401,6 +1513,7 @@ fn load_state(
                 );
             }
             if task.status == TaskStatus::Running {
+                recovered.push(task.id.clone());
                 task.status = TaskStatus::Queued;
                 task.started_at = None;
                 task.ended_at = None;
@@ -1443,7 +1556,57 @@ fn load_state(
         queue.push_back(id);
     }
 
-    Ok((tasks, queue))
+    Ok((tasks, queue, recovered))
+}
+
+/// Append a piece of streamed text to the timeline. Consecutive pieces of
+/// one stream share an entry — the previous one while it is the newest
+/// entry of the same kind and still under the summary limit — so a long
+/// stream costs a handful of entries instead of one per delta. Control
+/// characters are dropped the way `summarize_text` drops them.
+fn append_streamed(timeline: &mut Vec<TaskTimelineEntry>, kind: &str, prefix: &str, piece: &str) {
+    let room = |entry: &TaskTimelineEntry| {
+        TIMELINE_SUMMARY_LIMIT.saturating_sub(entry.summary.chars().count())
+    };
+    if let Some(last) = timeline.last_mut()
+        && last.kind == kind
+        && last.summary.starts_with(prefix)
+        && room(last) > 0
+    {
+        let taken: String = kept_chars(piece).take(room(last)).collect();
+        last.summary.push_str(&taken);
+        return;
+    }
+    let budget = TIMELINE_SUMMARY_LIMIT.saturating_sub(prefix.chars().count());
+    let head: String = kept_chars(piece).take(budget).collect();
+    if head.is_empty() {
+        return;
+    }
+    timeline.push(TaskTimelineEntry {
+        timestamp: Utc::now(),
+        kind: kind.to_string(),
+        summary: format!("{prefix}{head}"),
+        detail_path: None,
+    });
+}
+
+fn kept_chars(text: &str) -> impl Iterator<Item = char> + '_ {
+    text.chars()
+        .filter(|&c| !c.is_control() || c == '\n' || c == '\t')
+}
+
+/// The id a completion reports its tool call under. `item.completed`
+/// carries the runtime item id; the start announced the wire tool-use id,
+/// which is what the task record keys the call by.
+fn completed_tool_id(
+    tool_ids: &mut HashMap<String, String>,
+    item_id: Option<&str>,
+    payload_id: Option<&str>,
+) -> String {
+    item_id
+        .and_then(|item_id| tool_ids.remove(item_id))
+        .or_else(|| payload_id.map(ToOwned::to_owned))
+        .unwrap_or_default()
 }
 
 fn resolve_task_id(tasks: &HashMap<String, TaskRecord>, id_or_prefix: &str) -> Result<String> {
@@ -1516,6 +1679,149 @@ pub fn default_tasks_dir() -> PathBuf {
     codesmith_config::codesmith_home()
         .map(|home| home.join("tasks"))
         .unwrap_or_else(|_| PathBuf::from(".codesmith").join("tasks"))
+}
+
+/// The state directories v0.10–v0.12 wrote one level too deep: the three
+/// location helpers appended `.codesmith` to a `codesmith_home()` that
+/// already ended in it, so snapshots, tasks and pasted images landed under
+/// `<home>/.codesmith/` until `e5585a29` fixed the helpers. Each name is
+/// the segment its helper joins today — `snapshot_dir_for`,
+/// [`default_tasks_dir`], `crate::media::clipboard_images_dir` — and
+/// `legacy_subdirs_are_the_location_helpers_segments` pins that.
+const LEGACY_NESTED_SUBDIRS: [&str; 3] = ["snapshots", "tasks", "clipboard-images"];
+
+/// Move the state v0.10–v0.12 left under `<home>/.codesmith/` up to
+/// `<home>/`, where the location helpers read it since `e5585a29`.
+///
+/// Called once per process start, before anything opens those directories:
+/// a reader that starts first sees an empty store, and a writer that starts
+/// first turns every legacy entry into a name conflict. Blocking filesystem
+/// work, so the body runs under `spawn_blocking`. Nothing here can fail
+/// startup.
+///
+/// Per entry: a name the new location lacks is moved (a directory whole);
+/// a name both hold as directories is merged one level down; anything else
+/// keeps the new entry and leaves the legacy one in place. Nothing is
+/// deleted but a directory left empty, and nothing is overwritten. A later
+/// start finds no legacy directory and does nothing.
+///
+/// Known limitations:
+/// - `CODESMITH_TASKS_DIR` is not consulted: legacy tasks move to
+///   `<home>/tasks`, the default location;
+/// - only [`LEGACY_NESTED_SUBDIRS`] move — anything else under
+///   `<home>/.codesmith/` stays, and keeps the directory;
+/// - two processes making their first start at the same moment are not
+///   serialized: a move that loses the race fails, is warned, and leaves
+///   its entry in place;
+/// - a legacy directory on another filesystem (`rename` fails) stays whole.
+pub(crate) async fn migrate_legacy_nested_home() {
+    let Ok(home) = codesmith_config::codesmith_home() else {
+        // An unresolvable home fails loud wherever state is first needed.
+        return;
+    };
+    if let Err(err) = tokio::task::spawn_blocking(move || migrate_nested_home(&home)).await {
+        tracing::warn!(
+            %err,
+            "legacy nested-home migration did not finish; its data stays where it is"
+        );
+    }
+}
+
+/// Blocking body of [`migrate_legacy_nested_home`], over an explicit CodeSmith
+/// home.
+fn migrate_nested_home(home: &Path) {
+    let legacy = home.join(codesmith_config::CODESMITH_APP_DIR);
+    // `$HOME/.codesmith` is the default home, never a legacy nesting: with
+    // `CODESMITH_HOME=$HOME` it is `<home>/.codesmith` as well, and its
+    // directories are live state.
+    if dirs::home_dir()
+        .is_some_and(|user_home| legacy == user_home.join(codesmith_config::CODESMITH_APP_DIR))
+    {
+        return;
+    }
+    match std::fs::symlink_metadata(&legacy) {
+        Ok(meta) if meta.is_dir() => {}
+        // Absent on every start after the migration; a symlink is not ours to
+        // walk into.
+        Ok(_) => return,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return,
+        Err(err) => {
+            tracing::warn!(
+                %err,
+                legacy = %legacy.display(),
+                "legacy nested-home migration could not read the legacy directory; its data stays where it is"
+            );
+            return;
+        }
+    }
+    for sub in LEGACY_NESTED_SUBDIRS {
+        merge_tree(&legacy.join(sub), &home.join(sub));
+    }
+    // Succeeds only while nothing is left: unknown entries keep the directory.
+    let _ = std::fs::remove_dir(&legacy);
+}
+
+/// Move every entry of `from` that `to` lacks; where both hold a directory of
+/// the same name, merge one level down; anything else keeps the new entry and
+/// leaves the legacy one in place. A `from` left empty is removed.
+fn merge_tree(from: &Path, to: &Path) {
+    let entries = match std::fs::read_dir(from) {
+        Ok(entries) => entries,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return,
+        Err(err) => {
+            tracing::warn!(
+                %err,
+                dir = %from.display(),
+                "legacy entry left in place: its directory could not be read"
+            );
+            return;
+        }
+    };
+    for entry in entries {
+        let entry = match entry {
+            Ok(entry) => entry,
+            Err(err) => {
+                tracing::warn!(
+                    %err,
+                    dir = %from.display(),
+                    "legacy entry left in place: it could not be read"
+                );
+                continue;
+            }
+        };
+        let name = entry.file_name();
+        let (old, new) = (from.join(&name), to.join(&name));
+        // `read_dir` reports a symlink itself: one moves as a single entry and
+        // is never walked into.
+        let old_is_dir = entry.file_type().is_ok_and(|kind| kind.is_dir());
+        let target = std::fs::symlink_metadata(&new);
+        if matches!(&target, Ok(meta) if meta.is_dir()) && old_is_dir {
+            merge_tree(&old, &new);
+        } else if matches!(&target, Err(err) if err.kind() == std::io::ErrorKind::NotFound) {
+            if let Err(err) = std::fs::create_dir_all(to).and_then(|()| std::fs::rename(&old, &new))
+            {
+                tracing::warn!(
+                    %err,
+                    legacy = %old.display(),
+                    target = %new.display(),
+                    "legacy entry could not be moved and stays where it is"
+                );
+            }
+        } else if target.is_ok() {
+            tracing::info!(
+                legacy = %old.display(),
+                kept = %new.display(),
+                "both locations hold this entry: the newer one stays in use, the legacy copy is left in place"
+            );
+        } else {
+            tracing::warn!(
+                error = %target.unwrap_err(),
+                target = %new.display(),
+                "legacy entry left in place: the new location could not be inspected"
+            );
+        }
+    }
+    let _ = std::fs::remove_dir(from);
 }
 
 /// Wait for a task to reach a terminal status (tests and API helpers).
@@ -1766,8 +2072,32 @@ mod tests {
             .add_task(NewTaskRequest::from_prompt("test cancellation"))
             .await?;
 
-        sleep(Duration::from_millis(10)).await;
-        let _ = manager.cancel_task(&task.id).await?;
+        // The name promises a RUNNING task. A bare sleep could let the
+        // cancel land while the task was still queued — the "canceled
+        // before execution" arm — so wait for the worker's own transition.
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        while manager.get_task(&task.id).await?.status == TaskStatus::Queued {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the worker never picked the task up"
+            );
+            sleep(Duration::from_millis(5)).await;
+        }
+        assert_eq!(
+            manager.get_task(&task.id).await?.status,
+            TaskStatus::Running,
+            "the cancel must land on a running task"
+        );
+        let cancel_requested = manager.cancel_task(&task.id).await?;
+        let kinds: Vec<&str> = cancel_requested
+            .timeline
+            .iter()
+            .map(|entry| entry.kind.as_str())
+            .collect();
+        assert!(
+            kinds.contains(&"cancel_requested"),
+            "the running arm records the request, not a plain canceled marker: {kinds:?}"
+        );
         let finished = wait_for_terminal_state(&manager, &task.id, Duration::from_secs(10)).await?;
         assert_eq!(finished.status, TaskStatus::Canceled);
         Ok(())
@@ -1849,5 +2179,423 @@ mod tests {
         );
 
         assert_eq!(default_tasks_dir(), temp_home.path().join("tasks"));
+    }
+
+    fn write_fixture(path: &Path, contents: &str) {
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, contents).unwrap();
+    }
+
+    fn read_fixture(path: &Path) -> String {
+        std::fs::read_to_string(path).unwrap_or_else(|err| panic!("read {}: {err}", path.display()))
+    }
+
+    /// Every file under `root`, as a sorted list of `/`-separated relative
+    /// paths.
+    fn files_under(root: &Path) -> Vec<String> {
+        fn walk(dir: &Path, root: &Path, out: &mut Vec<String>) {
+            for entry in std::fs::read_dir(dir).unwrap().flatten() {
+                let path = entry.path();
+                if entry.file_type().unwrap().is_dir() {
+                    walk(&path, root, out);
+                } else {
+                    out.push(
+                        path.strip_prefix(root)
+                            .unwrap()
+                            .to_string_lossy()
+                            .replace(std::path::MAIN_SEPARATOR, "/"),
+                    );
+                }
+            }
+        }
+        let mut files = Vec::new();
+        if root.exists() {
+            walk(root, root, &mut files);
+        }
+        files.sort();
+        files
+    }
+
+    /// The CodeSmith home a `HermeticEnv` scoped `CODESMITH_HOME` to — the
+    /// guard itself exposes no path.
+    fn scoped_home() -> PathBuf {
+        PathBuf::from(std::env::var_os("CODESMITH_HOME").expect("HermeticEnv sets CODESMITH_HOME"))
+    }
+
+    /// v0.10–v0.12 wrote these three one level too deep. Each moves whole,
+    /// keeping its layout, and the legacy directory left empty goes.
+    #[test]
+    fn legacy_nested_home_moves_snapshots_tasks_and_clipboard_images() {
+        let home = tempfile::tempdir().unwrap();
+        let legacy = home.path().join(".codesmith");
+        write_fixture(
+            &legacy.join("snapshots/aaaa/bbbb/.git/HEAD"),
+            "ref: refs/heads/main",
+        );
+        write_fixture(
+            &legacy.join("tasks/tasks/task-1.json"),
+            "{\"id\":\"task-1\"}",
+        );
+        write_fixture(&legacy.join("tasks/queue.json"), "[]");
+        write_fixture(&legacy.join("clipboard-images/paste-1.png"), "png-bytes");
+        migrate_nested_home(home.path());
+        for (moved, contents) in [
+            ("snapshots/aaaa/bbbb/.git/HEAD", "ref: refs/heads/main"),
+            ("tasks/tasks/task-1.json", "{\"id\":\"task-1\"}"),
+            ("tasks/queue.json", "[]"),
+            ("clipboard-images/paste-1.png", "png-bytes"),
+        ] {
+            assert_eq!(read_fixture(&home.path().join(moved)), contents, "{moved}");
+        }
+        assert!(!legacy.exists(), "a legacy directory left empty is removed");
+    }
+
+    #[test]
+    fn a_second_start_changes_nothing() {
+        let home = tempfile::tempdir().unwrap();
+        write_fixture(&home.path().join(".codesmith/tasks/queue.json"), "[]");
+        migrate_nested_home(home.path());
+        // State the product wrote since.
+        write_fixture(&home.path().join("tasks/tasks/new.json"), "{}");
+        let before = files_under(home.path());
+        migrate_nested_home(home.path());
+        assert_eq!(files_under(home.path()), before);
+    }
+
+    /// A run of the fixed release may already have written at the new
+    /// location before the migration: the newer entry stays in use, its
+    /// legacy copy stays where it is, and what only the legacy location held
+    /// still moves.
+    #[test]
+    fn a_newer_entry_wins_and_its_legacy_copy_stays() {
+        let home = tempfile::tempdir().unwrap();
+        let legacy = home.path().join(".codesmith");
+        write_fixture(&home.path().join("tasks/queue.json"), "new queue");
+        write_fixture(&home.path().join("snapshots/aaaa/bbbb/keep"), "new");
+        write_fixture(&legacy.join("tasks/queue.json"), "legacy queue");
+        write_fixture(&legacy.join("tasks/tasks/task-2.json"), "{}");
+        write_fixture(&legacy.join("snapshots/aaaa/bbbb/keep"), "legacy");
+        write_fixture(&legacy.join("snapshots/aaaa/bbbb/moved"), "legacy only");
+        // Not one of the three: never touched, and it keeps the directory.
+        write_fixture(&legacy.join("notes.txt"), "not ours to move");
+        migrate_nested_home(home.path());
+        assert_eq!(
+            read_fixture(&home.path().join("tasks/queue.json")),
+            "new queue"
+        );
+        assert_eq!(
+            read_fixture(&legacy.join("tasks/queue.json")),
+            "legacy queue"
+        );
+        assert_eq!(
+            read_fixture(&home.path().join("snapshots/aaaa/bbbb/keep")),
+            "new"
+        );
+        assert_eq!(
+            read_fixture(&legacy.join("snapshots/aaaa/bbbb/keep")),
+            "legacy"
+        );
+        assert_eq!(
+            read_fixture(&home.path().join("tasks/tasks/task-2.json")),
+            "{}"
+        );
+        assert_eq!(
+            read_fixture(&home.path().join("snapshots/aaaa/bbbb/moved")),
+            "legacy only"
+        );
+        assert_eq!(
+            files_under(&legacy),
+            ["notes.txt", "snapshots/aaaa/bbbb/keep", "tasks/queue.json"].map(String::from)
+        );
+    }
+
+    /// What cannot move is left where it is, with its data intact.
+    #[test]
+    fn an_entry_that_cannot_move_stays_in_place() {
+        let home = tempfile::tempdir().unwrap();
+        // A file where the new `tasks` directory belongs.
+        write_fixture(&home.path().join("tasks"), "in the way");
+        write_fixture(
+            &home.path().join(".codesmith/tasks/tasks/task-3.json"),
+            "{}",
+        );
+        migrate_nested_home(home.path());
+        assert_eq!(
+            read_fixture(&home.path().join(".codesmith/tasks/tasks/task-3.json")),
+            "{}"
+        );
+        assert_eq!(read_fixture(&home.path().join("tasks")), "in the way");
+    }
+
+    /// The entry point resolves the home the way the location helpers do.
+    #[tokio::test]
+    async fn the_migration_runs_against_the_codesmith_home() {
+        let _env = codesmith_agent_runtime::test_support::HermeticEnv::new();
+        let home = scoped_home();
+        write_fixture(
+            &home.join(".codesmith/clipboard-images/paste-2.png"),
+            "png-bytes",
+        );
+        migrate_legacy_nested_home().await;
+        assert_eq!(
+            read_fixture(&home.join("clipboard-images/paste-2.png")),
+            "png-bytes"
+        );
+        assert!(!home.join(".codesmith").exists());
+    }
+
+    /// The list is only right while each name is the segment its helper joins
+    /// today: a helper that moves leaves its legacy data behind.
+    #[test]
+    fn legacy_subdirs_are_the_location_helpers_segments() {
+        let _env = codesmith_agent_runtime::test_support::HermeticEnv::new();
+        let home = scoped_home();
+        let _tasks_dir =
+            codesmith_agent_runtime::test_support::EnvVarGuard::set("CODESMITH_TASKS_DIR", "");
+        // A fourth directory stops this — and the test — from compiling.
+        let [snapshots, tasks, clipboard_images] = LEGACY_NESTED_SUBDIRS;
+        let workspace = home.join("ws");
+        let snapshots_dir = home.join(snapshots);
+        assert_eq!(
+            codesmith_agent_runtime::snapshot::paths::snapshot_dir_for(&workspace)
+                .ancestors()
+                .nth(2),
+            Some(snapshots_dir.as_path())
+        );
+        assert_eq!(default_tasks_dir(), home.join(tasks));
+        assert_eq!(
+            crate::media::clipboard_images_dir(&workspace),
+            home.join(clipboard_images)
+        );
+    }
+
+    /// `CODESMITH_HOME=$HOME` makes `<home>/.codesmith` the default home
+    /// itself: its directories are live state, never a legacy nesting.
+    #[cfg(unix)]
+    #[test]
+    fn the_default_home_is_never_a_legacy_nesting() {
+        let _guard = codesmith_agent_runtime::test_support::lock_test_env();
+        let user_home = tempfile::tempdir().unwrap();
+        let _home =
+            codesmith_agent_runtime::test_support::EnvVarGuard::set("HOME", user_home.path());
+        let _smith_home = codesmith_agent_runtime::test_support::EnvVarGuard::set(
+            "CODESMITH_HOME",
+            user_home.path(),
+        );
+        write_fixture(&user_home.path().join(".codesmith/tasks/queue.json"), "[]");
+        migrate_nested_home(user_home.path());
+        assert_eq!(
+            read_fixture(&user_home.path().join(".codesmith/tasks/queue.json")),
+            "[]"
+        );
+        assert!(
+            !user_home.path().join("tasks").exists(),
+            "the default home's directories are not legacy data"
+        );
+    }
+
+    #[test]
+    fn a_tool_completion_resolves_to_the_wire_tool_use_id() {
+        // `item.started` announces the wire id; `item.completed` only
+        // names the runtime item.
+        let mut tool_ids = HashMap::new();
+        tool_ids.insert("item_deadbeef".to_string(), "toolu_1".to_string());
+        assert_eq!(
+            completed_tool_id(&mut tool_ids, Some("item_deadbeef"), Some("item_deadbeef")),
+            "toolu_1"
+        );
+        // No pair remembered (a restart lost it): the payload id is the
+        // best available.
+        assert_eq!(
+            completed_tool_id(&mut tool_ids, Some("item_other"), Some("item_other")),
+            "item_other"
+        );
+        assert_eq!(completed_tool_id(&mut tool_ids, None, None), "");
+    }
+
+    #[tokio::test]
+    async fn tool_call_summary_closes_on_the_completed_item() -> Result<()> {
+        let root = std::env::temp_dir().join(format!("deepseek-task-test-{}", Uuid::new_v4()));
+        let manager =
+            TaskManager::start_with_executor(test_config(root.clone()), Arc::new(MockExecutor))
+                .await?;
+        let task = manager
+            .add_task(NewTaskRequest::from_prompt("test tool call ids"))
+            .await?;
+        wait_for_terminal_state(&manager, &task.id, Duration::from_secs(10)).await?;
+
+        // The two journal payload shapes: the start names `toolu_1`, the
+        // completion only `item_deadbeef`.
+        let mut tool_ids = HashMap::new();
+        tool_ids.insert("item_deadbeef".to_string(), "toolu_1".to_string());
+        let completed =
+            completed_tool_id(&mut tool_ids, Some("item_deadbeef"), Some("item_deadbeef"));
+        manager
+            .apply_execution_events(
+                &task.id,
+                vec![TaskExecutionEvent::ToolStarted {
+                    id: "toolu_1".to_string(),
+                    name: "read_file".to_string(),
+                    input: json!({"path": "README.md"}),
+                }],
+            )
+            .await?;
+        manager
+            .apply_execution_events(
+                &task.id,
+                vec![TaskExecutionEvent::ToolCompleted {
+                    id: completed,
+                    name: "read_file".to_string(),
+                    success: true,
+                    output: "read ok".to_string(),
+                    metadata: None,
+                }],
+            )
+            .await?;
+        let record = manager.get_task(&task.id).await?;
+        let call = record.tool_calls.last().expect("a tool call");
+        assert_eq!(call.id, "toolu_1");
+        assert_eq!(call.status, TaskToolStatus::Success);
+        assert!(call.ended_at.is_some());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn streamed_deltas_do_not_grow_the_timeline_per_event() -> Result<()> {
+        let root = std::env::temp_dir().join(format!("deepseek-task-test-{}", Uuid::new_v4()));
+        let manager =
+            TaskManager::start_with_executor(test_config(root.clone()), Arc::new(MockExecutor))
+                .await?;
+        let task = manager
+            .add_task(NewTaskRequest::from_prompt("test streaming"))
+            .await?;
+        wait_for_terminal_state(&manager, &task.id, Duration::from_secs(10)).await?;
+        let before = manager.get_task(&task.id).await?;
+        let events_before = before.runtime_event_count;
+
+        // Two hundred streamed pieces, each a journal delta and a message
+        // delta: 400 events, about 1_400 characters of text.
+        let mut events = Vec::new();
+        for i in 0..200 {
+            events.push(TaskExecutionEvent::RuntimeEvent {
+                seq: i,
+                event: "item.delta".to_string(),
+                summary: format!(r#"{{"kind":"agent_message","delta":"{i}"}}"#),
+            });
+            events.push(TaskExecutionEvent::MessageDelta {
+                content: format!("word{i} "),
+            });
+        }
+        manager.apply_execution_events(&task.id, events).await?;
+
+        let after = manager.get_task(&task.id).await?;
+        assert_eq!(after.runtime_event_count, events_before + 200);
+        let grew = after.timeline.len() - before.timeline.len();
+        // 1_400 characters at 240 per entry: about six message entries.
+        assert!(grew <= 8, "{grew} timeline entries for 400 delta events");
+        let streamed: String = after.timeline[before.timeline.len()..]
+            .iter()
+            .map(|entry| entry.summary.as_str())
+            .collect();
+        assert!(streamed.contains("word0 "), "{streamed}");
+        assert!(streamed.contains("word199"), "{streamed}");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn adding_a_task_writes_only_its_own_record() -> Result<()> {
+        let root = std::env::temp_dir().join(format!("deepseek-task-test-{}", Uuid::new_v4()));
+        let manager =
+            TaskManager::start_with_executor(test_config(root.clone()), Arc::new(MockExecutor))
+                .await?;
+        let first = manager
+            .add_task(NewTaskRequest::from_prompt("first"))
+            .await?;
+        let finished =
+            wait_for_terminal_state(&manager, &first.id, Duration::from_secs(10)).await?;
+
+        // A record the manager cannot write any more: a directory where the
+        // file was. Rewriting every record used to fail the whole add.
+        let foreign = root.join("tasks").join(format!("{}.json", finished.id));
+        fs::remove_file(&foreign)?;
+        fs::create_dir(&foreign)?;
+
+        let second = manager
+            .add_task(NewTaskRequest::from_prompt("second"))
+            .await?;
+        assert!(
+            root.join("tasks")
+                .join(format!("{}.json", second.id))
+                .is_file(),
+            "the new record was written"
+        );
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_failed_record_write_rolls_the_new_task_back() -> Result<()> {
+        let root = std::env::temp_dir().join(format!("deepseek-task-test-{}", Uuid::new_v4()));
+        let manager =
+            TaskManager::start_with_executor(test_config(root.clone()), Arc::new(MockExecutor))
+                .await?;
+        let tasks_dir = root.join("tasks");
+        let original = fs::metadata(&tasks_dir)?.permissions();
+        let mut locked = original.clone();
+        locked.set_readonly(true);
+        fs::set_permissions(&tasks_dir, locked)?;
+
+        let outcome = manager
+            .add_task(NewTaskRequest::from_prompt("cannot land"))
+            .await;
+        fs::set_permissions(&tasks_dir, original)?;
+
+        assert!(outcome.is_err(), "the record could not be written");
+        assert!(
+            manager.list_tasks(None).await.is_empty(),
+            "nothing stays queued in memory"
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn startup_rewrites_only_the_records_it_changed() -> Result<()> {
+        let root = std::env::temp_dir().join(format!("deepseek-task-test-{}", Uuid::new_v4()));
+        let manager =
+            TaskManager::start_with_executor(test_config(root.clone()), Arc::new(MockExecutor))
+                .await?;
+        let settled = manager
+            .add_task(NewTaskRequest::from_prompt("settled"))
+            .await?;
+        let settled =
+            wait_for_terminal_state(&manager, &settled.id, Duration::from_secs(10)).await?;
+        let interrupted = manager
+            .add_task(NewTaskRequest::from_prompt("interrupted"))
+            .await?;
+        let interrupted =
+            wait_for_terminal_state(&manager, &interrupted.id, Duration::from_secs(10)).await?;
+        drop(manager);
+
+        // Both records go back on disk compact (not the manager's pretty
+        // form); one of them as it would look had the process died mid-run.
+        let path_of = |record: &TaskRecord| root.join("tasks").join(format!("{}.json", record.id));
+        let mut as_running = interrupted.clone();
+        as_running.status = TaskStatus::Running;
+        fs::write(path_of(&settled), serde_json::to_string(&settled)?)?;
+        fs::write(path_of(&interrupted), serde_json::to_string(&as_running)?)?;
+        let settled_bytes = fs::read(path_of(&settled))?;
+
+        let _restarted =
+            TaskManager::start_with_executor(test_config(root.clone()), Arc::new(MockExecutor))
+                .await?;
+        assert_eq!(
+            fs::read(path_of(&settled))?,
+            settled_bytes,
+            "a record recovery did not change is not rewritten"
+        );
+        let recovered: TaskRecord =
+            serde_json::from_str(&fs::read_to_string(path_of(&interrupted))?)?;
+        assert_eq!(recovered.status, TaskStatus::Queued);
+        Ok(())
     }
 }

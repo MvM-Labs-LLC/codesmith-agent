@@ -118,7 +118,7 @@ type SharedWriter<W> = Arc<tokio::sync::Mutex<W>>;
 pub async fn run_acp_server(config: Config, model: String) -> Result<()> {
     let store = FileSessionStore::default_location()
         .context("ACP sessions are saved sessions; the sessions directory must be usable")?;
-    let settings = Settings::load().unwrap_or_default();
+    let settings = Settings::load_off_runtime().await.unwrap_or_default();
     let stdin = tokio::io::stdin();
     let stdout = tokio::io::stdout();
     let mut reader = BufReader::new(stdin).lines();
@@ -277,6 +277,12 @@ struct AcpSession {
     /// `TurnStarted`, so its `CompactionCompleted` / `CompactionFailed`
     /// resolves the slot instead.
     compact_prompt_live: bool,
+    /// A `session/cancel` that arrived while a prompt was pending but its
+    /// turn had not started: the engine may not exist yet, and an engine
+    /// that does resets its cancel token at turn start. `run_turn` honours
+    /// it at the send point; a turn start clears it, so it can never
+    /// cancel a later prompt.
+    cancel_requested: bool,
     /// Monotonic per-session prompt generation: lets an abandoned turn
     /// clear ITS reservation without clobbering a newer prompt's slot
     /// after a close/resume re-created the same session id.
@@ -689,6 +695,7 @@ impl AcpServer {
                     pending_prompt: None,
                     prompt_turn_live: false,
                     compact_prompt_live: false,
+                    cancel_requested: false,
                     prompt_generation: 0,
                     approved_keys: HashSet::new(),
                 },
@@ -711,17 +718,21 @@ impl AcpServer {
     /// `cwd`'s checkout when given (the REPL's workspace rule).
     async fn list_sessions(&self, params: Value) -> std::result::Result<Value, AcpError> {
         let cwd = params.get("cwd").and_then(Value::as_str).map(PathBuf::from);
-        let sessions = with_store(&self.store, |store| store.list_sessions())
-            .await
-            .map_err(AcpError::internal)?;
-        let sessions: Vec<Value> = sessions
-            .into_iter()
-            .filter(|meta| {
-                cwd.as_deref()
-                    .is_none_or(|cwd| workspace_scope_matches(&meta.workspace, cwd))
+        // The workspace scope canonicalizes and walks up for `.git` once
+        // per session: it runs with the store read, on the blocking pool.
+        let sessions = with_store(&self.store, move |store| {
+            let sessions = store.list_sessions()?;
+            Ok(match cwd.as_deref() {
+                Some(cwd) => sessions
+                    .into_iter()
+                    .filter(|meta| workspace_scope_matches(&meta.workspace, cwd))
+                    .collect(),
+                None => sessions,
             })
-            .map(session_summary)
-            .collect();
+        })
+        .await
+        .map_err(AcpError::internal)?;
+        let sessions: Vec<Value> = sessions.into_iter().map(session_summary).collect();
         Ok(json!({ "sessions": sessions }))
     }
 
@@ -853,6 +864,7 @@ impl AcpServer {
                 pending_prompt: None,
                 prompt_turn_live: false,
                 compact_prompt_live: false,
+                cancel_requested: false,
                 prompt_generation: 0,
                 approved_keys: HashSet::new(),
             },
@@ -1051,6 +1063,7 @@ impl AcpServer {
                     pending_prompt: None,
                     prompt_turn_live: false,
                     compact_prompt_live: false,
+                    cancel_requested: false,
                     prompt_generation: 0,
                     approved_keys: HashSet::new(),
                 },
@@ -1136,11 +1149,18 @@ impl AcpServer {
     /// the pump resolves the pending prompt as interrupted, and the
     /// cancelled prompt's own task answers its request with `cancelled`.
     fn cancel_session(&mut self, session_id: &str) {
-        let sessions = lock_sessions(&self.shared.sessions);
-        if let Some(session) = sessions.get(session_id)
-            && let Some(engine) = session.engine.as_ref()
-        {
+        let mut sessions = lock_sessions(&self.shared.sessions);
+        let Some(session) = sessions.get_mut(session_id) else {
+            return;
+        };
+        if let Some(engine) = session.engine.as_ref() {
             engine.cancel();
+        }
+        // The prompt's turn has not started: there may be no engine yet,
+        // and an engine that exists resets its cancel token at turn start.
+        // Latch the cancel; `run_turn` honours it at the send point.
+        if session.pending_prompt.is_some() && !session.prompt_turn_live {
+            session.cancel_requested = true;
         }
     }
 
@@ -1173,6 +1193,16 @@ struct TurnRequest {
     /// `Session::prompt_generation`): abandoned-turn cleanup only clears
     /// the slot when it still belongs to THIS turn.
     generation: u64,
+}
+
+/// Consume a `session/cancel` latched before the turn could start: the
+/// engine is created lazily at the first prompt, so a cancel that lands
+/// before then has no cancel token to fire. `run_turn` checks this at the
+/// send point; taking the latch here keeps it from cancelling a later prompt.
+fn take_latched_cancel(shared: &AcpShared, session_id: &str) -> bool {
+    lock_sessions(&shared.sessions)
+        .get_mut(session_id)
+        .is_some_and(|session| std::mem::take(&mut session.cancel_requested))
 }
 
 /// Run one prompt: resolve the route, ensure the session's engine exists,
@@ -1232,6 +1262,16 @@ where
                 return Err(err);
             }
         };
+        // A cancel that arrived before this prompt could start: the
+        // compaction is not sent, and the prompt answers interrupted.
+        if take_latched_cancel(shared, &session_id) {
+            release_slot(shared);
+            return Ok(PromptOutcome {
+                status: TurnOutcomeStatus::Interrupted,
+                error: None,
+                tokens: 0,
+            });
+        }
         {
             let mut sessions = lock_sessions(&shared.sessions);
             if let Some(session) = sessions.get_mut(&session_id)
@@ -1281,6 +1321,17 @@ where
                 return Err(err);
             }
         };
+        // A cancel that arrived before this turn could start (no engine yet,
+        // or before the engine's turn-start token reset): the turn is not
+        // sent.
+        if take_latched_cancel(shared, &session_id) {
+            release_slot(shared);
+            return Ok(PromptOutcome {
+                status: TurnOutcomeStatus::Interrupted,
+                error: None,
+                tokens: 0,
+            });
+        }
         if let Err(err) = engine
             .send(Op::SendMessage {
                 content: prompt,
@@ -1823,6 +1874,11 @@ async fn pump_events<W>(
                 let mut sessions = lock_sessions(&shared.sessions);
                 if let Some(session) = sessions.get_mut(&session_id) {
                     session.prompt_turn_live = !synthesized && session.pending_prompt.is_some();
+                    if !synthesized {
+                        // The turn started: a latch set from here on belongs
+                        // to a later prompt, not to this one.
+                        session.cancel_requested = false;
+                    }
                 }
             }
             Event::TurnComplete {
@@ -1878,6 +1934,9 @@ async fn pump_events<W>(
                         let mut sessions = lock_sessions(&shared.sessions);
                         if let Some(session) = sessions.get_mut(&session_id) {
                             session.compact_prompt_live = false;
+                            // A cancel latched while the compaction ran belongs
+                            // to this prompt; no TurnStarted will clear it.
+                            session.cancel_requested = false;
                         }
                     }
                     let _ = pending.send(PromptOutcome {
@@ -1916,6 +1975,9 @@ async fn pump_events<W>(
                         let mut sessions = lock_sessions(&shared.sessions);
                         if let Some(session) = sessions.get_mut(&session_id) {
                             session.compact_prompt_live = false;
+                            // A cancel latched while the compaction ran belongs
+                            // to this prompt; no TurnStarted will clear it.
+                            session.cancel_requested = false;
                         }
                     }
                     let _ = pending.send(PromptOutcome {
@@ -2752,6 +2814,7 @@ mod tests {
                 pending_prompt: None,
                 prompt_turn_live: false,
                 compact_prompt_live: false,
+                cancel_requested: false,
                 prompt_generation: 0,
                 approved_keys: HashSet::new(),
             },
@@ -3993,15 +4056,20 @@ mod tests {
         });
 
         // Read the request the server wrote, answer it as the client would.
-        let request = loop {
-            let lines = take_lines(&writer).await;
-            if let Some(line) = lines.into_iter().find(|line| {
-                line.get("method").and_then(Value::as_str) == Some("session/request_permission")
-            }) {
-                break line;
+        // Bounded: a request that never reaches the wire must fail, not hang.
+        let request = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            loop {
+                let lines = take_lines(&writer).await;
+                if let Some(line) = lines.into_iter().find(|line| {
+                    line.get("method").and_then(Value::as_str) == Some("session/request_permission")
+                }) {
+                    break line;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
             }
-            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
-        };
+        })
+        .await
+        .expect("the permission request must reach the wire");
         assert_eq!(request["params"]["sessionId"], "sess-1");
         assert_eq!(request["params"]["toolCall"], tool_call);
         assert!(
@@ -4036,16 +4104,19 @@ mod tests {
     /// Drive the pump with hand-made events over a mock engine and report
     /// whether the reserved slot resolved (and with what status).
     async fn pump_scenario(events: Vec<Event>) -> Option<PromptOutcome> {
-        pump_scenario_with_slot_after(events, 0).await
+        pump_scenario_with_slot_after(events, 0).await.0
     }
 
     /// Same, but the prompt slot is reserved only after the pump has
     /// consumed the first `split` events (modeling a prompt arriving mid-
     /// turn: the running turn's `TurnStarted` precedes the reservation).
+    /// Also hands back the writer the pump streamed into: every
+    /// notification is written before the `TurnComplete` that resolves the
+    /// slot, so the writer is complete once the outcome is in.
     async fn pump_scenario_with_slot_after(
         events: Vec<Event>,
         split: usize,
-    ) -> Option<PromptOutcome> {
+    ) -> (Option<PromptOutcome>, SharedWriter<Vec<u8>>) {
         let (tmp, store) = temp_store();
         let mut server = server_over(store);
         let cwd = tmp.path().join("proj");
@@ -4068,11 +4139,12 @@ mod tests {
             install_slot(&mut slot_tx);
         }
 
+        let writer = sink();
         let pump = tokio::spawn(pump_events(
             mock.handle.clone(),
             server.shared.clone(),
             "acp-t74".to_string(),
-            sink(),
+            writer.clone(),
         ));
         for (index, event) in events.into_iter().enumerate() {
             if index == split && split != 0 {
@@ -4087,9 +4159,12 @@ mod tests {
         // Give the pump a beat to (wrongly) resolve the slot, if it would.
         let settled = tokio::time::timeout(std::time::Duration::from_millis(150), slot_rx).await;
         pump.abort();
-        settled
-            .map(|resolved| resolved.expect("slot channel open"))
-            .ok()
+        (
+            settled
+                .map(|resolved| resolved.expect("slot channel open"))
+                .ok(),
+            writer,
+        )
     }
 
     fn completed_turn() -> Event {
@@ -4158,7 +4233,7 @@ mod tests {
                 synthesized: false,
             },
         ];
-        let outcome = pump_scenario_with_slot_after(events, 1).await;
+        let outcome = pump_scenario_with_slot_after(events, 1).await.0;
         assert!(
             outcome.is_none(),
             "a turn that started before the prompt is not the prompt's turn"
@@ -4396,6 +4471,67 @@ mod tests {
         );
     }
 
+    /// `session/cancel` that arrives before the prompt's turn can start —
+    /// the engine is created lazily at the first prompt — used to be a
+    /// no-op answered with success, and the cancelled turn ran to the end.
+    #[tokio::test]
+    async fn a_cancel_before_the_turn_starts_is_honoured_at_the_send_point() {
+        let (tmp, store) = temp_store();
+        let mut server = server_over(store);
+        open_session(&mut server, "acp-early", &tmp.path().join("proj"));
+        let mut mock = crate::core::engine::mock_engine_handle();
+        let (_tx, rx) = oneshot::channel::<PromptOutcome>();
+        let generation = {
+            let mut sessions = lock_sessions(&server.shared.sessions);
+            let session = sessions.get_mut("acp-early").expect("session");
+            session.engine = Some(mock.handle.clone());
+            session.pending_prompt = Some(oneshot::channel().0);
+            session.prompt_generation += 1;
+            session.prompt_generation
+        };
+
+        server.cancel_session("acp-early");
+
+        // Without the latch the turn was sent and ran to completion: bound
+        // the wait, so that shape fails instead of hanging for the deadline.
+        let outcome = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            run_turn(
+                TurnRequest {
+                    config: Config::default(),
+                    settings: Settings::default(),
+                    model: "test-model".to_string(),
+                    store: server.store.clone(),
+                    session_id: "acp-early".to_string(),
+                    prompt: "hello".to_string(),
+                    images: Vec::new(),
+                    mode: AppMode::Agent,
+                    generation,
+                },
+                rx,
+                &server.shared,
+                sink(),
+            ),
+        )
+        .await
+        .expect("the cancelled prompt resolves without running the turn")
+        .expect("the cancelled prompt resolves");
+        assert_eq!(outcome.status, TurnOutcomeStatus::Interrupted);
+        assert!(
+            matches!(
+                mock.rx_op.try_recv(),
+                Err(tokio::sync::mpsc::error::TryRecvError::Empty)
+            ),
+            "the cancelled turn must not reach the engine"
+        );
+        assert!(
+            lock_sessions(&server.shared.sessions)["acp-early"]
+                .pending_prompt
+                .is_none(),
+            "the slot is released"
+        );
+    }
+
     /// A prompt against a session that is not live fails loud (and frees its
     /// slot) instead of hanging on the completion channel.
     #[tokio::test]
@@ -4497,39 +4633,84 @@ mod tests {
     /// outcomes (ok, failed) reach the completion status.
     #[tokio::test]
     async fn pump_streams_tool_call_lifecycle_updates() {
-        let outcome = pump_scenario(vec![
-            Event::ToolCallStarted {
-                id: "c1".to_string(),
-                name: "read_file".to_string(),
-                input: json!({ "path": "a.rs" }),
-            },
-            Event::ToolCallProgress {
-                id: "c1".to_string(),
-                output: "halfway".to_string(),
-            },
-            Event::ToolCallComplete {
-                id: "c1".to_string(),
-                name: "read_file".to_string(),
-                result: Ok(codesmith_tools::ToolResult::success("body")),
-            },
-            Event::ToolCallComplete {
-                id: "c2".to_string(),
-                name: "exec_shell".to_string(),
-                result: Err(codesmith_tools::ToolError::execution_failed(
-                    "exit 1".to_string(),
-                )),
-            },
-            Event::TurnStarted {
-                turn_id: "t".to_string(),
-                synthesized: false,
-            },
-            completed_turn(),
-        ])
+        let (outcome, writer) = pump_scenario_with_slot_after(
+            vec![
+                Event::ToolCallStarted {
+                    id: "c1".to_string(),
+                    name: "read_file".to_string(),
+                    input: json!({ "path": "a.rs" }),
+                },
+                Event::ToolCallProgress {
+                    id: "c1".to_string(),
+                    output: "halfway".to_string(),
+                },
+                Event::ToolCallComplete {
+                    id: "c1".to_string(),
+                    name: "read_file".to_string(),
+                    result: Ok(codesmith_tools::ToolResult::success("body")),
+                },
+                Event::ToolCallComplete {
+                    id: "c2".to_string(),
+                    name: "exec_shell".to_string(),
+                    result: Err(codesmith_tools::ToolError::execution_failed(
+                        "exit 1".to_string(),
+                    )),
+                },
+                // A tool that ran and reported a failure: the third outcome.
+                Event::ToolCallComplete {
+                    id: "c3".to_string(),
+                    name: "read_file".to_string(),
+                    result: Ok(codesmith_tools::ToolResult::error("enoent")),
+                },
+                Event::TurnStarted {
+                    turn_id: "t".to_string(),
+                    synthesized: false,
+                },
+                completed_turn(),
+            ],
+            0,
+        )
         .await;
         assert_eq!(
             outcome.expect("the turn completes the prompt").status,
             TurnOutcomeStatus::Completed
         );
+
+        // What the client saw, in order: (update, call, status, text block).
+        // The writer is complete here: every notification precedes the
+        // `TurnComplete` that resolved the outcome above.
+        let lines = take_lines(&writer).await;
+        assert!(
+            lines.iter().all(|line| {
+                line["method"] == "session/update" && line["params"]["sessionId"] == "acp-t74"
+            }),
+            "tool calls go out as this session's updates: {lines:?}"
+        );
+        let mut shapes = Vec::new();
+        for line in &lines {
+            let update = &line["params"]["update"];
+            shapes.push((
+                update["sessionUpdate"].as_str().unwrap(),
+                update["toolCallId"].as_str().unwrap(),
+                update["status"].as_str().unwrap(),
+                update
+                    .pointer("/content/0/content/text")
+                    .and_then(Value::as_str),
+            ));
+        }
+        // The failed call's text is the error's own rendering, unchanged.
+        let failed = codesmith_tools::ToolError::execution_failed("exit 1").to_string();
+        assert_eq!(
+            shapes,
+            [
+                ("tool_call", "c1", "in_progress", None),
+                ("tool_call_update", "c1", "in_progress", Some("halfway")),
+                ("tool_call_update", "c1", "completed", Some("body")),
+                ("tool_call_update", "c2", "failed", Some(failed.as_str())),
+                ("tool_call_update", "c3", "failed", Some("enoent")),
+            ]
+        );
+        assert_eq!(lines[0]["params"]["update"]["kind"], "read");
     }
 
     /// The live pump names reasoning `agent_thought_chunk` (the ACP update) and
@@ -4631,14 +4812,21 @@ mod tests {
         let mut server = server_over(FileSessionStore::new(tmp.path().join("s")).unwrap());
         open_session(&mut server, "acp-gates", tmp.path());
         let mut mock = crate::core::engine::mock_engine_handle();
+        // The mock leaves no receiver on the engine's user-input channel; a
+        // live one is what makes the ask-user refusal observable.
+        let (tx_user_input, mut rx_user_input) = tokio::sync::mpsc::channel(32);
+        let handle = crate::core::engine::EngineHandle {
+            tx_user_input,
+            ..mock.handle.clone()
+        };
         {
             let mut sessions = lock_sessions(&server.shared.sessions);
-            sessions.get_mut("acp-gates").expect("session").engine = Some(mock.handle.clone());
+            sessions.get_mut("acp-gates").expect("session").engine = Some(handle.clone());
         }
         let shared = server.shared.clone();
         let writer = sink();
         let pump = tokio::spawn(pump_events(
-            mock.handle.clone(),
+            handle,
             shared.clone(),
             "acp-gates".to_string(),
             writer.clone(),
@@ -4702,8 +4890,10 @@ mod tests {
                 .any(|line| line["method"] == "elicitation/create"),
             "no elicitation without the client capability"
         );
-        pump.abort();
 
+        // Both tool gates were denied through the engine's approval channel,
+        // and the ask-user prompt was cancelled on the user-input channel:
+        // with no protocol shape to ask it, the turn must not wait on it.
         let mut denials = 0;
         while let Ok(Some(event)) = tokio::time::timeout(
             std::time::Duration::from_millis(50),
@@ -4716,6 +4906,16 @@ mod tests {
             }
         }
         assert_eq!(denials, 2, "path access and elevation must both be denied");
+        let decision =
+            tokio::time::timeout(std::time::Duration::from_secs(5), rx_user_input.recv())
+                .await
+                .expect("the pump must refuse the ask-user prompt")
+                .expect("a user-input decision arrived");
+        let crate::core::engine::UserInputDecision::Cancelled { id } = decision else {
+            panic!("the ask-user prompt is refused by cancelling it, got {decision:?}");
+        };
+        assert_eq!(id, "u1", "the refusal names the prompt that was asked");
+        pump.abort();
     }
 
     /// Allowing a path call approves it; allowing an elevated retry sends the
@@ -4849,9 +5049,19 @@ mod tests {
             pending_prompt: None,
             prompt_turn_live: false,
             compact_prompt_live: false,
+            cancel_requested: false,
             prompt_generation: 0,
             approved_keys: HashSet::new(),
         }
+    }
+
+    /// The next op the mock engine receives. `release` sends its shutdown
+    /// from a detached task, so the op lands a moment after the call.
+    async fn next_op(mock: &mut crate::core::engine::MockEngineHandle) -> Op {
+        tokio::time::timeout(std::time::Duration::from_millis(500), mock.rx_op.recv())
+            .await
+            .expect("the engine must receive an op")
+            .expect("op channel open")
     }
 
     /// Beyond `MAX_ACP_SESSIONS` the oldest tracked session is evicted
@@ -4862,11 +5072,14 @@ mod tests {
         for index in 0..MAX_ACP_SESSIONS {
             sessions.insert(format!("s{index}"), session_entry());
         }
-        // The oldest entry is identifiable by its creation stamp.
+        // The oldest entry is identifiable by its creation stamp, and owns
+        // a live engine so the release is observable.
+        let mut oldest_engine = crate::core::engine::mock_engine_handle();
         sessions.insert(
             "oldest".to_string(),
             AcpSession {
                 created_at: Instant::now() - std::time::Duration::from_secs(600),
+                engine: Some(oldest_engine.handle.clone()),
                 ..session_entry()
             },
         );
@@ -4874,6 +5087,8 @@ mod tests {
         evict_oldest_if_full(&mut sessions);
         assert_eq!(sessions.len(), MAX_ACP_SESSIONS);
         assert!(!sessions.contains_key("oldest"), "the oldest entry goes");
+        // ...and it was released, not just forgotten: its engine is shut down.
+        assert!(matches!(next_op(&mut oldest_engine).await, Op::Shutdown));
 
         // Below the cap nothing is evicted.
         let mut small = HashMap::new();
@@ -4887,7 +5102,8 @@ mod tests {
     #[tokio::test]
     async fn release_shuts_the_engine_down_and_aborts_the_pump() {
         let mut mock = crate::core::engine::mock_engine_handle();
-        let pump = tokio::spawn(async {});
+        // A pump that never ends on its own: only the abort can finish it.
+        let pump = tokio::spawn(std::future::pending::<()>());
         let session = AcpSession {
             pump_task: Some(pump.abort_handle()),
             engine: Some(mock.handle.clone()),
@@ -4896,17 +5112,15 @@ mod tests {
 
         release(session);
 
-        let shutdown = tokio::time::timeout(std::time::Duration::from_millis(500), async {
-            loop {
-                if let Ok(op) = mock.rx_op.try_recv() {
-                    return op;
-                }
-                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
-            }
-        })
-        .await
-        .expect("the engine must receive a shutdown op");
-        assert!(matches!(shutdown, Op::Shutdown));
+        let aborted = tokio::time::timeout(std::time::Duration::from_millis(500), pump)
+            .await
+            .expect("release must abort the pump: a pending task never ends by itself");
+        assert!(
+            aborted
+                .expect_err("an aborted pump does not complete")
+                .is_cancelled()
+        );
+        assert!(matches!(next_op(&mut mock).await, Op::Shutdown));
     }
 
     /// A store whose sessions directory is unusable surfaces as an internal

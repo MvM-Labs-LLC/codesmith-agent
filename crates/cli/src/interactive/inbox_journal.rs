@@ -2,23 +2,25 @@
 //! queue (round-7 TODO-48).
 //!
 //! [`super::state::ReplState::queued_messages`] is in-memory only: text typed
-//! while a turn runs is steered into the turn as tool calls finish and the
-//! leftovers are sent as the next turn, but nothing about the queue survives
-//! a crash — the REPL's persistence points (turn-start checkpoint,
-//! turn-boundary autosave) both fire outside the window in which queued text
-//! exists. The journal is an append-only `<sessions>/<id>.inbox.jsonl`
-//! written the moment text is queued and rewritten to mirror the queue after
-//! every successful turn-boundary persist, so at every crash point it holds
-//! exactly what the queue held as of the last session persist — the same
-//! recovery contract as the transcript itself.
+//! while a turn runs is steered into the turn as tool calls finish, and what
+//! is left when the turn ends waits at the prompt (the user takes it back
+//! with `Up` or submits again, which sends it first) — but nothing about the
+//! queue survives a crash on its own: the REPL's persistence points
+//! (turn-start checkpoint, turn-boundary autosave) both fire outside the
+//! window in which queued text exists. The journal is an append-only
+//! `<sessions>/<id>.inbox.jsonl` written the moment text is queued and
+//! rewritten to mirror the queue after every successful turn-boundary
+//! persist, so at every crash point it holds exactly what the queue held as
+//! of the last session persist — the same recovery contract as the transcript
+//! itself.
 //!
 //! Delivery semantics: an entry survives until the turn that consumed it
-//! (steered mid-turn, or sent as the next turn's seed) is durably persisted.
-//! A crash mid-turn therefore resurrects the entry as the next turn's user
-//! message — a deliberate steer→next-turn downgrade, not a loss; the turn it
-//! was steered into is itself lost to the crash. Text taken back into the
-//! composer (Up on an empty prompt, the take-back key) and never resent is
-//! resurrected the same way, up to the last persist.
+//! (steered mid-turn, or sent ahead of a later submission) is durably
+//! persisted. A crash mid-turn therefore resurrects the entry as the next
+//! turn's user message — a deliberate steer→next-turn downgrade, not a loss;
+//! the turn it was steered into is itself lost to the crash. Text taken back
+//! into the composer (Up on an empty prompt, the take-back key) and never
+//! resent is resurrected the same way, up to the last persist.
 //!
 //! Known limitations: text only (the mid-turn composer attaches no images);
 //! corrupt lines are skipped with a loud count, never silently; a rewrite
@@ -27,6 +29,14 @@
 //! startup — entries from never-persisted sessions are offered into the
 //! fresh queue first (24h age gate, mirroring the crash-recovery
 //! checkpoint), older orphans are deleted.
+//!
+//! Known boundary: the prompt-time wait covers only messages a turn of this
+//! process left behind. What the queue holds when the REPL starts — a
+//! resumed session's undelivered entries ([`adopt_for_resume`]) and the
+//! orphans harvested below — is still sent before the first prompt, as it
+//! always was. `interactive::run_repl` owns that decision (its
+//! `head_is_recovered`); a later `/resume` restores its entries behind
+//! whatever is already waiting, and they wait like the rest.
 
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
@@ -203,7 +213,7 @@ impl InboxJournal {
 /// Returns whether the entry is durably journaled — callers that delete
 /// another durable copy (the orphan sweep) must only do so when this is
 /// true for every entry.
-pub(crate) fn journal_enqueue(state: &mut super::state::ReplState, text: &str) -> bool {
+pub(crate) async fn journal_enqueue(state: &mut super::state::ReplState, text: &str) -> bool {
     let id = state
         .current_session_id
         .get_or_insert_with(|| uuid::Uuid::new_v4().to_string())
@@ -211,7 +221,14 @@ pub(crate) fn journal_enqueue(state: &mut super::state::ReplState, text: &str) -
     let Some(journal) = default_journal(&id) else {
         return false;
     };
-    if let Err(err) = journal.append(text) {
+    // The append is a write + fsync (and a directory fsync on first
+    // creation). On the runtime it held the event loop — key taps, the
+    // status ticker and Ctrl+C — for as long as the disk took: a visible
+    // stall per queued message on a network-backed home directory.
+    let text = text.to_string();
+    let appended = tokio::task::spawn_blocking(move || journal.append(&text)).await;
+    let appended = appended.unwrap_or_else(|err| Err(std::io::Error::other(err)));
+    if let Err(err) = appended {
         println!(
             "{}",
             format!("warning: could not persist the queued message to the inbox journal: {err}")
@@ -225,23 +242,21 @@ pub(crate) fn journal_enqueue(state: &mut super::state::ReplState, text: &str) -
 /// Mirror the live queue into the journal after a successful session
 /// persist: entries the finished turn consumed are now durable in the
 /// session file, so only what is still queued keeps its journal line.
-pub(crate) fn mirror_after_persist(state: &super::state::ReplState, sessions_dir: &Path) {
-    let Some(id) = state.current_session_id.as_deref() else {
+pub(crate) async fn mirror_after_persist(
+    session_id: Option<&str>,
+    queued: Vec<String>,
+    sessions_dir: &Path,
+) {
+    let Some(journal) = session_id.and_then(|id| InboxJournal::for_session(sessions_dir, id))
+    else {
         return;
     };
-    let Some(journal) = InboxJournal::for_session(sessions_dir, id) else {
-        return;
-    };
-    if !journal.exists() && state.queued_messages.is_empty() {
-        return;
-    }
-    // An unreadable journal survives untouched: rewriting it (or removing
-    // it for an empty queue) would destroy the user's only copy for manual
-    // recovery.
-    if journal.load().unreadable {
-        return;
-    }
-    if let Err(err) = journal.rewrite(&state.queued_messages) {
+    // The load and the rewrite (temp file + fsync + rename) run on the
+    // blocking pool: on the runtime they held the event loop at every turn
+    // boundary.
+    let outcome = tokio::task::spawn_blocking(move || mirror(&journal, &queued)).await;
+    let outcome = outcome.unwrap_or_else(|err| Err(std::io::Error::other(err)));
+    if let Err(err) = outcome {
         println!(
             "{}",
             format!("warning: could not update the inbox journal: {err}").yellow()
@@ -249,9 +264,22 @@ pub(crate) fn mirror_after_persist(state: &super::state::ReplState, sessions_dir
     }
 }
 
+fn mirror(journal: &InboxJournal, queued: &[String]) -> io::Result<()> {
+    if !journal.exists() && queued.is_empty() {
+        return Ok(());
+    }
+    // An unreadable journal survives untouched: rewriting it (or removing
+    // it for an empty queue) would destroy the user's only copy for manual
+    // recovery.
+    if journal.load().unreadable {
+        return Ok(());
+    }
+    journal.rewrite(queued)
+}
+
 /// Seed the queue from a resumed session's journal. Returns the number of
 /// restored entries.
-pub(crate) fn adopt_for_resume(
+pub(crate) async fn adopt_for_resume(
     state: &mut super::state::ReplState,
     sessions_dir: &Path,
     session_id: &str,
@@ -259,7 +287,24 @@ pub(crate) fn adopt_for_resume(
     let Some(journal) = InboxJournal::for_session(sessions_dir, session_id) else {
         return 0;
     };
-    let contents = journal.load();
+    // The read runs on the blocking pool: a resume read the whole journal
+    // inline on the runtime.
+    let contents = tokio::task::spawn_blocking(move || journal.load()).await;
+    let contents = contents.unwrap_or_else(|err| {
+        println!(
+            "{}",
+            format!(
+                "warning: could not read the inbox journal for session {}: {err}",
+                codesmith_session::store::truncate_id(session_id)
+            )
+            .yellow()
+        );
+        JournalContents {
+            entries: Vec::new(),
+            corrupt: 0,
+            unreadable: true,
+        }
+    });
     if contents.corrupt > 0 {
         println!(
             "{}",
@@ -273,7 +318,10 @@ pub(crate) fn adopt_for_resume(
     }
     let count = contents.entries.len();
     if count > 0 {
-        state.queued_messages = contents.entries;
+        // Append, never replace: the prompt may already be holding a
+        // leftover of the last turn (it waits there now), and overwriting
+        // the queue dropped text the user typed and never saw answered.
+        state.queued_messages.extend(contents.entries);
     }
     count
 }
@@ -435,7 +483,9 @@ pub(crate) fn sweep_orphans(sessions_dir: &Path) -> Vec<OrphanHarvest> {
 /// Startup sweep at the default location: harvest recent orphan entries into
 /// the live session's queue, re-journaled under the current id so they keep
 /// the same crash-durability contract. Returns the harvested count.
-pub(crate) fn harvest_orphans_at_default_location(state: &mut super::state::ReplState) -> usize {
+pub(crate) async fn harvest_orphans_at_default_location(
+    state: &mut super::state::ReplState,
+) -> usize {
     let manager = match codesmith_session::store::FileSessionStore::default_location() {
         Ok(manager) => manager,
         Err(err) => {
@@ -447,7 +497,12 @@ pub(crate) fn harvest_orphans_at_default_location(state: &mut super::state::Repl
             return 0;
         }
     };
-    let harvested = sweep_orphans(manager.sessions_dir());
+    // The sweep lists the sessions directory and reads every orphan journal:
+    // on the blocking pool. Each harvested entry is then re-journaled
+    // through `journal_enqueue`, which offloads its own fsync.
+    let sessions_dir = manager.sessions_dir().to_path_buf();
+    let swept = tokio::task::spawn_blocking(move || sweep_orphans(&sessions_dir)).await;
+    let harvested = swept.unwrap_or_default();
     let count = harvested
         .iter()
         .map(|orphan| orphan.entries.len())
@@ -455,7 +510,7 @@ pub(crate) fn harvest_orphans_at_default_location(state: &mut super::state::Repl
     for orphan in harvested {
         let mut all_durable = true;
         for text in orphan.entries {
-            if !journal_enqueue(state, &text) {
+            if !journal_enqueue(state, &text).await {
                 all_durable = false;
             }
             state.queued_messages.push(text);
@@ -463,7 +518,7 @@ pub(crate) fn harvest_orphans_at_default_location(state: &mut super::state::Repl
         // The orphan file is the sole durable copy until every entry is
         // re-journaled under the current id ("duplicates, never loss") —
         // a partial failure keeps it for the next sweep to retry.
-        if all_durable && let Err(err) = std::fs::remove_file(&orphan.path) {
+        if all_durable && let Err(err) = tokio::fs::remove_file(&orphan.path).await {
             tracing::warn!(target: "codesmith::inbox", %err, "orphan inbox journal cleanup failed");
         }
     }

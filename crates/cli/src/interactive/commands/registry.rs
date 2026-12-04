@@ -947,7 +947,7 @@ impl Command {
             args: &[],
             aliases: &[],
             group: Group::Session,
-            help: "write or update AGENTS.md for this workspace",
+            help: "write AGENTS.md for this workspace when it is missing",
         },
         CommandInfo {
             command: Command::Hooks,
@@ -1149,7 +1149,7 @@ impl Command {
             args: &[],
             aliases: &["queued"],
             group: Group::Context,
-            help: "messages queued while a turn was running (Up takes them back)",
+            help: "messages left over from the last turn (Up takes them back)",
         },
         CommandInfo {
             command: Command::Stash,

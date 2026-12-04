@@ -36,7 +36,7 @@ impl ToolSpec for RetrieveToolResultTool {
     }
 
     fn description(&self) -> &'static str {
-        "Retrieve a previously spilled large tool result. Accepts a tool_call_id (`call_abc123`), artifact id (`art_call_abc123`), SHA reference (`sha:<64-hex>` or bare 64-hex from `<TOOL_RESULT_REF>`), relative filename (`call_abc123.txt`, `artifacts/art_call_abc123.txt`), or absolute path under ~/.codesmith. Modes: summary, head, tail, lines, query."
+        "Retrieve a previously spilled large tool result. Accepts a tool_call_id (`call_abc123`), artifact id (`art_call_abc123`), SHA reference (`sha:<64-hex>`), relative filename (`call_abc123.txt`, `artifacts/art_call_abc123.txt`), or absolute path under ~/.codesmith. Modes: summary, head, tail, lines, query."
     }
 
     fn input_schema(&self) -> Value {
@@ -112,10 +112,19 @@ impl ToolSpec for RetrieveToolResultTool {
             1,
             HARD_MAX_BYTES,
         );
-        let path = resolve_spillover_reference(reference, &context.state_namespace)?;
-        let content = fs::read_to_string(&path).map_err(|err| {
-            ToolError::execution_failed(format!("failed to read {}: {err}", path.display()))
-        })?;
+        // A spilled file can be tens of megabytes: resolve and read it on
+        // the blocking pool, off the runtime thread.
+        let owned_reference = reference.to_string();
+        let namespace = context.state_namespace.clone();
+        let (path, content) = tokio::task::spawn_blocking(move || {
+            let path = resolve_spillover_reference(&owned_reference, &namespace)?;
+            let content = fs::read_to_string(&path).map_err(|err| {
+                ToolError::execution_failed(format!("failed to read {}: {err}", path.display()))
+            })?;
+            Ok::<_, ToolError>((path, content))
+        })
+        .await
+        .map_err(|err| ToolError::execution_failed(format!("retrieval task failed: {err}")))??;
 
         let lines: Vec<&str> = content.lines().collect();
         let payload = match mode.as_str() {
@@ -347,10 +356,8 @@ fn not_found(
          Accepted ref forms: \
          (a) `<tool_call_id>` for legacy spillover, \
          (b) `art_<tool_call_id>` for session artifacts, \
-         (c) `sha:<64-hex>` or bare 64-hex from a <TOOL_RESULT_REF> block, \
+         (c) `sha:<64-hex>` or bare 64-hex, \
          (d) `artifacts/art_<id>.txt` or `<id>.txt` relative paths. \
-         If the source was a `<TOOL_RESULT_REF sha=\"...\" />` block, copy the \
-         sha value and pass it as `ref=sha:<value>`. \
          If the source was an [artifact ...] block, pass the `id:` field \
          (the `art_<id>` form) directly.",
         legacy = legacy_root.display(),
@@ -938,6 +945,21 @@ mod tests {
         let result =
             runtime.block_on(RetrieveToolResultTool.execute(json!({"ref": "art_evil"}), &ctx));
         let err = result.expect_err("symlink artifact must not resolve");
+        assert!(
+            err.to_string().contains("not found"),
+            "expected `not found`, got: {err}"
+        );
+
+        // The target above lies outside every allowed root, so containment
+        // alone refuses it. A link to a file INSIDE an allowed root is what
+        // only the leaf-symlink rejection stops: without it the link resolves
+        // through the legacy-root containment check.
+        let in_root = codesmith_session::spillover::write_spillover("call-ok", "in-root").unwrap();
+        std::os::unix::fs::symlink(&in_root, art_dir.join("art_link.txt")).unwrap();
+        let result =
+            runtime.block_on(RetrieveToolResultTool.execute(json!({"ref": "art_link"}), &ctx));
+        let err = result
+            .expect_err("a leaf symlink must not resolve, even to a file inside an allowed root");
         assert!(
             err.to_string().contains("not found"),
             "expected `not found`, got: {err}"

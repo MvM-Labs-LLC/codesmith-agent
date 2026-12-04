@@ -51,6 +51,10 @@ pub use codesmith_agent_runtime::engine::{
 pub use codesmith_agent_runtime::engine::{
     // context
     COMPACTION_SUMMARY_MARKER,
+    // capacity_flow — the Gate A probe the engine tests drive the
+    // error-escalation checkpoint through (executor-internal; see AR's
+    // engine/mod.rs)
+    CapacityGateProbe,
     // streaming
     FAKE_WRAPPER_NOTICE,
     // The concurrent-batch width the classifier enforces.
@@ -60,7 +64,6 @@ pub use codesmith_agent_runtime::engine::{
     TOOL_CALL_START_MARKERS,
     TURN_MAX_OUTPUT_TOKENS,
     // dispatch
-    ToolExecOutcome,
     ToolExecutionBatch,
     ToolExecutionPlan,
     active_tools_for_step,
@@ -239,15 +242,6 @@ pub struct EngineHost {
     pub bg_registry_api: Arc<dyn BgRegistryApi>,
     /// Sub-agent process manager.
     pub subagent_manager: SharedSubAgentManager,
-    /// Session-scoped workshop variable store (#548). `None` when no
-    /// `[workshop]` config is present.
-    pub workshop_vars: Option<
-        std::sync::Arc<
-            tokio::sync::Mutex<
-                codesmith_agent_runtime::tools::large_output_router::WorkshopVariables,
-            >,
-        >,
-    >,
     /// Resolved `[utility_model]` handle for background assists (workshop
     /// synthesis, auto-route classification, seams). `None` when unconfigured
     /// or when a dedicated client could not be built — assists then use the
@@ -315,7 +309,6 @@ impl std::fmt::Debug for EngineHost {
             .field("subagent_manager", &self.subagent_manager)
             .field("subagent_api", &true)
             .field("bg_registry_api", &true)
-            .field("workshop_vars", &self.workshop_vars)
             .field("utility_llm", &self.utility_llm)
             .field("sandbox_backend", &self.sandbox_backend)
             .field("extension_runner", &self.extension_runner)
@@ -361,7 +354,6 @@ impl Default for EngineHost {
                 subagent_manager: Arc::clone(&subagent_manager),
             }),
             subagent_manager,
-            workshop_vars: None,
             utility_llm: None,
             main_llm: None,
             sandbox_backend: None,
@@ -408,19 +400,67 @@ fn plugin_tools_dir(tools_config: Option<&crate::config::ToolsConfig>) -> PathBu
     default_plugin_tools_dir()
 }
 
-/// Register plugin tools from the user's tools directory and apply any
-/// config.toml overrides. Returns every name this call wrote to the
-/// registry — auto-discovered plugins plus explicit config overrides
-/// (which may replace a builtin under the same name; a shadowing
-/// auto-discovered script is refused inside `load_plugins`). The written
-/// set — not a before/after name diff — is what the caller needs to
-/// mirror the registry's later-registration-replaces rule.
+/// Discover the plugin tools in `plugin_dir`. Most installations have no
+/// plugin directory: that case is a quiet no-op.
+fn discover_plugin_tools(
+    plugin_dir: &std::path::Path,
+) -> Vec<std::sync::Arc<dyn crate::tools::spec::ToolSpec>> {
+    if !plugin_dir.exists() {
+        tracing::debug!(
+            "Plugin directory {} does not exist, skipping",
+            plugin_dir.display()
+        );
+        return Vec::new();
+    }
+    crate::tools::plugin::load_plugin_tools(plugin_dir)
+}
+
+#[cfg(test)]
 fn configure_plugin_tools(
     tool_registry: &mut crate::tools::ToolRegistry,
     tools_config: Option<&crate::config::ToolsConfig>,
 ) -> std::collections::HashSet<String> {
     let plugin_dir = plugin_tools_dir(tools_config);
-    let mut written = tool_registry.load_plugins(&plugin_dir);
+    let plugins = discover_plugin_tools(&plugin_dir);
+    apply_plugin_tools(tool_registry, plugin_dir, plugins, tools_config)
+}
+
+/// Register plugin tools from the user's tools directory and apply any
+/// config.toml overrides. Returns every name this call wrote to the
+/// registry — auto-discovered plugins plus explicit config overrides
+/// (which may replace a builtin under the same name; a shadowing
+/// auto-discovered script is refused inside `register_plugins`). The written
+/// set — not a before/after name diff — is what the caller needs to
+/// mirror the registry's later-registration-replaces rule.
+///
+/// Every turn rescans the plugin directory (a `read_dir` plus a small read
+/// per script), so the scan runs on the blocking pool, not the runtime thread.
+async fn configure_plugin_tools_off_thread(
+    tool_registry: &mut crate::tools::ToolRegistry,
+    tools_config: Option<&crate::config::ToolsConfig>,
+) -> std::collections::HashSet<String> {
+    let plugin_dir = plugin_tools_dir(tools_config);
+    let scan_dir = plugin_dir.clone();
+    let plugins = tokio::task::spawn_blocking(move || discover_plugin_tools(&scan_dir))
+        .await
+        .unwrap_or_default();
+    apply_plugin_tools(tool_registry, plugin_dir, plugins, tools_config)
+}
+
+fn apply_plugin_tools(
+    tool_registry: &mut crate::tools::ToolRegistry,
+    plugin_dir: std::path::PathBuf,
+    plugins: Vec<std::sync::Arc<dyn crate::tools::spec::ToolSpec>>,
+    tools_config: Option<&crate::config::ToolsConfig>,
+) -> std::collections::HashSet<String> {
+    let mut written = tool_registry.register_plugins(plugins);
+    if !written.is_empty() {
+        tracing::info!(
+            "Loaded {} plugin tool(s) from {}",
+            written.len(),
+            plugin_dir.display()
+        );
+    }
     if let Some(tools_config) = tools_config
         && let Some(ref overrides) = tools_config.overrides
     {
@@ -616,6 +656,17 @@ fn retry_wrap(
     ))
 }
 
+/// The utility provider's own key where the host can read it without a
+/// prompt: its configured entry, else its environment variable. A keyring
+/// sentinel or an OAuth credential is not a key the host can hand over.
+fn utility_provider_own_key(api_config: &Config, provider: ApiProvider) -> Option<String> {
+    crate::config::configured_provider_api_key(api_config, provider).or_else(|| {
+        codesmith_config::ProviderKind::parse(provider.as_str())
+            .and_then(crate::provider_env_value)
+            .map(|(_var, value)| value)
+    })
+}
+
 /// Resolve the optional `[utility_model]` into a ready-to-use handle.
 ///
 /// Three outcomes:
@@ -669,9 +720,13 @@ pub(crate) fn resolve_utility_llm(
     } else if crate::config::has_api_key_for(api_config, provider)
         || crate::config::provider_is_self_hosted(provider)
     {
-        // The factory resolves the provider's own env/config key (never the
-        // main provider's) when the config key is empty.
-        String::new()
+        // The utility provider's own key as far as the host can read it
+        // without a prompt (its config entry, else its environment
+        // variable — never the main provider's). An empty key used to go
+        // out here on the assumption that the factories resolve it, and
+        // only the anthropic one did: deepseek / openai / openai-compat
+        // utilities answered every assist with `Bearer `.
+        utility_provider_own_key(api_config, provider).unwrap_or_default()
     } else {
         // Known limitation: a cross-provider utility key that exists only in
         // the credential store still lands here — `has_api_key_for` is
@@ -1713,21 +1768,6 @@ pub fn build_engine(
         None => crate::lsp::LspManager::disabled(),
     });
 
-    // Workshop variable store (#548).
-    let workshop_vars: Option<
-        std::sync::Arc<
-            tokio::sync::Mutex<
-                codesmith_agent_runtime::tools::large_output_router::WorkshopVariables,
-            >,
-        >,
-    > = if config.workshop.is_some() {
-        Some(std::sync::Arc::new(tokio::sync::Mutex::new(
-            codesmith_agent_runtime::tools::large_output_router::WorkshopVariables::default(),
-        )))
-    } else {
-        None
-    };
-
     // External sandbox backend (#516). Config::validate() rejects a
     // misconfigured backend at load, so an error here means the config was
     // never validated (tests, dynamic re-config). Fail construction loudly:
@@ -1808,7 +1848,6 @@ pub fn build_engine(
         store: std::sync::Arc::clone(&host.ticket_store),
         subagent_manager: Arc::clone(&host.subagent_manager),
     }));
-    host.workshop_vars = workshop_vars;
     host.utility_llm = utility_llm;
     host.main_llm = llm_client.clone();
     host.sandbox_backend = sandbox_backend;
@@ -1948,6 +1987,9 @@ impl EngineConstruct for Engine {
 
     fn build_tool_context(&self, mode: AppMode, auto_approve: bool) -> ToolContext {
         let host = self.host_concrete();
+        // Test-only path: the trust file is read inline; the engine's own
+        // dispatch loads it on the blocking pool.
+        let trusted = crate::workspace_trust::WorkspaceTrust::load_for(&self.session.workspace);
         tool_setup::build_tool_context_for(
             host,
             &self.session,
@@ -1956,6 +1998,7 @@ impl EngineConstruct for Engine {
             auto_approve,
             self.cancel_token.clone(),
             &self.runtime_ui,
+            trusted.paths().to_vec(),
         )
     }
 

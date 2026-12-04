@@ -4,7 +4,8 @@
 // would otherwise be noisy until those call sites land.
 #![allow(dead_code)]
 // Audit-write failure must route through `tracing::*`, not raw stderr —
-// see `runtime_log` for the scroll-demon rationale.
+// a raw print interleaves with the REPL transcript, while the CLI's file
+// log (`~/.codesmith/logs/codesmith.log`) records `tracing` events.
 #![deny(clippy::print_stdout)]
 #![deny(clippy::print_stderr)]
 
@@ -403,8 +404,8 @@ impl NetworkAuditor {
         Some(Self::new(home.join("audit.log"), enabled))
     }
 
-    /// Append one line. Best-effort: errors are logged via `eprintln!` but
-    /// never bubble back to the caller.
+    /// Append one line. Best-effort: errors are logged via `tracing::warn!`
+    /// but never bubble back to the caller.
     pub fn record(&self, host: &str, tool: &str, decision_label: &str) {
         if !self.enabled {
             return;

@@ -141,6 +141,9 @@ impl<T: DeserializeOwned + JsonSchema> StructuredOutput<T> {
         )
     }
 
+    /// One request — the module's only model call, kept in its own fn: the
+    /// attempt loop in `run` is a bounded resubmission, not a loop call
+    /// site, so the single-loop guard lists no exception for this file.
     async fn request(&self, messages: Vec<Message>) -> Result<MessageResponse> {
         let request = MessageRequest {
             model: self.client.model().to_string(),

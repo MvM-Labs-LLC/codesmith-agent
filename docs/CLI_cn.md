@@ -52,7 +52,17 @@ prompt 的入口有两个：
   会话会保持打开以便继续对话。
 - `codesmith exec "<prompt>"` —— 非交互的一次性形式。
 
-`codesmith config get|set|unset|list|path` 读取和编辑配置文件本身。
+`--auto`（以及 `approval_policy = "auto"`）自动批准工具调用，但不会关闭沙箱。
+被沙箱拒绝的命令会交回来做一次决定：灾难性命令（`rm -rf /`、fork bomb、
+shell `eval`、管道接 shell）直接拒绝、绝不重跑；其它命令只有在 trust / YOLO
+的显式选择下才会用更宽的沙箱重跑——否则拒绝维持原样，模型读到的就是这次拒绝。
+这道检查是被动的：沙箱**没有**拒绝的危险命令仍会不经审查地运行，因为自动批准下
+shell 工具会跳过自己的危险命令拦截。审批模式见
+[PRESETS.md](PRESETS.md#approval-mode)。
+
+`codesmith config get|set|unset|list|path` 读取和编辑配置文件本身。`set` / `unset`
+只接受 `config list` 列出的键；没有对应处理逻辑的键会被拒绝并提示直接编辑配置文件——
+此前会回答 `set <key>` 并存下一个谁也不读的值。
 `codesmith config dump` 打印当前工作区（可用 `--workspace` 指定其他工作区）
 中会话实际使用的配置——配置文件与选中的档案、环境变量与托管覆盖、工作区
 受信任时的 `.env` 与项目 overlay，最后叠加预设基线——以 TOML 输出，凡是
@@ -75,7 +85,9 @@ mod 侧也可在运行期用 `disable_command(name)` 达到同样效果——两
 
 - **回合运行中也能输入。** `Enter` 排队、`Ctrl+X Ctrl+S` 立即发送、`Esc` 把正在跑的
   shell/子代理转后台或中断回合、`Ctrl+B` 把 shell 转后台、`Ctrl+X Ctrl+K` 停掉全部
-  后台工作。排队消息会在它等待的工具调用结束时交给模型。
+  后台工作。排队消息会在它等待的工具调用结束时交给模型；回合没来得及带走的则留在
+  提示符处的队列里——空提示符按 `Up` 把最新一条取回来编辑，下一次提交会先把其余的
+  发出去，`/queue` 列出它们。
 - **`!command`** 在你的 shell 中执行，并让模型基于其输出作答
   （`respond_to_shell_commands = false` 则只记录、不启动回合）。
 - **`/btw <question>`** 只依据本会话已有对话作答、无工具，且不会把这次问答加进对话
@@ -134,7 +146,11 @@ mod 侧也可在运行期用 `disable_command(name)` 达到同样效果——两
   标记；见 [KEYBINDINGS.md](./KEYBINDINGS.md)）。`/permissions` 展示哪些操作不必询问
   —— 会话授权、持久授权、受信任路径，以及 `[sandbox] auto_allow` 规则 ——
   并写入持久授权存储（`/permissions allow "git status"` 覆盖 `git status -s`
-  而不覆盖 `git push`，用的是审批提示同一套 arity 词典）。`/cd <path>` 把会话移到
+  而不覆盖 `git push`，用的是审批提示同一套 arity 词典）。
+  `/network [list|allow <host>|deny <host>|remove <host>|default
+  <allow|deny|prompt>]` 编辑用户配置（默认 `~/.codesmith/config.toml`）的
+  `[network]` 表；运行中的会话沿用已加载的策略，改动在下次会话启动时生效。
+  `/cd <path>` 把会话移到
   另一个工作目录 —— 只能移进当前工作区子树或已受信任路径，因此移动永远不能成为
   访问未受信任目录树的手段 —— `/add-dir <path>` 则新增那条信任记录（即
   `/trust add` 写入的同一份记录）。`/import [claude|cursor|codex|gemini]` 读取

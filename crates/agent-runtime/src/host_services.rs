@@ -225,11 +225,13 @@ pub trait SeamManagerApi: Send + Sync {
         end_idx: usize,
     ) -> anyhow::Result<String>;
     /// Produce a cycle briefing (`<carry_forward>` block) from existing seams
-    /// and optional structured-state text. Uses the Flash side-channel.
+    /// and optional structured-state text. Uses the Flash side-channel, and
+    /// is held to `max_briefing_tokens` like the main-model briefing.
     async fn produce_flash_briefing(
         &self,
         existing_seams: &[String],
         structured_state: Option<&str>,
+        max_briefing_tokens: usize,
     ) -> anyhow::Result<String>;
     /// Clear seam tracking (hard cycle reset).
     async fn reset(&self);
@@ -349,6 +351,10 @@ pub trait ShellManagerApi: Send + Sync {
     ) -> anyhow::Result<ShellDeltaResult>;
     /// Attach durable task context to a live shell job.
     fn tag_linked_task(&self, task_id: &str, linked_task_id: Option<String>) -> anyhow::Result<()>;
+    /// Mark (or unmark) a spawned job as owned by a foreground wait, so the
+    /// engine's shell-job watcher does not bridge its completion as a
+    /// background job. Mirrors `ShellManager::set_foreground_wait`.
+    fn set_foreground_wait(&self, task_id: &str, foreground: bool);
     /// List all live and known-stale background shell jobs (for the host's
     /// command center). Mirrors `ShellManager::list_jobs`.
     fn list_jobs(&self) -> Vec<ShellJobSnapshot>;

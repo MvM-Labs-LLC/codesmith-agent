@@ -36,6 +36,7 @@ use crate::automation_manager::{
     CreateAutomationRequest, SharedAutomationManager, UpdateAutomationRequest, spawn_scheduler,
 };
 use crate::config::Config;
+use crate::media::base64_len;
 use crate::runtime_threads::{
     CompactThreadRequest, CreateThreadRequest, EditQueuedRequest, EnqueueRequest, EnqueueResponse,
     ExternalApprovalDecision, GoalAction, QueuedItemRecord, RuntimeThreadManager,
@@ -423,7 +424,10 @@ pub async fn run_http_server(
     let task_manager =
         TaskManager::start_with_runtime_manager(task_cfg, config.clone(), runtime_threads.clone())
             .await?;
-    let automations = Arc::new(Mutex::new(AutomationManager::default_location()?));
+    let automations = Arc::new(Mutex::new(
+        AutomationManager::default_location()?
+            .with_max_run_record_bytes(config.automation_max_run_record_bytes()),
+    ));
     runtime_threads.attach_automation_manager(automations.clone());
     let scheduler_cancel = CancellationToken::new();
     let scheduler_handle = spawn_scheduler(
@@ -548,6 +552,19 @@ fn parse_bind_addr(host: &str, port: u16) -> Option<SocketAddr> {
     format!("{host}:{port}").parse().ok()
 }
 
+const MIB: usize = 1024 * 1024;
+
+/// Request-body ceiling for one turn request: the per-message attachment
+/// budget ([`crate::media::MAX_MESSAGE_ATTACHMENT_BYTES`]) as canonical
+/// base64, rounded up to whole MiB, plus 2 MiB for the JSON envelope and
+/// the prompt text — 24 MiB for a 16 MiB budget. The budget is the number
+/// to raise; this follows. The desktop bridge cannot import this crate and
+/// mirrors the budget (`MAX_MESSAGE_ATTACHMENT_BYTES` in
+/// `desktop/src-tauri/src/host/uploads.rs`), so a message it lets through
+/// stays under this ceiling.
+const MAX_REQUEST_BODY_BYTES: usize =
+    base64_len(crate::media::MAX_MESSAGE_ATTACHMENT_BYTES).div_ceil(MIB) * MIB + 2 * MIB;
+
 pub fn build_router(state: RuntimeApiState) -> Router {
     let api_routes = Router::new()
         .route("/v1/sessions", get(list_sessions))
@@ -637,10 +654,10 @@ pub fn build_router(state: RuntimeApiState) -> Router {
         .route("/mobile/", get(mobile_page))
         .merge(api_routes)
         .layer(cors_layer(&state.cors_origins))
-        // Turn attachments ride the request body as canonical base64: a
-        // 10MB file (the store's per-file cap) is ~13.7MB of JSON, far
-        // past axum's 2MB default.
-        .layer(DefaultBodyLimit::max(16 * 1024 * 1024))
+        // Turn attachments ride the request body as canonical base64, so
+        // the body has to fit a full attachment budget — far past axum's
+        // 2MB default.
+        .layer(DefaultBodyLimit::max(MAX_REQUEST_BODY_BYTES))
         .with_state(state)
 }
 
@@ -851,10 +868,13 @@ async fn list_sessions(
     State(state): State<RuntimeApiState>,
     Query(query): Query<SessionsQuery>,
 ) -> Result<Json<SessionsResponse>, ApiError> {
-    let manager = &state.sessions;
     let mut sessions = if let Some(search) = query.search {
-        manager
-            .search_sessions(&search)
+        // The search opens and reads every session file: off the runtime
+        // worker, like the list branch below.
+        let manager = state.sessions.clone();
+        tokio::task::spawn_blocking(move || manager.search_sessions(&search))
+            .await
+            .map_err(|e| ApiError::internal(format!("Failed to search sessions: {e}")))?
             .map_err(|e| ApiError::internal(format!("Failed to search sessions: {e}")))?
     } else {
         use codesmith_session::store::SessionStore;
@@ -956,7 +976,12 @@ async fn delete_session(
         .map_err(|e| map_session_store_err(&id, &e, "delete"))?;
     // Round-7 TODO-48 — the session's inbox journal dies with the session
     // (best-effort here; the REPL startup sweep is the backstop).
-    crate::interactive::inbox_journal::remove_at_default_location(&id);
+    // A directory removal: off the runtime worker, best-effort as before.
+    let journal_id = id.clone();
+    let _ = tokio::task::spawn_blocking(move || {
+        crate::interactive::inbox_journal::remove_at_default_location(&journal_id)
+    })
+    .await;
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -1283,6 +1308,20 @@ async fn list_skills(
     State(state): State<RuntimeApiState>,
 ) -> Result<Json<SkillsResponse>, ApiError> {
     let (registry, directories, skills_dir) = discover_skills_blocking(&state).await?;
+    // `skill_entry_is_bundled` canonicalizes two paths per bundled skill:
+    // with the discovery on the blocking pool, not per row on the worker.
+    let bundle_dir = skills_dir.clone();
+    let (registry, bundled) = tokio::task::spawn_blocking(move || {
+        let bundled: HashSet<String> = registry
+            .list()
+            .iter()
+            .filter(|skill| skill_entry_is_bundled(skill, &bundle_dir))
+            .map(|skill| skill.name.clone())
+            .collect();
+        (registry, bundled)
+    })
+    .await
+    .map_err(|e| ApiError::internal(format!("skills discovery task failed: {e}")))?;
     let skill_state = state.skill_state.lock().await;
     let skills = registry
         .list()
@@ -1292,7 +1331,7 @@ async fn list_skills(
             description: skill.description.clone(),
             path: skill.path.clone(),
             enabled: skill_state.is_enabled(&skill.name),
-            is_bundled: skill_entry_is_bundled(skill, &skills_dir),
+            is_bundled: bundled.contains(&skill.name),
             when_to_use: skill.when_to_use.clone(),
             allowed_tools: skill.allowed_tools.clone(),
             user_invocable: skill.user_invocable,
@@ -1323,10 +1362,20 @@ async fn set_skill_enabled(
         )));
     }
 
+    // A file read and an fsync'd atomic write: off the runtime worker. The
+    // guard stays held so a concurrent toggle cannot interleave.
     let mut store = state.skill_state.lock().await;
-    store
-        .set_enabled(&name, req.enabled)
-        .map_err(|err| ApiError::internal(format!("persist skill state: {err}")))?;
+    *store = tokio::task::spawn_blocking({
+        let mut store = (*store).clone();
+        let name = name.clone();
+        move || {
+            store.set_enabled(&name, req.enabled)?;
+            Ok::<_, anyhow::Error>(store)
+        }
+    })
+    .await
+    .map_err(|err| ApiError::internal(format!("persist skill state: {err}")))?
+    .map_err(|err| ApiError::internal(format!("persist skill state: {err}")))?;
     Ok(Json(SetSkillEnabledResponse {
         name,
         enabled: req.enabled,
@@ -1454,10 +1503,20 @@ async fn preset_apply(
     Ok(Json(snapshot))
 }
 
-/// `GET /v1/models` — the active provider's model catalog with the effective
-/// default flagged, so a GUI can render its model picker (read-only;
-/// selection stays per thread/turn).
-async fn list_models(State(state): State<RuntimeApiState>) -> Json<Vec<ModelEntry>> {
+/// `GET /v1/models[?provider=<route>]` — the active provider's model catalog
+/// with the effective default flagged, so a GUI can render its model picker
+/// (read-only; selection stays per thread/turn). A named `provider` answers
+/// that route's registry rows alone, without a default row: the default is
+/// the active provider's.
+#[derive(serde::Deserialize)]
+struct ListModelsQuery {
+    provider: Option<String>,
+}
+
+async fn list_models(
+    State(state): State<RuntimeApiState>,
+    Query(query): Query<ListModelsQuery>,
+) -> Json<Vec<ModelEntry>> {
     let registry = ModelRegistry::default();
     // The default a client should offer is the model a new session actually
     // runs (`Config::default_model`: the active provider's slot model, the
@@ -1465,19 +1524,33 @@ async fn list_models(State(state): State<RuntimeApiState>) -> Json<Vec<ModelEntr
     // never names a provider-scoped custom model, so its list would mark the
     // wrong default and carry no row for the configured one — and the
     // desktop bridge's model seat reads exactly this catalog.
-    let default_model = state.config.default_model();
+    let configured_default = state.config.default_model();
     // Only the active provider's rows are routable: every other builtin's
     // models would be offered with no key and no base URL to serve them.
     // Known limitation: the active provider's registry rows are listed even
     // when the user's gateway serves a different set; the configured default
     // row is always present, whatever the registry knows.
-    let active_provider = state.config.api_provider().as_str();
+    // An explicitly named route — the desktop's model settings ask for a
+    // builtin they are not switched to — answers that route's registry rows
+    // alone (found in the desktop review: every other route's list was empty).
+    let (active_provider, default_model) = match query
+        .provider
+        .as_deref()
+        .map(str::trim)
+        .filter(|provider| !provider.is_empty())
+    {
+        Some(provider) => (provider.to_string(), None),
+        None => (
+            state.config.api_provider().as_str().to_string(),
+            Some(configured_default),
+        ),
+    };
     let mut entries: Vec<ModelEntry> = registry
         .list()
         .into_iter()
         .filter(|m| m.provider.as_str() == active_provider)
         .map(|m| ModelEntry {
-            default: m.id == default_model,
+            default: Some(m.id.as_str()) == default_model.as_deref(),
             context_window: codesmith_agent::models::context_window_for_model(&m.id),
             id: m.id,
             provider: m.provider.as_str().to_string(),
@@ -1486,7 +1559,9 @@ async fn list_models(State(state): State<RuntimeApiState>) -> Json<Vec<ModelEntr
             supports_reasoning: m.supports_reasoning,
         })
         .collect();
-    if !entries.iter().any(|entry| entry.default) {
+    if let Some(default_model) = default_model
+        && !entries.iter().any(|entry| entry.default)
+    {
         entries.push(ModelEntry {
             id: default_model.clone(),
             provider: state.config.api_provider().as_str().to_string(),
@@ -1515,7 +1590,11 @@ async fn runtime_info(State(state): State<RuntimeApiState>) -> Json<RuntimeInfoR
 async fn list_mcp_servers(
     State(state): State<RuntimeApiState>,
 ) -> Result<Json<McpServersResponse>, ApiError> {
-    let config = load_mcp_config_or_default(&state.mcp_config_path)?;
+    // The MCP config is a file read: off the runtime worker.
+    let config_path = state.mcp_config_path.clone();
+    let config = tokio::task::spawn_blocking(move || load_mcp_config_or_default(&config_path))
+        .await
+        .map_err(|e| ApiError::internal(format!("MCP config task failed: {e}")))??;
     let pool = McpPool::new(config.clone());
     let _errors = connect_all_bounded(&pool).await;
     let connected: HashSet<String> = pool.connected_servers().into_iter().collect();
@@ -1548,7 +1627,11 @@ async fn list_mcp_tools(
     State(state): State<RuntimeApiState>,
     Query(query): Query<McpToolsQuery>,
 ) -> Result<Json<McpToolsResponse>, ApiError> {
-    let pool = McpPool::from_config_path(&state.mcp_config_path)
+    // The MCP config is a file read: off the runtime worker.
+    let config_path = state.mcp_config_path.clone();
+    let pool = tokio::task::spawn_blocking(move || McpPool::from_config_path(&config_path))
+        .await
+        .map_err(|e| ApiError::internal(format!("MCP config task failed: {e}")))?
         .map_err(|e| ApiError::internal(format!("Failed to load MCP config: {e}")))?;
     let _errors = connect_all_bounded(&pool).await;
 
@@ -1583,9 +1666,8 @@ async fn list_mcp_tools(
 async fn list_automations(
     State(state): State<RuntimeApiState>,
 ) -> Result<Json<Vec<AutomationRecord>>, ApiError> {
-    let manager = state.automations.lock().await;
-    let automations = manager
-        .list_automations()
+    let automations = automation_call(&state.automations, |manager| manager.list_automations())
+        .await
         .map_err(|e| ApiError::internal(format!("Failed to list automations: {e}")))?;
     Ok(Json(automations))
 }
@@ -1594,9 +1676,8 @@ async fn create_automation(
     State(state): State<RuntimeApiState>,
     Json(req): Json<CreateAutomationRequest>,
 ) -> Result<(StatusCode, Json<AutomationRecord>), ApiError> {
-    let manager = state.automations.lock().await;
-    let automation = manager
-        .create_automation(req)
+    let automation = automation_call(&state.automations, |manager| manager.create_automation(req))
+        .await
         .map_err(|e| ApiError::bad_request(e.to_string()))?;
     Ok((StatusCode::CREATED, Json(automation)))
 }
@@ -1605,8 +1686,11 @@ async fn get_automation(
     State(state): State<RuntimeApiState>,
     Path(id): Path<String>,
 ) -> Result<Json<AutomationRecord>, ApiError> {
-    let manager = state.automations.lock().await;
-    let automation = manager.get_automation(&id).map_err(map_automation_err)?;
+    let automation = automation_call(&state.automations, move |manager| {
+        manager.get_automation(&id)
+    })
+    .await
+    .map_err(map_automation_err)?;
     Ok(Json(automation))
 }
 
@@ -1615,10 +1699,11 @@ async fn update_automation(
     Path(id): Path<String>,
     Json(req): Json<UpdateAutomationRequest>,
 ) -> Result<Json<AutomationRecord>, ApiError> {
-    let manager = state.automations.lock().await;
-    let automation = manager
-        .update_automation(&id, req)
-        .map_err(map_automation_err)?;
+    let automation = automation_call(&state.automations, move |manager| {
+        manager.update_automation(&id, req)
+    })
+    .await
+    .map_err(map_automation_err)?;
     Ok(Json(automation))
 }
 
@@ -1626,8 +1711,11 @@ async fn delete_automation(
     State(state): State<RuntimeApiState>,
     Path(id): Path<String>,
 ) -> Result<Json<AutomationRecord>, ApiError> {
-    let manager = state.automations.lock().await;
-    let automation = manager.delete_automation(&id).map_err(map_automation_err)?;
+    let automation = automation_call(&state.automations, move |manager| {
+        manager.delete_automation(&id)
+    })
+    .await
+    .map_err(map_automation_err)?;
     Ok(Json(automation))
 }
 
@@ -1648,8 +1736,11 @@ async fn pause_automation(
     State(state): State<RuntimeApiState>,
     Path(id): Path<String>,
 ) -> Result<Json<AutomationRecord>, ApiError> {
-    let manager = state.automations.lock().await;
-    let automation = manager.pause_automation(&id).map_err(map_automation_err)?;
+    let automation = automation_call(&state.automations, move |manager| {
+        manager.pause_automation(&id)
+    })
+    .await
+    .map_err(map_automation_err)?;
     Ok(Json(automation))
 }
 
@@ -1657,8 +1748,11 @@ async fn resume_automation(
     State(state): State<RuntimeApiState>,
     Path(id): Path<String>,
 ) -> Result<Json<AutomationRecord>, ApiError> {
-    let manager = state.automations.lock().await;
-    let automation = manager.resume_automation(&id).map_err(map_automation_err)?;
+    let automation = automation_call(&state.automations, move |manager| {
+        manager.resume_automation(&id)
+    })
+    .await
+    .map_err(map_automation_err)?;
     Ok(Json(automation))
 }
 
@@ -1667,10 +1761,11 @@ async fn list_automation_runs(
     Path(id): Path<String>,
     Query(query): Query<AutomationRunsQuery>,
 ) -> Result<Json<Vec<AutomationRunRecord>>, ApiError> {
-    let manager = state.automations.lock().await;
-    let runs = manager
-        .list_runs(&id, query.limit)
-        .map_err(map_automation_err)?;
+    let runs = automation_call(&state.automations, move |manager| {
+        manager.list_runs(&id, query.limit)
+    })
+    .await
+    .map_err(map_automation_err)?;
     Ok(Json(runs))
 }
 
@@ -1965,10 +2060,15 @@ async fn stream_thread_events(
     // snapshot and the subscription; the `seq <= last_seq` check inside the
     // stream deduplicates the overlap.
     let mut live = state.runtime_threads.subscribe_events();
-    let backlog = state
-        .runtime_threads
-        .events_since(&id, query.since_seq)
-        .map_err(|e| ApiError::internal(e.to_string()))?;
+    // The backlog is the thread's whole journal, parsed line by line: on
+    // the blocking pool. Subscribed first, so the ordering above still holds.
+    let threads = state.runtime_threads.clone();
+    let backlog_id = id.clone();
+    let backlog =
+        tokio::task::spawn_blocking(move || threads.events_since(&backlog_id, query.since_seq))
+            .await
+            .map_err(|e| ApiError::internal(format!("Failed to load events: {e}")))?
+            .map_err(|e| ApiError::internal(e.to_string()))?;
     let mut last_seq = query.since_seq.unwrap_or(0);
     if let Some(last) = backlog.last() {
         last_seq = last.seq;
@@ -2080,14 +2180,17 @@ async fn stream_turn(
     // `stream_thread_events`): a `turn.completed` broadcast between the
     // snapshot and the subscription would otherwise leave this stream
     // waiting on keepalives forever.
-    let mut live = state.runtime_threads.subscribe_events();
-    let backlog = state
-        .runtime_threads
-        .events_since(&thread.id, None)
+    let live = state.runtime_threads.subscribe_events();
+    // The backlog is the thread's whole journal: on the blocking pool.
+    let threads = state.runtime_threads.clone();
+    let backlog_thread = thread.id.clone();
+    let backlog = tokio::task::spawn_blocking(move || threads.events_since(&backlog_thread, None))
+        .await
+        .map_err(|e| ApiError::internal(format!("Failed to load stream backlog: {e}")))?
         .map_err(|e| ApiError::internal(format!("Failed to load stream backlog: {e}")))?;
     let thread_id = thread.id.clone();
     let turn_id = turn.id.clone();
-    let mut last_seq = backlog.last().map(|event| event.seq).unwrap_or(0);
+    let last_seq = backlog.last().map(|event| event.seq).unwrap_or(0);
 
     let stream = stream! {
         yield Ok(sse_json("turn.started", json!({
@@ -2111,26 +2214,9 @@ async fn stream_turn(
             }
         }
 
-        loop {
-            let incoming = live.recv().await;
-            let Ok(event) = incoming else {
-                yield Ok(sse_json("error", json!({ "message": "event channel closed" })));
-                break;
-            };
-            if event.thread_id != thread_id || event.turn_id.as_deref() != Some(&turn_id) {
-                continue;
-            }
-            // Deduplicate the subscribe-before-snapshot overlap.
-            if event.seq <= last_seq {
-                continue;
-            }
-            last_seq = event.seq;
-            if let Some(mapped) = map_compat_stream_event(&event) {
-                yield Ok(mapped);
-            }
-            if event.event == "turn.completed" {
-                break;
-            }
+        let mut live_events = std::pin::pin!(follow_turn_events(live, thread_id, turn_id, last_seq));
+        while let Some(event) = futures_util::StreamExt::next(&mut live_events).await {
+            yield event;
         }
 
         yield Ok(sse_json("done", json!({})));
@@ -2161,6 +2247,52 @@ fn runtime_event_payload(event: crate::runtime_threads::RuntimeEventRecord) -> s
         extra: Default::default(),
     };
     serde_json::to_value(envelope).expect("serialize runtime event envelope")
+}
+
+/// The live half of `/v1/stream`: this turn's events off the process-wide
+/// broadcast, until its completion or the channel's close. A receiver that
+/// fell more than a channel's worth behind is told — `lagged`, as in
+/// `stream_thread_events` — and the turn is still followed: ending the
+/// stream there looked exactly like a normal end while the turn ran on and
+/// its approval requests and its real `turn.completed` went missing.
+fn follow_turn_events(
+    mut live: tokio::sync::broadcast::Receiver<crate::runtime_threads::RuntimeEventRecord>,
+    thread_id: String,
+    turn_id: String,
+    mut last_seq: u64,
+) -> impl futures_util::Stream<Item = Result<SseEvent, Infallible>> {
+    stream! {
+        loop {
+            let event = match live.recv().await {
+                Ok(event) => event,
+                Err(tokio::sync::broadcast::error::RecvError::Lagged(skipped)) => {
+                    yield Ok(sse_json(
+                        "lagged",
+                        json!({ "skipped": skipped, "last_seq": last_seq }),
+                    ));
+                    continue;
+                }
+                Err(tokio::sync::broadcast::error::RecvError::Closed) => {
+                    yield Ok(sse_json("error", json!({ "message": "event channel closed" })));
+                    break;
+                }
+            };
+            if event.thread_id != thread_id || event.turn_id.as_deref() != Some(&turn_id) {
+                continue;
+            }
+            // Deduplicate the subscribe-before-snapshot overlap.
+            if event.seq <= last_seq {
+                continue;
+            }
+            last_seq = event.seq;
+            if let Some(mapped) = map_compat_stream_event(&event) {
+                yield Ok(mapped);
+            }
+            if event.event == "turn.completed" {
+                break;
+            }
+        }
+    }
 }
 
 fn map_compat_stream_event(event: &crate::runtime_threads::RuntimeEventRecord) -> Option<SseEvent> {
@@ -2558,6 +2690,23 @@ fn map_task_err(err: anyhow::Error) -> ApiError {
     }
 }
 
+/// Run one `AutomationManager` call on the blocking pool: the manager is
+/// `std::fs` and fsync all the way down, and the lock is taken there, so
+/// neither a runtime worker nor the scheduler tick waits on a disk write.
+async fn automation_call<T, F>(
+    automations: &SharedAutomationManager,
+    call: F,
+) -> Result<T, anyhow::Error>
+where
+    F: FnOnce(&AutomationManager) -> anyhow::Result<T> + Send + 'static,
+    T: Send + 'static,
+{
+    let automations = Arc::clone(automations);
+    tokio::task::spawn_blocking(move || call(&automations.blocking_lock()))
+        .await
+        .map_err(|e| anyhow::anyhow!("automation task failed: {e}"))?
+}
+
 fn map_automation_err(err: anyhow::Error) -> ApiError {
     let message = err.to_string();
     if message.contains("Failed to read automation")
@@ -2637,6 +2786,7 @@ mod tests {
     use crate::core::events::{Event as EngineEvent, TurnOutcomeStatus};
     use crate::models::Usage;
     use crate::runtime_threads::RuntimeEventRecord;
+    use crate::runtime_threads::tests::ScratchHome;
     use anyhow::{Context, bail};
     use codesmith_agent_runtime::ops::Op;
     use futures_util::StreamExt;
@@ -2824,16 +2974,34 @@ mod tests {
         assert!(!constant_time_eq(b"", b"a"));
     }
 
+    /// A client that goes straight to the loopback server. `Client::new()`
+    /// honours the system and environment proxies, and a local proxy that
+    /// does not exempt 127.0.0.1 answers every route test with its own error
+    /// instead of the route's.
+    fn loopback_client() -> reqwest::Client {
+        reqwest::Client::builder()
+            .no_proxy()
+            .build()
+            .expect("a proxy-free client")
+    }
+
+    /// The thread manager config every harness here uses. The data dir is
+    /// pinned: `from_task_data_dir` follows the `CODESMITH_RUNTIME_DIR`
+    /// override, and with that exported one "temp" store is a real one.
+    fn isolated_manager_config(root: &std::path::Path) -> RuntimeThreadManagerConfig {
+        let mut config = RuntimeThreadManagerConfig::from_task_data_dir(root.join("runtime"));
+        config.data_dir = root.join("runtime");
+        config
+    }
+
     async fn spawn_test_server_with_root(
         root: PathBuf,
         sessions_dir: PathBuf,
-    ) -> Result<
-        Option<(
-            SocketAddr,
-            SharedRuntimeThreadManager,
-            tokio::task::JoinHandle<()>,
-        )>,
-    > {
+    ) -> Result<(
+        SocketAddr,
+        SharedRuntimeThreadManager,
+        tokio::task::JoinHandle<()>,
+    )> {
         spawn_test_server_with_root_and_token(root, sessions_dir, None).await
     }
 
@@ -2841,13 +3009,11 @@ mod tests {
         root: PathBuf,
         sessions_dir: PathBuf,
         runtime_token: Option<String>,
-    ) -> Result<
-        Option<(
-            SocketAddr,
-            SharedRuntimeThreadManager,
-            tokio::task::JoinHandle<()>,
-        )>,
-    > {
+    ) -> Result<(
+        SocketAddr,
+        SharedRuntimeThreadManager,
+        tokio::task::JoinHandle<()>,
+    )> {
         spawn_test_server_with_root_token_and_mobile(root, sessions_dir, runtime_token, false).await
     }
 
@@ -2856,13 +3022,11 @@ mod tests {
         sessions_dir: PathBuf,
         runtime_token: Option<String>,
         mobile_enabled: bool,
-    ) -> Result<
-        Option<(
-            SocketAddr,
-            SharedRuntimeThreadManager,
-            tokio::task::JoinHandle<()>,
-        )>,
-    > {
+    ) -> Result<(
+        SocketAddr,
+        SharedRuntimeThreadManager,
+        tokio::task::JoinHandle<()>,
+    )> {
         spawn_test_server_with_config(root, sessions_dir, runtime_token, mobile_enabled, None).await
     }
 
@@ -2874,13 +3038,11 @@ mod tests {
         runtime_token: Option<String>,
         mobile_enabled: bool,
         base_config: Option<Config>,
-    ) -> Result<
-        Option<(
-            SocketAddr,
-            SharedRuntimeThreadManager,
-            tokio::task::JoinHandle<()>,
-        )>,
-    > {
+    ) -> Result<(
+        SocketAddr,
+        SharedRuntimeThreadManager,
+        tokio::task::JoinHandle<()>,
+    )> {
         fs::create_dir_all(&sessions_dir)?;
         let manager = TaskManager::start_with_executor(
             TaskManagerConfig {
@@ -2918,7 +3080,7 @@ mod tests {
         let runtime_threads: SharedRuntimeThreadManager = Arc::new(RuntimeThreadManager::open(
             config.clone(),
             PathBuf::from("."),
-            RuntimeThreadManagerConfig::from_task_data_dir(root.join("runtime")),
+            isolated_manager_config(&root),
         )?);
         runtime_threads.attach_task_manager(manager.clone());
         let automations = Arc::new(Mutex::new(AutomationManager::open(
@@ -2948,25 +3110,24 @@ mod tests {
             mobile_enabled,
         };
         let app = build_router(state);
-        let listener = match TcpListener::bind("127.0.0.1:0").await {
-            Ok(listener) => listener,
-            Err(err) if err.kind() == std::io::ErrorKind::PermissionDenied => return Ok(None),
-            Err(err) => return Err(err.into()),
-        };
+        // A denied bind fails the test. It used to answer `Ok(None)`, and every
+        // caller turned that into a pass: under a sandbox that forbids sockets
+        // the whole route suite reported green without running an assertion.
+        let listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .context("the runtime-API route tests need to bind 127.0.0.1:0")?;
         let addr = listener.local_addr()?;
         let handle = tokio::spawn(async move {
             let _ = axum::serve(listener, app).await;
         });
-        Ok(Some((addr, runtime_threads, handle)))
+        Ok((addr, runtime_threads, handle))
     }
 
-    async fn spawn_test_server() -> Result<
-        Option<(
-            SocketAddr,
-            SharedRuntimeThreadManager,
-            tokio::task::JoinHandle<()>,
-        )>,
-    > {
+    async fn spawn_test_server() -> Result<(
+        SocketAddr,
+        SharedRuntimeThreadManager,
+        tokio::task::JoinHandle<()>,
+    )> {
         let root = std::env::temp_dir().join(format!("deepseek-runtime-api-{}", Uuid::new_v4()));
         let sessions_dir = root.join("sessions");
         spawn_test_server_with_root(root, sessions_dir).await
@@ -3053,10 +3214,8 @@ mod tests {
 
     #[tokio::test]
     async fn health_and_tasks_endpoints_work() -> Result<()> {
-        let Some((addr, _runtime_threads, handle)) = spawn_test_server().await.unwrap() else {
-            return Ok(());
-        };
-        let client = reqwest::Client::new();
+        let (addr, _runtime_threads, handle) = spawn_test_server().await?;
+        let client = loopback_client();
 
         let health: serde_json::Value = client
             .get(format!("http://{addr}/health"))
@@ -3123,10 +3282,8 @@ mod tests {
 
     #[tokio::test]
     async fn thread_goal_route_creates_pauses_and_clears_a_goal() -> Result<()> {
-        let Some((addr, _runtime_threads, handle)) = spawn_test_server().await.unwrap() else {
-            return Ok(());
-        };
-        let client = reqwest::Client::new();
+        let (addr, _runtime_threads, handle) = spawn_test_server().await?;
+        let client = loopback_client();
         let created: serde_json::Value = client
             .post(format!("http://{addr}/v1/threads"))
             .json(&json!({}))
@@ -3228,14 +3385,9 @@ mod tests {
         let root = std::env::temp_dir().join(format!("deepseek-runtime-api-{}", Uuid::new_v4()));
         let sessions_dir = root.join("sessions");
         let token = "local-test-token".to_string();
-        let Some((addr, _runtime_threads, handle)) =
-            spawn_test_server_with_root_and_token(root, sessions_dir, Some(token.clone()))
-                .await
-                .unwrap()
-        else {
-            return Ok(());
-        };
-        let client = reqwest::Client::new();
+        let (addr, _runtime_threads, handle) =
+            spawn_test_server_with_root_and_token(root, sessions_dir, Some(token.clone())).await?;
+        let client = loopback_client();
 
         let health = client
             .get(format!("http://{addr}/health"))
@@ -3277,10 +3429,8 @@ mod tests {
 
     #[tokio::test]
     async fn workspace_and_automation_endpoints_work() -> Result<()> {
-        let Some((addr, _runtime_threads, handle)) = spawn_test_server().await.unwrap() else {
-            return Ok(());
-        };
-        let client = reqwest::Client::new();
+        let (addr, _runtime_threads, handle) = spawn_test_server().await?;
+        let client = loopback_client();
 
         let workspace: serde_json::Value = client
             .get(format!("http://{addr}/v1/workspace/status"))
@@ -3420,10 +3570,8 @@ mod tests {
 
     #[tokio::test]
     async fn stream_requires_prompt() -> Result<()> {
-        let Some((addr, _runtime_threads, handle)) = spawn_test_server().await.unwrap() else {
-            return Ok(());
-        };
-        let client = reqwest::Client::new();
+        let (addr, _runtime_threads, handle) = spawn_test_server().await?;
+        let client = loopback_client();
 
         let resp = client
             .post(format!("http://{addr}/v1/stream"))
@@ -3438,10 +3586,8 @@ mod tests {
 
     #[tokio::test]
     async fn thread_endpoints_expose_lifecycle_contract() -> Result<()> {
-        let Some((addr, runtime_threads, handle)) = spawn_test_server().await.unwrap() else {
-            return Ok(());
-        };
-        let client = reqwest::Client::new();
+        let (addr, runtime_threads, handle) = spawn_test_server().await?;
+        let client = loopback_client();
 
         let created: serde_json::Value = client
             .post(format!("http://{addr}/v1/threads"))
@@ -3742,10 +3888,8 @@ mod tests {
 
     #[tokio::test]
     async fn events_endpoint_respects_since_seq_cursor() -> Result<()> {
-        let Some((addr, runtime_threads, handle)) = spawn_test_server().await.unwrap() else {
-            return Ok(());
-        };
-        let client = reqwest::Client::new();
+        let (addr, runtime_threads, handle) = spawn_test_server().await?;
+        let client = loopback_client();
 
         let created: serde_json::Value = client
             .post(format!("http://{addr}/v1/threads"))
@@ -3879,10 +4023,11 @@ mod tests {
 
     #[tokio::test]
     async fn steer_and_interrupt_endpoints_work_on_active_turn() -> Result<()> {
-        let Some((addr, runtime_threads, handle)) = spawn_test_server().await.unwrap() else {
-            return Ok(());
-        };
-        let client = reqwest::Client::new();
+        // The attachment intake stores under the home it names: a scratch
+        // home keeps the test image out of the user's `~/.codesmith`.
+        let home = ScratchHome::mount();
+        let (addr, runtime_threads, handle) = spawn_test_server().await?;
+        let client = loopback_client();
 
         let created: serde_json::Value = client
             .post(format!("http://{addr}/v1/threads"))
@@ -3990,6 +4135,15 @@ mod tests {
             .unwrap();
         assert_eq!(steer_resp["id"], turn_id);
         assert_eq!(steer_resp["steer_count"], 1);
+        // ...and it was stored — once — under the scratch home.
+        let stored: Vec<_> = fs::read_dir(home.path().join("attachments"))?
+            .map(|entry| entry.unwrap().file_name())
+            .collect();
+        assert_eq!(
+            stored.len(),
+            1,
+            "the steer's image in the scratch home: {stored:?}"
+        );
 
         let interrupt_resp: serde_json::Value = client
             .post(format!(
@@ -4137,14 +4291,16 @@ mod tests {
         Ok(())
     }
 
+    /// A mock turn writes the thread's journal, and the thread's SSE endpoint
+    /// replays it. `/v1/stream` itself has no success-path test: its handler
+    /// creates the thread and starts the turn in one request, so no mock
+    /// engine can be installed first and a real one would need a provider.
     #[tokio::test]
-    async fn stream_endpoint_remains_backward_compatible() -> Result<()> {
-        let Some((addr, runtime_threads, handle)) = spawn_test_server().await.unwrap() else {
-            return Ok(());
-        };
-        let client = reqwest::Client::new();
+    async fn thread_events_endpoint_answers_sse_after_a_mock_turn() -> Result<()> {
+        let (addr, runtime_threads, handle) = spawn_test_server().await?;
+        let client = loopback_client();
 
-        // Create a thread and install a mock engine so /v1/stream doesn't call the real API.
+        // Create a thread and install a mock engine so the turn doesn't call the real API.
         let created: serde_json::Value = client
             .post(format!("http://{addr}/v1/threads"))
             .json(&json!({}))
@@ -4206,7 +4362,7 @@ mod tests {
                 .await;
         });
 
-        // Start the turn and consume events via the SSE endpoint.
+        // Start the turn and wait for it to settle.
         let turn_start: serde_json::Value = client
             .post(format!("http://{addr}/v1/threads/{thread_id}/turns"))
             .json(&json!({ "prompt": "compatibility stream" }))
@@ -4266,10 +4422,8 @@ mod tests {
 
     #[tokio::test]
     async fn session_get_returns_404_for_missing_id() -> Result<()> {
-        let Some((addr, _runtime_threads, handle)) = spawn_test_server().await.unwrap() else {
-            return Ok(());
-        };
-        let client = reqwest::Client::new();
+        let (addr, _runtime_threads, handle) = spawn_test_server().await?;
+        let client = loopback_client();
 
         let resp = client
             .get(format!("http://{addr}/v1/sessions/nonexistent_id"))
@@ -4282,12 +4436,67 @@ mod tests {
         Ok(())
     }
 
+    /// The body ceiling follows the attachment budget, and a full-budget
+    /// message has to pass it: 16 MiB of files ride as 22,369,624 base64
+    /// characters, which the fixed 16 MiB ceiling answered with a bare 413.
+    /// One byte past the budget is the intake's refusal, naming it; one byte
+    /// past the ceiling is the router's 413.
+    #[tokio::test]
+    async fn a_full_attachment_budget_passes_the_request_body_ceiling() -> Result<()> {
+        use base64::Engine as _;
+
+        // The intake stores what it admits: a scoped home, never the real one.
+        let _env = codesmith_agent_runtime::test_support::HermeticEnv::new();
+        assert_eq!(MAX_REQUEST_BODY_BYTES, 24 * MIB);
+        let (addr, _runtime_threads, handle) = spawn_test_server().await?;
+        let client = loopback_client();
+        let turns = format!("http://{addr}/v1/threads/{}/turns", Uuid::new_v4());
+
+        // Two files, each under the store's per-file cap.
+        let (big, rest) = (
+            10 * MIB,
+            crate::media::MAX_MESSAGE_ATTACHMENT_BYTES - 10 * MIB,
+        );
+        let encode = |len: usize| base64::engine::general_purpose::STANDARD.encode(vec![0u8; len]);
+        let message = |second: usize| {
+            json!({"prompt": "see attached", "attachments": [
+                {"data": encode(big), "name": "a.bin"},
+                {"data": encode(second), "name": "b.bin"},
+            ]})
+        };
+
+        let full = client.post(&turns).json(&message(rest)).send().await?;
+        assert_ne!(
+            full.status(),
+            StatusCode::PAYLOAD_TOO_LARGE,
+            "a message at the budget must pass the body ceiling"
+        );
+
+        let over_budget = client.post(&turns).json(&message(rest + 1)).send().await?;
+        let status = over_budget.status();
+        let text = over_budget.text().await?;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{text}");
+        assert!(
+            text.contains("16 MiB"),
+            "the refusal names the budget: {text}"
+        );
+
+        let over_ceiling = client
+            .post(&turns)
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(vec![b'x'; MAX_REQUEST_BODY_BYTES + 1])
+            .send()
+            .await?;
+        assert_eq!(over_ceiling.status(), StatusCode::PAYLOAD_TOO_LARGE);
+
+        handle.abort();
+        Ok(())
+    }
+
     #[tokio::test]
     async fn session_endpoints_reject_invalid_id() -> Result<()> {
-        let Some((addr, _runtime_threads, handle)) = spawn_test_server().await.unwrap() else {
-            return Ok(());
-        };
-        let client = reqwest::Client::new();
+        let (addr, _runtime_threads, handle) = spawn_test_server().await?;
+        let client = loopback_client();
 
         let get_resp = client
             .get(format!("http://{addr}/v1/sessions/invalid%20id"))
@@ -4319,10 +4528,8 @@ mod tests {
 
     #[tokio::test]
     async fn session_resume_thread_returns_404_for_missing_session() -> Result<()> {
-        let Some((addr, _runtime_threads, handle)) = spawn_test_server().await.unwrap() else {
-            return Ok(());
-        };
-        let client = reqwest::Client::new();
+        let (addr, _runtime_threads, handle) = spawn_test_server().await?;
+        let client = loopback_client();
 
         let resp = client
             .post(format!(
@@ -4333,6 +4540,70 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(resp.status(), StatusCode::NOT_FOUND);
+
+        handle.abort();
+        Ok(())
+    }
+
+    /// Found in the desktop review: `GET /v1/models` answers only the
+    /// active provider's rows, so the desktop's model settings — asking for
+    /// a builtin they are not switched to — got an empty catalog. A named
+    /// `provider` answers that route's registry rows; the unscoped catalog is
+    /// unchanged.
+    #[tokio::test]
+    async fn models_catalog_answers_a_named_provider() -> Result<()> {
+        let root = std::env::temp_dir().join(format!("models-named-provider-{}", Uuid::new_v4()));
+        let sessions_dir = root.join("sessions");
+        let config = Config {
+            provider: Some("anthropic".into()),
+            ..Config::default()
+        };
+        let (addr, _runtime_threads, handle) = spawn_test_server_with_config(
+            root.clone(),
+            sessions_dir.clone(),
+            None,
+            false,
+            Some(config),
+        )
+        .await?;
+        let client = loopback_client();
+        let named: Vec<serde_json::Value> = client
+            .get(format!("http://{addr}/v1/models?provider=deepseek"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert!(
+            !named.is_empty(),
+            "the registry knows DeepSeek rows: {named:?}"
+        );
+        assert!(
+            named
+                .iter()
+                .all(|model| model["provider"] == json!("deepseek")),
+            "{named:?}"
+        );
+        assert!(
+            named.iter().all(|model| model["default"] == json!(false)),
+            "the default row belongs to the active provider: {named:?}"
+        );
+        // The unscoped catalog still answers the active provider alone.
+        let scoped: Vec<serde_json::Value> = client
+            .get(format!("http://{addr}/v1/models"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert!(
+            scoped
+                .iter()
+                .all(|model| model["provider"] == json!("anthropic")),
+            "{scoped:?}"
+        );
 
         handle.abort();
         Ok(())
@@ -4358,18 +4629,15 @@ mod tests {
             }),
             ..Config::default()
         };
-        let Some((addr, _runtime_threads, handle)) = spawn_test_server_with_config(
+        let (addr, _runtime_threads, handle) = spawn_test_server_with_config(
             root.clone(),
             sessions_dir.clone(),
             None,
             false,
             Some(config),
         )
-        .await
-        .unwrap() else {
-            return Ok(());
-        };
-        let client = reqwest::Client::new();
+        .await?;
+        let client = loopback_client();
         let models: Vec<serde_json::Value> = client
             .get(format!("http://{addr}/v1/models"))
             .send()
@@ -4459,14 +4727,9 @@ mod tests {
             serde_json::to_string_pretty(&session)?,
         )?;
 
-        let Some((addr, _runtime_threads, handle)) =
-            spawn_test_server_with_root(root.clone(), sessions_dir.clone())
-                .await
-                .unwrap()
-        else {
-            return Ok(());
-        };
-        let client = reqwest::Client::new();
+        let (addr, _runtime_threads, handle) =
+            spawn_test_server_with_root(root.clone(), sessions_dir.clone()).await?;
+        let client = loopback_client();
 
         let resp = client
             .post(format!(
@@ -4503,10 +4766,8 @@ mod tests {
 
     #[tokio::test]
     async fn session_delete_returns_404_for_missing_id() -> Result<()> {
-        let Some((addr, _runtime_threads, handle)) = spawn_test_server().await.unwrap() else {
-            return Ok(());
-        };
-        let client = reqwest::Client::new();
+        let (addr, _runtime_threads, handle) = spawn_test_server().await?;
+        let client = loopback_client();
         let resp = client
             .delete(format!("http://{addr}/v1/sessions/nonexistent-id"))
             .send()
@@ -4532,17 +4793,13 @@ mod tests {
             .route("/probe", get(|| async { "ok" }))
             .layer(layer);
 
-        let listener = match TcpListener::bind("127.0.0.1:0").await {
-            Ok(listener) => listener,
-            Err(err) if err.kind() == std::io::ErrorKind::PermissionDenied => return Ok(()),
-            Err(err) => return Err(err.into()),
-        };
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
         let addr = listener.local_addr()?;
         let handle = tokio::spawn(async move {
             let _ = axum::serve(listener, router).await;
         });
 
-        let client = reqwest::Client::new();
+        let client = loopback_client();
 
         // The user-supplied origin is allowed.
         let resp = client
@@ -4604,17 +4861,53 @@ mod tests {
     }
 
     /// #561 — invalid origins (non-ASCII, etc.) are skipped without aborting
-    /// the layer build.
-    #[test]
-    fn cors_layer_skips_invalid_origins() {
+    /// the layer build: the valid entries around them and the built-in
+    /// defaults still grant their origins.
+    #[tokio::test]
+    async fn cors_layer_skips_invalid_origins() -> Result<()> {
         let extras = vec![
             "http://valid.example".to_string(),
             // Embedded NUL char makes `HeaderValue::from_str` fail.
             "http://invalid.example\0".to_string(),
             "  ".to_string(), // whitespace-only is dropped
         ];
-        // Should not panic.
-        let _ = cors_layer(&extras);
+        assert!(
+            HeaderValue::from_str("http://invalid.example\0").is_err(),
+            "the fixture must be no header value"
+        );
+        let router: Router = Router::new()
+            .route("/probe", get(|| async { "ok" }))
+            .layer(cors_layer(&extras));
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        let addr = listener.local_addr()?;
+        let handle = tokio::spawn(async move {
+            let _ = axum::serve(listener, router).await;
+        });
+        let client = loopback_client();
+
+        // The valid extra entry survives its invalid neighbours, and so does
+        // every built-in default.
+        let mut allowed = vec!["http://valid.example"];
+        allowed.extend(DEFAULT_CORS_ORIGINS.iter().copied());
+        for origin in allowed {
+            let resp = client
+                .request(reqwest::Method::OPTIONS, format!("http://{addr}/probe"))
+                .header("Origin", origin)
+                .header("Access-Control-Request-Method", "GET")
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(
+                resp.headers()
+                    .get("access-control-allow-origin")
+                    .and_then(|v| v.to_str().ok()),
+                Some(origin),
+                "{origin} must still be allowed"
+            );
+        }
+
+        handle.abort();
+        Ok(())
     }
 
     /// #562 / whalescale#256 — `PATCH /v1/threads/{id}` accepts the new
@@ -4623,10 +4916,8 @@ mod tests {
     /// `title` / `system_prompt` back to None.
     #[tokio::test]
     async fn patch_thread_accepts_extended_field_set() -> Result<()> {
-        let Some((addr, _runtime_threads, handle)) = spawn_test_server().await.unwrap() else {
-            return Ok(());
-        };
-        let client = reqwest::Client::new();
+        let (addr, _runtime_threads, handle) = spawn_test_server().await?;
+        let client = loopback_client();
 
         let created: serde_json::Value = client
             .post(format!("http://{addr}/v1/threads"))
@@ -4717,10 +5008,8 @@ mod tests {
     /// returns both.
     #[tokio::test]
     async fn list_threads_archived_only_filter_matches_only_archived() -> Result<()> {
-        let Some((addr, _runtime_threads, handle)) = spawn_test_server().await.unwrap() else {
-            return Ok(());
-        };
-        let client = reqwest::Client::new();
+        let (addr, _runtime_threads, handle) = spawn_test_server().await?;
+        let client = loopback_client();
 
         // Two threads — keep one active, archive the other.
         let active: serde_json::Value = client
@@ -4841,10 +5130,8 @@ mod tests {
     /// zero with empty buckets (never a 404).
     #[tokio::test]
     async fn usage_endpoint_returns_empty_aggregation_for_fresh_store() -> Result<()> {
-        let Some((addr, _runtime_threads, handle)) = spawn_test_server().await.unwrap() else {
-            return Ok(());
-        };
-        let client = reqwest::Client::new();
+        let (addr, _runtime_threads, handle) = spawn_test_server().await?;
+        let client = loopback_client();
 
         let body: serde_json::Value = client
             .get(format!("http://{addr}/v1/usage"))
@@ -4906,10 +5193,8 @@ mod tests {
 
     #[tokio::test]
     async fn models_endpoint_lists_registry() -> Result<()> {
-        let Some((addr, _runtime_threads, handle)) = spawn_test_server().await.unwrap() else {
-            return Ok(());
-        };
-        let client = reqwest::Client::new();
+        let (addr, _runtime_threads, handle) = spawn_test_server().await?;
+        let client = loopback_client();
         let models: serde_json::Value = client
             .get(format!("http://{addr}/v1/models"))
             .send()
@@ -4940,10 +5225,8 @@ mod tests {
 
     #[tokio::test]
     async fn runtime_info_reports_bind_state() -> Result<()> {
-        let Some((addr, _runtime_threads, handle)) = spawn_test_server().await.unwrap() else {
-            return Ok(());
-        };
-        let client = reqwest::Client::new();
+        let (addr, _runtime_threads, handle) = spawn_test_server().await?;
+        let client = loopback_client();
         let info: serde_json::Value = client
             .get(format!("http://{addr}/v1/runtime/info"))
             .send()
@@ -4966,17 +5249,14 @@ mod tests {
         let tmp = tempfile::tempdir()?;
         let root = tmp.path().to_path_buf();
         let sessions_dir = root.join("sessions");
-        let Some((addr, _runtime_threads, handle)) = spawn_test_server_with_root_token_and_mobile(
+        let (addr, _runtime_threads, handle) = spawn_test_server_with_root_token_and_mobile(
             root.clone(),
             sessions_dir.clone(),
             None,
             false,
         )
-        .await
-        .unwrap() else {
-            return Ok(());
-        };
-        let client = reqwest::Client::new();
+        .await?;
+        let client = loopback_client();
         let disabled = client
             .get(format!("http://{addr}/mobile"))
             .send()
@@ -4985,13 +5265,8 @@ mod tests {
         assert_eq!(disabled.status(), StatusCode::NOT_FOUND);
         handle.abort();
 
-        let Some((addr, _runtime_threads, handle)) =
-            spawn_test_server_with_root_token_and_mobile(root, sessions_dir, None, true)
-                .await
-                .unwrap()
-        else {
-            return Ok(());
-        };
+        let (addr, _runtime_threads, handle) =
+            spawn_test_server_with_root_token_and_mobile(root, sessions_dir, None, true).await?;
         let enabled = client
             .get(format!("http://{addr}/mobile"))
             .send()
@@ -5012,17 +5287,14 @@ mod tests {
         let root = tmp.path().to_path_buf();
         let sessions_dir = root.join("sessions");
         let token = "abc ABC+/?:=&%".to_string();
-        let Some((addr, _runtime_threads, handle)) = spawn_test_server_with_root_token_and_mobile(
+        let (addr, _runtime_threads, handle) = spawn_test_server_with_root_token_and_mobile(
             root,
             sessions_dir,
             Some(token.clone()),
             true,
         )
-        .await
-        .unwrap() else {
-            return Ok(());
-        };
-        let client = reqwest::Client::new();
+        .await?;
+        let client = loopback_client();
 
         let unauthorized = client
             .get(format!("http://{addr}/mobile"))
@@ -5058,14 +5330,9 @@ mod tests {
         let tmp = tempfile::tempdir()?;
         let root = tmp.path().to_path_buf();
         let sessions_dir = root.join("sessions");
-        let Some((addr, _runtime_threads, handle)) =
-            spawn_test_server_with_root_token_and_mobile(root, sessions_dir, None, true)
-                .await
-                .unwrap()
-        else {
-            return Ok(());
-        };
-        let client = reqwest::Client::new();
+        let (addr, _runtime_threads, handle) =
+            spawn_test_server_with_root_token_and_mobile(root, sessions_dir, None, true).await?;
+        let client = loopback_client();
 
         let page = client
             .get(format!("http://{addr}/mobile"))
@@ -5089,10 +5356,8 @@ mod tests {
 
     #[tokio::test]
     async fn decide_approval_404s_when_nothing_pending() -> Result<()> {
-        let Some((addr, _runtime_threads, handle)) = spawn_test_server().await.unwrap() else {
-            return Ok(());
-        };
-        let client = reqwest::Client::new();
+        let (addr, _runtime_threads, handle) = spawn_test_server().await?;
+        let client = loopback_client();
         let resp = client
             .post(format!("http://{addr}/v1/approvals/no_such_id"))
             .json(&json!({ "decision": "allow" }))
@@ -5107,10 +5372,8 @@ mod tests {
 
     #[tokio::test]
     async fn decide_approval_400s_on_bad_decision() -> Result<()> {
-        let Some((addr, _runtime_threads, handle)) = spawn_test_server().await.unwrap() else {
-            return Ok(());
-        };
-        let client = reqwest::Client::new();
+        let (addr, _runtime_threads, handle) = spawn_test_server().await?;
+        let client = loopback_client();
         let resp = client
             .post(format!("http://{addr}/v1/approvals/whatever"))
             .json(&json!({ "decision": "yolo" }))
@@ -5125,10 +5388,8 @@ mod tests {
 
     #[tokio::test]
     async fn decide_approval_delivers_to_runtime() -> Result<()> {
-        let Some((addr, runtime_threads, handle)) = spawn_test_server().await.unwrap() else {
-            return Ok(());
-        };
-        let client = reqwest::Client::new();
+        let (addr, runtime_threads, handle) = spawn_test_server().await?;
+        let client = loopback_client();
         let rx = runtime_threads.register_pending_approval_for_test("ext_id");
 
         let resp = client
@@ -5157,10 +5418,8 @@ mod tests {
 
     #[tokio::test]
     async fn skills_endpoint_includes_enabled_field() -> Result<()> {
-        let Some((addr, _runtime_threads, handle)) = spawn_test_server().await.unwrap() else {
-            return Ok(());
-        };
-        let client = reqwest::Client::new();
+        let (addr, _runtime_threads, handle) = spawn_test_server().await?;
+        let client = loopback_client();
         let body: serde_json::Value = client
             .get(format!("http://{addr}/v1/skills"))
             .send()
@@ -5182,10 +5441,8 @@ mod tests {
 
     #[tokio::test]
     async fn skill_toggle_endpoint_404s_for_unknown_skill() -> Result<()> {
-        let Some((addr, _runtime_threads, handle)) = spawn_test_server().await.unwrap() else {
-            return Ok(());
-        };
-        let client = reqwest::Client::new();
+        let (addr, _runtime_threads, handle) = spawn_test_server().await?;
+        let client = loopback_client();
         let resp = client
             .post(format!("http://{addr}/v1/skills/no-such-skill"))
             .json(&json!({ "enabled": false }))
@@ -5490,14 +5747,29 @@ mod tests {
         );
     }
 
+    /// `None` is a legitimate answer (no default route, no socket
+    /// permission); an answer must be an address a client can be sent to.
     #[test]
-    fn detect_lan_ip_returns_without_sending_traffic() {
+    fn detect_lan_ip_never_answers_the_wildcard_address() {
         // UDP connect only selects the outbound interface; no packet leaves.
-        let _ = detect_lan_ip();
+        if let Some(ip) = detect_lan_ip() {
+            let ip: std::net::Ipv4Addr = ip
+                .parse()
+                .unwrap_or_else(|_| panic!("detect_lan_ip answered {ip:?}, not an IPv4 address"));
+            assert_ne!(
+                ip,
+                std::net::Ipv4Addr::UNSPECIFIED,
+                "the LAN URL would print 0.0.0.0"
+            );
+        }
     }
 
+    /// Smoke only. The function prints, and a test cannot read `println!`
+    /// output back without a production-side extraction, so the rendered
+    /// lines are NOT asserted: this shows the loopback, token and QR paths
+    /// return, no more.
     #[test]
-    fn print_mobile_urls_renders_loopback_and_qr_branches() {
+    fn print_mobile_urls_smoke_tests_loopback_token_and_qr_branches() {
         let addr: SocketAddr = "127.0.0.1:8787".parse().unwrap();
         print_mobile_urls(addr, Some("tok en+"), true, false);
         print_mobile_urls(addr, Some("tok"), true, true);
@@ -5515,6 +5787,66 @@ mod tests {
             event: event.to_string(),
             payload,
         }
+    }
+
+    /// `/v1/stream` follows the turn through a lagging receiver: more than
+    /// a channel's worth of events while unpolled is reported, and the turn
+    /// is still followed — it used to end the stream with `error` + `done`
+    /// while the turn ran on.
+    #[tokio::test]
+    async fn turn_stream_follows_a_lagging_receiver() -> Result<()> {
+        use tokio::sync::broadcast;
+
+        let (tx, live) = broadcast::channel::<RuntimeEventRecord>(2);
+        // A kind the compat mapper drops: only the lag notice and the
+        // completion below reach the stream.
+        for seq in 0..5 {
+            let mut record = compat_record(
+                "item.delta",
+                json!({ "kind": "context_compaction", "delta": "x" }),
+            );
+            record.seq = seq;
+            let _ = tx.send(record);
+        }
+        let followed = follow_turn_events(live, "thr".to_string(), "turn".to_string(), 0);
+        let mut followed = std::pin::pin!(followed);
+        let first = followed
+            .next()
+            .await
+            .expect("a lag notice")
+            .expect("infallible");
+        assert!(format!("{first:?}").contains("lagged"), "{first:?}");
+
+        // A later seq than everything the receiver kept: the dedup below
+        // drops anything at or before the last delivered seq.
+        let mut completed = compat_record(
+            "turn.completed",
+            json!({ "turn": { "status": "completed" } }),
+        );
+        completed.seq = 9;
+        let _ = tx.send(completed);
+        let mut rest = Vec::new();
+        while let Some(event) = followed.next().await {
+            let event = event.expect("infallible");
+            let rendered = format!("{event:?}");
+            assert!(!rendered.contains("\"error\""), "{rendered}");
+            rest.push(rendered);
+        }
+        // Sending it drops one of the two events the small ring still held:
+        // that lag is reported too, then the completion ends the stream.
+        assert_eq!(
+            rest.iter()
+                .filter(|event| event.contains("turn.completed"))
+                .count(),
+            1,
+            "exactly one completion: {rest:?}"
+        );
+        assert!(
+            rest.iter()
+                .all(|event| event.contains("lagged") || event.contains("turn.completed")),
+            "{rest:?}"
+        );
+        Ok(())
     }
 
     #[test]
@@ -5653,7 +5985,7 @@ mod tests {
         let runtime_threads: SharedRuntimeThreadManager = Arc::new(RuntimeThreadManager::open(
             config.clone(),
             root.clone(),
-            RuntimeThreadManagerConfig::from_task_data_dir(root.join("runtime")),
+            isolated_manager_config(&root),
         )?);
         runtime_threads.attach_task_manager(manager.clone());
         let automations = Arc::new(Mutex::new(AutomationManager::open(
@@ -5687,6 +6019,29 @@ mod tests {
         std::env::temp_dir().join(format!("codesmith-runtime-api-direct-{}", Uuid::new_v4()))
     }
 
+    /// With `CODESMITH_RUNTIME_DIR` exported, the harnesses still keep their
+    /// thread store under the test's own root.
+    #[test]
+    fn harness_thread_store_ignores_the_runtime_dir_override() {
+        use codesmith_agent_runtime::test_support::{EnvVarGuard, lock_test_env};
+
+        let _env_lock = lock_test_env();
+        let elsewhere = tempfile::tempdir().unwrap();
+        let _override = EnvVarGuard::set("CODESMITH_RUNTIME_DIR", elsewhere.path());
+        let root = root();
+
+        // The production constructor follows the override...
+        assert_eq!(
+            RuntimeThreadManagerConfig::from_task_data_dir(root.join("runtime")).data_dir,
+            elsewhere.path()
+        );
+        // ...and the harness does not.
+        assert_eq!(
+            isolated_manager_config(&root).data_dir,
+            root.join("runtime")
+        );
+    }
+
     #[tokio::test]
     async fn health_and_runtime_info_handlers_answer_directly() {
         let health_json = health().await;
@@ -5705,6 +6060,14 @@ mod tests {
 
     #[tokio::test]
     async fn read_only_handlers_serve_an_empty_store() -> Result<()> {
+        // A scoped home, never the real one: unguarded, skills discovery
+        // reads `~/.codesmith/skills`.
+        let _env = codesmith_agent_runtime::test_support::HermeticEnv::new();
+        // Discovery also walks `~/.agents/skills` and `~/.claude/skills`
+        // through `dirs::home_dir`, which `CODESMITH_HOME` does not cover.
+        let home = tempfile::tempdir().unwrap();
+        let _home_guard =
+            codesmith_agent_runtime::test_support::EnvVarGuard::set("HOME", home.path());
         let root = root();
         let state = direct_state(root.clone(), root.join("sessions"))
             .await
@@ -5775,9 +6138,9 @@ mod tests {
 
         // Skills: empty registry, unknown skill toggle → 404.
         let skills = list_skills(State(state.clone())).await.unwrap();
-        // The bundled skills are always part of the registry; a fresh store
-        // merely has no user-installed ones.
-        assert!(!skills.skills.is_empty(), "bundled skills present");
+        // `install_system_skills` puts the bundle in the skills dir at CLI
+        // startup; this state was built without it, so the store is empty.
+        assert!(skills.skills.is_empty(), "a fresh store lists no skills");
         let toggle = set_skill_enabled(
             State(state.clone()),
             Path("nope-skill".to_string()),

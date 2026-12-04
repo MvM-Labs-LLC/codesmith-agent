@@ -451,14 +451,6 @@ mod tests {
     }
 
     #[test]
-    fn probe_executable_handles_multi_word_specs() {
-        // `py -3` should split correctly. The probe will fail on
-        // most non-Windows machines (no `py` launcher), which is
-        // fine — we're checking that the *split* doesn't crash.
-        let _ = probe_executable("py -3");
-    }
-
-    #[test]
     fn split_interpreter_spec_strips_args() {
         assert_eq!(
             split_interpreter_spec("python3"),
@@ -484,37 +476,69 @@ mod tests {
     }
 
     #[test]
-    fn python_resolver_is_cached_across_calls() {
-        // Whatever the first call returns, subsequent calls return
-        // the same value (cached). If this test ever flakes, the
-        // OnceLock semantics changed and we need to rethink the
-        // resolver.
-        let first = resolve_python_interpreter();
-        let second = resolve_python_interpreter();
-        assert_eq!(first, second);
+    fn python_resolver_matches_what_the_path_answers() {
+        // `Some` must be a candidate; `None` is only legitimate when no
+        // candidate answers `--version`. Either arm asserts something.
+        match resolve_python_interpreter() {
+            Some(name) => assert!(
+                PYTHON_CANDIDATES.contains(&name.as_str()),
+                "resolved {name:?} is not in PYTHON_CANDIDATES {PYTHON_CANDIDATES:?}"
+            ),
+            None => assert!(
+                !PYTHON_CANDIDATES
+                    .iter()
+                    .any(|candidate| probe_executable(candidate)),
+                "the resolver gave up while a candidate answers --version"
+            ),
+        }
+    }
+
+    /// A tool that is not on any machine: every default method agrees.
+    struct Missing;
+
+    impl ExternalTool for Missing {
+        fn candidates() -> &'static [&'static str] {
+            &[]
+        }
+
+        fn resolve() -> Option<String> {
+            None
+        }
+    }
+
+    /// A tool whose spec carries fixed arguments (`sh -c exit 0`).
+    struct ShellExit;
+
+    impl ExternalTool for ShellExit {
+        fn candidates() -> &'static [&'static str] {
+            &["sh -c exit 0"]
+        }
+
+        fn resolve() -> Option<String> {
+            Some("sh -c exit 0".to_string())
+        }
     }
 
     #[test]
-    fn python_resolver_returns_some_on_developer_machines() {
-        // CI hosts have Python; developer machines have Python.
-        // The one environment where this returns None is bare-bones
-        // Windows / minimal CI containers — fine, those just don't
-        // get code_execution registered, which is the whole point.
-        // We don't assert Some() because we don't want this test
-        // to fail in those environments. Instead we just confirm
-        // the resolver doesn't panic and returns a stable value.
-        let resolved = resolve_python_interpreter();
-        if let Some(name) = resolved {
-            assert!(
-                !name.is_empty(),
-                "resolved interpreter name must be non-empty"
-            );
-            // The resolved name must be one of our candidates.
-            assert!(
-                PYTHON_CANDIDATES.contains(&name.as_str()),
-                "resolved {name:?} is not in PYTHON_CANDIDATES {PYTHON_CANDIDATES:?}"
-            );
-        }
+    fn external_tool_default_methods_agree_when_the_tool_is_missing() {
+        assert!(!Missing::available());
+        assert!(Missing::command().is_none());
+        assert!(Missing::tokio_command().is_none());
+        assert_eq!(
+            Missing::output(&["--version"], &std::env::temp_dir())
+                .expect_err("no tool, no spawn")
+                .kind(),
+            std::io::ErrorKind::NotFound
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn external_tool_resolved_spec_splits_into_program_and_fixed_args() {
+        assert!(ShellExit::available());
+        // `sh -c exit 0 0`: the fixed args precede the call's own args.
+        let output = ShellExit::output(&["0"], &std::env::temp_dir()).expect("spawn");
+        assert!(output.status.success(), "`sh -c exit 0 0` exits 0");
     }
 
     // ===================================================================
@@ -574,104 +598,15 @@ mod tests {
     }
 
     #[test]
-    fn git_resolve_is_cached() {
-        let first = Git::resolve();
-        let second = Git::resolve();
-        assert_eq!(first, second);
-    }
-
-    #[test]
-    fn gh_resolve_is_cached() {
-        let first = Gh::resolve();
-        let second = Gh::resolve();
-        assert_eq!(first, second);
-    }
-
-    #[test]
-    fn python_trait_resolve_is_cached() {
-        let first = Python::resolve();
-        let second = Python::resolve();
-        assert_eq!(first, second);
-    }
-
-    #[test]
-    fn node_resolve_is_cached() {
-        let first = Node::resolve();
-        let second = Node::resolve();
-        assert_eq!(first, second);
-    }
-
-    #[test]
-    fn rustc_resolve_is_cached() {
-        let first = RustC::resolve();
-        let second = RustC::resolve();
-        assert_eq!(first, second);
-    }
-
-    #[test]
-    fn cargo_resolve_is_cached() {
-        let first = Cargo::resolve();
-        let second = Cargo::resolve();
-        assert_eq!(first, second);
-    }
-
-    #[test]
-    fn git_available_matches_resolve() {
-        assert_eq!(Git::available(), Git::resolve().is_some());
-    }
-
-    #[test]
-    fn python_available_matches_resolve() {
-        assert_eq!(Python::available(), Python::resolve().is_some());
-    }
-
-    #[test]
-    fn node_available_matches_resolve() {
-        assert_eq!(Node::available(), Node::resolve().is_some());
-    }
-
-    #[test]
-    fn rustc_available_matches_resolve() {
-        assert_eq!(RustC::available(), RustC::resolve().is_some());
-    }
-
-    #[test]
-    fn cargo_available_matches_resolve() {
-        assert_eq!(Cargo::available(), Cargo::resolve().is_some());
-    }
-
-    #[test]
-    fn git_command_returns_some_when_available() {
-        if Git::available() {
-            assert!(Git::command().is_some());
-        }
-    }
-
-    #[test]
-    fn python_command_returns_some_when_available() {
-        if Python::available() {
-            assert!(Python::command().is_some());
-        }
-    }
-
-    #[test]
-    fn python_tokio_command_returns_some_when_available() {
-        if Python::available() {
-            assert!(Python::tokio_command().is_some());
-        }
-    }
-
-    #[test]
-    fn node_tokio_command_returns_some_when_available() {
-        if Node::available() {
-            assert!(Node::tokio_command().is_some());
-        }
-    }
-
-    #[test]
     fn git_output_version_succeeds() {
-        // Only run when git is actually installed.
         if !Git::available() {
+            // The contract without the tool: a NotFound error, not a panic.
+            assert_eq!(
+                Git::output(&["--version"], &std::env::temp_dir())
+                    .expect_err("no git, no spawn")
+                    .kind(),
+                std::io::ErrorKind::NotFound
+            );
             return;
         }
         let tmp = std::env::temp_dir();
@@ -693,6 +628,12 @@ mod tests {
     #[test]
     fn python_output_version_succeeds() {
         if !Python::available() {
+            assert_eq!(
+                Python::output(&["--version"], &std::env::temp_dir())
+                    .expect_err("no python, no spawn")
+                    .kind(),
+                std::io::ErrorKind::NotFound
+            );
             return;
         }
         let tmp = std::env::temp_dir();
@@ -707,6 +648,12 @@ mod tests {
     #[test]
     fn node_output_version_succeeds() {
         if !Node::available() {
+            assert_eq!(
+                Node::output(&["--version"], &std::env::temp_dir())
+                    .expect_err("no node, no spawn")
+                    .kind(),
+                std::io::ErrorKind::NotFound
+            );
             return;
         }
         let tmp = std::env::temp_dir();
@@ -718,9 +665,7 @@ mod tests {
 
     #[test]
     fn cargo_output_version_succeeds() {
-        if !Cargo::available() {
-            return;
-        }
+        // No availability guard: cargo is running these tests.
         let tmp = std::env::temp_dir();
         let out = Cargo::output(&["--version"], &tmp);
         assert!(out.is_ok(), "cargo --version must spawn");
@@ -730,19 +675,43 @@ mod tests {
 
     #[test]
     fn external_tool_output_respects_cwd() {
-        // Verify that `output()` runs in the requested directory.
+        // `output()` runs in the requested directory: a fresh repository
+        // answers `rev-parse --show-toplevel` with its own path, and a
+        // directory outside any repository does not answer at all. With
+        // the cwd dropped, both answer for the process's own directory.
         if !Git::available() {
             return;
         }
-        let tmp = std::env::temp_dir();
-        let out = Git::output(&["rev-parse", "--show-toplevel"], &tmp);
-        assert!(out.is_ok(), "git rev-parse must spawn");
-        let out = out.unwrap();
-        // rev-parse --show-toplevel in a non-git dir should fail
-        // because temp_dir is not a git repo. That's expected.
-        // The key assertion: the command executed without IO errors.
-        // We don't assert success because temp_dir might or might not
-        // be inside a git worktree.
-        let _ = out; // just checking it didn't panic/IO-error
+        let repo = tempfile::tempdir().expect("repo tempdir");
+        assert!(
+            Git::output(&["init", "-q"], repo.path())
+                .expect("git init must spawn")
+                .status
+                .success(),
+            "git init must succeed in the temp repository"
+        );
+        let out = Git::output(&["rev-parse", "--show-toplevel"], repo.path())
+            .expect("git rev-parse must spawn");
+        assert!(
+            out.status.success(),
+            "inside the repository: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let toplevel = std::path::PathBuf::from(String::from_utf8_lossy(&out.stdout).trim());
+        // Canonicalize both sides: macOS's temp dir is a symlink
+        // (`/var` -> `/private/var`) and git prints the real path.
+        assert_eq!(
+            std::fs::canonicalize(&toplevel).ok(),
+            std::fs::canonicalize(repo.path()).ok(),
+            "the command must run in the requested directory"
+        );
+
+        let outside = tempfile::tempdir().expect("outside tempdir");
+        let out = Git::output(&["rev-parse", "--show-toplevel"], outside.path())
+            .expect("git rev-parse must spawn");
+        assert!(
+            !out.status.success(),
+            "outside any repository there is no toplevel"
+        );
     }
 }

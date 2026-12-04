@@ -12,9 +12,11 @@
 //! queries, and projections fold from it at load.
 
 // Background-task runtime — runs alongside the REPL. Raw stdio prints
-// here would still land in the alt-screen on whichever terminal the
-// foreground REPL happens to own. Route everything through `tracing::*`
-// instead — see `runtime_log` for the rationale.
+// here would land on whichever terminal the foreground REPL happens to
+// own, around its own output (the scroll-demon regression, #1085, was
+// first seen against the ratatui TUI this binary no longer ships). Route
+// everything through `tracing::*` instead — the binary's file log
+// (`logging::file_log`) records it in `~/.codesmith/logs/`.
 #![deny(clippy::print_stdout)]
 #![deny(clippy::print_stderr)]
 
@@ -44,7 +46,7 @@ use crate::models::{ContentBlock, Message, SystemPrompt, Usage};
 use crate::task_manager::wrap_task_manager;
 use crate::tools::plan::new_shared_plan_state;
 use crate::tools::todo::new_shared_todo_list;
-use codesmith_agent_runtime::ops::Op;
+use codesmith_agent_runtime::ops::{Op, TurnPosture};
 use codesmith_agent_runtime::tool_state::goal::{
     GoalSnapshot, SharedGoalState, new_shared_goal_state, new_shared_goal_state_from_host,
 };
@@ -237,8 +239,7 @@ pub struct QueuedItemRecord {
     pub text: String,
     /// The attachment intake's content appendix (durable file references
     /// folded into the engine message at drain). `None` once the item has
-    /// no attachments, including after a text-only edit (upstream parity:
-    /// an edit drops attachments).
+    /// no attachments; a text-only edit keeps the attachments as enqueued.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub appendix: Option<String>,
     /// Content-addressed image store paths handed to the engine at drain.
@@ -338,6 +339,14 @@ pub struct TurnRecord {
     pub tool_catalog: Option<Vec<crate::models::Tool>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub base_url: Option<String>,
+    /// The model the turn ran on: the request's resolved model (a
+    /// per-turn override or an `auto` route), replaced by the model the
+    /// engine reports at completion. Usage is priced and bucketed by it,
+    /// not by whatever the thread's model is later. `None` on records
+    /// written before the field existed — the thread's model answers for
+    /// them — and on turns that name no model.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -399,7 +408,7 @@ pub struct RuntimeThreadStore {
     items_dir: PathBuf,
     events_dir: PathBuf,
     state_path: PathBuf,
-    state: Arc<Mutex<RuntimeStoreState>>,
+    state: Arc<StdMutex<RuntimeStoreState>>,
 }
 
 impl RuntimeThreadStore {
@@ -435,7 +444,7 @@ impl RuntimeThreadStore {
             items_dir,
             events_dir,
             state_path,
-            state: Arc::new(Mutex::new(state)),
+            state: Arc::new(StdMutex::new(state)),
         })
     }
 
@@ -610,8 +619,44 @@ impl RuntimeThreadStore {
         Ok(out)
     }
 
+    /// A turn's items, oldest first. One file per item, through the ids
+    /// the turn record keeps (`TurnRecord::item_ids`); the shared `items/`
+    /// directory is not scanned. A record with no ids is empty or
+    /// predates the field, so the directory answers for it — nothing an
+    /// older build wrote disappears from a thread view.
     pub fn list_items_for_turn(&self, turn_id: &str) -> Result<Vec<TurnItemRecord>> {
         validated_record_id(turn_id, "turn id")?;
+        let turn = self.load_turn(turn_id)?;
+        let mut out = Vec::new();
+        if turn.item_ids.is_empty() {
+            out.extend(self.scan_items_for_turn(turn_id)?);
+        } else {
+            for item_id in &turn.item_ids {
+                let path = self.item_path(item_id)?;
+                // A listed item whose file is gone was simply absent
+                // from the directory scan; it stays absent, said so.
+                if !path.exists() {
+                    tracing::warn!(
+                        target: "codesmith_runtime_threads",
+                        item_id = %item_id,
+                        "turn lists an item whose file is missing"
+                    );
+                    continue;
+                }
+                out.push(self.load_item(item_id)?);
+            }
+        }
+        out.sort_by(|a, b| {
+            let left = a.started_at.unwrap_or_else(Utc::now);
+            let right = b.started_at.unwrap_or_else(Utc::now);
+            left.cmp(&right)
+        });
+        Ok(out)
+    }
+
+    /// The reading from before `item_ids`: parse every file in `items/`
+    /// and keep the ones that name `turn_id`.
+    fn scan_items_for_turn(&self, turn_id: &str) -> Result<Vec<TurnItemRecord>> {
         let mut out = Vec::new();
         for entry in fs::read_dir(&self.items_dir)
             .with_context(|| format!("Failed to read {}", self.items_dir.display()))?
@@ -647,8 +692,7 @@ impl RuntimeThreadStore {
     /// Completed `create_goal`/`update_goal` items of one thread, oldest
     /// first — the goal-journal slice `goal_seed_from_items` consumes. Two
     /// directory scans total (turns, then one pass over items filtered by
-    /// the thread's turn ids), unlike `get_thread_detail`, which re-scans
-    /// the whole items directory once per turn.
+    /// the thread's turn ids).
     pub fn goal_items_for_thread(&self, thread_id: &str) -> Result<Vec<TurnItemRecord>> {
         let turn_ids: HashSet<String> = self
             .list_turns_for_thread(thread_id)?
@@ -695,12 +739,46 @@ impl RuntimeThreadStore {
         Ok(out)
     }
 
+    /// Append one event line to the thread's journal. The file work — the
+    /// state rewrite, the torn-tail repair, the append and its fsync — runs
+    /// on the blocking pool: this is called for every streamed delta, and
+    /// inline it spent three fsyncs per token chunk on a runtime worker,
+    /// under the store-wide lock every thread's events share.
     pub async fn append_event(
+        self: &Arc<Self>,
+        thread_id: &str,
+        turn_id: Option<&str>,
+        item_id: Option<&str>,
+        event: impl Into<String> + Send + 'static,
+        payload: Value,
+    ) -> Result<RuntimeEventRecord> {
+        let store = Arc::clone(self);
+        let thread_id = thread_id.to_string();
+        let turn_id = turn_id.map(ToString::to_string);
+        let item_id = item_id.map(ToString::to_string);
+        let event = event.into();
+        tokio::task::spawn_blocking(move || {
+            store.append_event_blocking(
+                &thread_id,
+                turn_id.as_deref(),
+                item_id.as_deref(),
+                event,
+                payload,
+            )
+        })
+        .await?
+    }
+
+    /// `append_event`'s body, synchronous. The state lock is a std mutex
+    /// held across the tail repair and the append: concurrent appenders
+    /// (turn monitor, HTTP handlers, the workflow recorder) must not
+    /// interleave the torn-tail check with another writer's partial line.
+    fn append_event_blocking(
         &self,
         thread_id: &str,
         turn_id: Option<&str>,
         item_id: Option<&str>,
-        event: impl Into<String>,
+        event: String,
         payload: Value,
     ) -> Result<RuntimeEventRecord> {
         validated_record_id(thread_id, "thread id")?;
@@ -712,7 +790,10 @@ impl RuntimeThreadStore {
         }
         let path = self.events_path(thread_id)?;
 
-        let mut state = self.state.lock().await;
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let seq = state.next_seq;
         state.next_seq = state.next_seq.saturating_add(1);
         write_json_atomic(&self.state_path, &*state)?;
@@ -724,14 +805,10 @@ impl RuntimeThreadStore {
             thread_id: thread_id.to_string(),
             turn_id: turn_id.map(ToString::to_string),
             item_id: item_id.map(ToString::to_string),
-            event: event.into(),
+            event,
             payload,
         };
 
-        // The seq-allocating state lock is held across the tail repair and
-        // the append: concurrent appenders (turn monitor, HTTP handlers,
-        // the workflow recorder) must not interleave the torn-tail check
-        // with another writer's partial line.
         if path.exists() {
             // A crash mid-write can leave bytes without the closing newline;
             // appending after it would fuse the fragment into an unreadable
@@ -810,9 +887,12 @@ impl RuntimeThreadStore {
         Ok(out)
     }
 
-    pub async fn current_seq(&self) -> u64 {
-        let state = self.state.lock().await;
-        state.next_seq.saturating_sub(1)
+    pub fn current_seq(&self) -> u64 {
+        self.state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .next_seq
+            .saturating_sub(1)
     }
 }
 
@@ -1259,11 +1339,22 @@ pub type SharedRuntimeThreadManager = Arc<RuntimeThreadManager>;
 /// - `RuntimeThreadManager::active` — protects the set of loaded engine handles.
 ///
 /// **No code path holds both locks simultaneously.** The `state` lock is only
-/// acquired inside `RuntimeThreadStore::append_event` (where it is explicitly
-/// dropped before any I/O) and `current_seq`. All `emit_event` calls (which
-/// call `append_event`) happen *after* `active` has been released. If you add
-/// new code that touches both, always acquire `state` before `active` to
-/// preserve a consistent ordering.
+/// acquired inside `RuntimeThreadStore::append_event_blocking` (held across
+/// its tail repair, append and fsync by design) and `current_seq`. All
+/// `emit_event` calls (which call `append_event`) happen *after* `active` has
+/// been released. If you add new code that touches both, always acquire
+/// `state` before `active` to preserve a consistent ordering.
+///
+/// # Known limitation
+///
+/// Only the event journal runs off the runtime thread: `append_event`
+/// moves its file work to the blocking pool, because it is written for
+/// every streamed delta — except `turn.completed`, appended in the
+/// same step as the terminal turn record so the two are never seen
+/// apart. The per-item and per-request store reads and writes
+/// (`save_item`, `load_turn`, `save_thread`, the directory listings)
+/// are still called inline from async functions and block a runtime
+/// worker for their fsyncs.
 #[derive(Clone)]
 pub struct RuntimeThreadManager {
     config: Config,
@@ -1277,7 +1368,7 @@ pub struct RuntimeThreadManager {
     cancel_token: CancellationToken,
     task_manager: Arc<StdMutex<Option<crate::task_manager::SharedTaskManager>>>,
     automations: Arc<StdMutex<Option<crate::automation_manager::SharedAutomationManager>>>,
-    pending_approvals: Arc<StdMutex<HashMap<String, oneshot::Sender<ExternalApprovalDecision>>>>,
+    pending_approvals: Arc<StdMutex<HashMap<String, PendingApproval>>>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1291,6 +1382,14 @@ enum RuntimeApprovalDecision {
 pub enum ExternalApprovalDecision {
     Allow { remember: bool },
     Deny { remember: bool },
+}
+
+/// One approval the runtime is waiting on for a client decision.
+struct PendingApproval {
+    /// The runtime turn it belongs to. `interrupt_turn` cancels by turn:
+    /// the engine's approval ids give it nothing to match on.
+    turn_id: String,
+    tx: oneshot::Sender<ExternalApprovalDecision>,
 }
 
 impl RuntimeThreadManager {
@@ -1424,10 +1523,17 @@ impl RuntimeThreadManager {
     fn register_pending_approval(
         &self,
         approval_id: &str,
+        turn_id: &str,
     ) -> oneshot::Receiver<ExternalApprovalDecision> {
         let (tx, rx) = oneshot::channel();
         if let Ok(mut map) = self.pending_approvals.lock() {
-            map.insert(approval_id.to_string(), tx);
+            map.insert(
+                approval_id.to_string(),
+                PendingApproval {
+                    turn_id: turn_id.to_string(),
+                    tx,
+                },
+            );
         }
         rx
     }
@@ -1438,13 +1544,22 @@ impl RuntimeThreadManager {
         }
     }
 
+    /// Drop every approval waiting on `turn_id`. Dropping the sender ends
+    /// the reader's wait at once: it takes its no-decision branch and reads
+    /// on to the `TurnComplete` the interrupted turn already pushed.
+    fn cancel_pending_approvals_for_turn(&self, turn_id: &str) {
+        if let Ok(mut map) = self.pending_approvals.lock() {
+            map.retain(|_, pending| pending.turn_id != turn_id);
+        }
+    }
+
     pub fn deliver_external_approval(
         &self,
         approval_id: &str,
         decision: ExternalApprovalDecision,
     ) -> bool {
         let sender = match self.pending_approvals.lock() {
-            Ok(mut map) => map.remove(approval_id),
+            Ok(mut map) => map.remove(approval_id).map(|pending| pending.tx),
             Err(_) => return false,
         };
         match sender {
@@ -1490,19 +1605,19 @@ impl RuntimeThreadManager {
         &self,
         approval_id: &str,
     ) -> oneshot::Receiver<ExternalApprovalDecision> {
-        self.register_pending_approval(approval_id)
+        self.register_pending_approval(approval_id, "")
     }
 
     async fn remember_thread_auto_approve(&self, thread_id: &str) {
-        let Ok(mut thread) = self.store.load_thread(thread_id) else {
-            return;
-        };
-        if thread.auto_approve {
-            return;
-        }
-        thread.auto_approve = true;
-        thread.updated_at = Utc::now();
-        if let Err(err) = self.store.save_thread(&thread) {
+        let flipped = self
+            .update_thread_record(thread_id, |thread| {
+                if !thread.auto_approve {
+                    thread.auto_approve = true;
+                    thread.updated_at = Utc::now();
+                }
+            })
+            .await;
+        if let Err(err) = flipped {
             tracing::warn!(
                 "Failed to persist auto_approve flip for thread {}: {}",
                 thread_id,
@@ -1530,20 +1645,47 @@ impl RuntimeThreadManager {
         thread_id: &str,
         turn_id: Option<&str>,
         item_id: Option<&str>,
-        event: impl Into<String>,
+        event: impl Into<String> + Send + 'static,
         payload: Value,
     ) -> Result<RuntimeEventRecord> {
         let record = self
             .store
             .append_event(thread_id, turn_id, item_id, event, payload)
             .await?;
+        self.broadcast_event(&record);
+        Ok(record)
+    }
+
+    /// `emit_event` that stays on the caller's thread, for the one event
+    /// that must land in the same step as the record it announces:
+    /// `turn.completed` follows the terminal turn save, and a reader that
+    /// sees the terminal record must also see the event. One journal append
+    /// per turn stays inline, like the record writes around it.
+    fn emit_event_inline(
+        &self,
+        thread_id: &str,
+        turn_id: Option<&str>,
+        event: &str,
+        payload: Value,
+    ) -> Result<RuntimeEventRecord> {
+        let record = self.store.append_event_blocking(
+            thread_id,
+            turn_id,
+            None,
+            event.to_string(),
+            payload,
+        )?;
+        self.broadcast_event(&record);
+        Ok(record)
+    }
+
+    fn broadcast_event(&self, record: &RuntimeEventRecord) {
         if let Err(e) = self.event_tx.send(record.clone()) {
             tracing::debug!(
                 "Runtime event broadcast failed (no receivers or channel full): {}",
                 e
             );
         }
-        Ok(record)
     }
 
     pub async fn create_thread(&self, req: CreateThreadRequest) -> Result<ThreadRecord> {
@@ -1622,8 +1764,9 @@ impl RuntimeThreadManager {
 
     /// Aggregate token + cost usage across all threads/turns inside the time
     /// range `[since, until]`. Each turn's cost is computed via
-    /// `pricing::calculate_turn_cost_from_usage` using the *thread*'s model
-    /// (turns inherit it). Whalescale#261 / #564.
+    /// `pricing::calculate_turn_cost_from_usage` using the model the turn
+    /// ran on (`TurnRecord::model`: a per-turn override or an `auto` route;
+    /// the thread's model for records without one). Whalescale#261 / #564.
     ///
     /// Buckets are sorted by ascending key for deterministic output. Empty
     /// ranges produce empty `buckets` (never an error).
@@ -1661,11 +1804,10 @@ impl RuntimeThreadManager {
                 let reasoning = usage.reasoning_tokens.unwrap_or(0) as u64;
                 let input = usage.input_tokens as u64;
                 let output = usage.output_tokens as u64;
-                let cost = codesmith_agent_runtime::pricing::calculate_turn_cost_from_usage(
-                    &thread.model,
-                    usage,
-                )
-                .unwrap_or(0.0);
+                let model = turn.model.as_deref().unwrap_or(thread.model.as_str());
+                let cost =
+                    codesmith_agent_runtime::pricing::calculate_turn_cost_from_usage(model, usage)
+                        .unwrap_or(0.0);
 
                 totals.input_tokens += input;
                 totals.output_tokens += output;
@@ -1676,8 +1818,8 @@ impl RuntimeThreadManager {
 
                 let key = match group_by {
                     UsageGroupBy::Day => turn.created_at.format("%Y-%m-%d").to_string(),
-                    UsageGroupBy::Model => thread.model.clone(),
-                    UsageGroupBy::Provider => provider_label_for_model(&thread.model).to_string(),
+                    UsageGroupBy::Model => model.to_string(),
+                    UsageGroupBy::Provider => provider_label_for_model(model).to_string(),
                     UsageGroupBy::Thread => thread.id.clone(),
                 };
                 let bucket = buckets.entry(key.clone()).or_insert_with(|| UsageBucket {
@@ -1740,72 +1882,115 @@ impl RuntimeThreadManager {
             bail!("mode must not be empty");
         }
 
-        let mut thread = self.get_thread(id).await?;
-        let mut changes = serde_json::Map::new();
+        // Applied to the record as it is on disk now, never to a copy read
+        // earlier: only the patched fields may change.
+        let (thread, changes) = self
+            .update_thread_record(id, |thread| {
+                let mut changes = serde_json::Map::new();
 
-        if let Some(archived) = req.archived
-            && thread.archived != archived
+                if let Some(archived) = req.archived
+                    && thread.archived != archived
+                {
+                    thread.archived = archived;
+                    changes.insert("archived".to_string(), json!(archived));
+                }
+                if let Some(allow_shell) = req.allow_shell
+                    && thread.allow_shell != allow_shell
+                {
+                    thread.allow_shell = allow_shell;
+                    changes.insert("allow_shell".to_string(), json!(allow_shell));
+                }
+                if let Some(trust_mode) = req.trust_mode
+                    && thread.trust_mode != trust_mode
+                {
+                    thread.trust_mode = trust_mode;
+                    changes.insert("trust_mode".to_string(), json!(trust_mode));
+                }
+                if let Some(auto_approve) = req.auto_approve
+                    && thread.auto_approve != auto_approve
+                {
+                    thread.auto_approve = auto_approve;
+                    changes.insert("auto_approve".to_string(), json!(auto_approve));
+                }
+                if let Some(model) = req.model
+                    && thread.model != model
+                {
+                    thread.model = model.clone();
+                    changes.insert("model".to_string(), json!(model));
+                }
+                if let Some(mode) = req.mode
+                    && thread.mode != mode
+                {
+                    thread.mode = mode.clone();
+                    changes.insert("mode".to_string(), json!(mode));
+                }
+                if let Some(title) = req.title {
+                    // Empty string clears a previously-set title and reverts to derived.
+                    let new_title = if title.trim().is_empty() {
+                        None
+                    } else {
+                        Some(title)
+                    };
+                    if thread.title != new_title {
+                        thread.title = new_title.clone();
+                        changes.insert("title".to_string(), json!(new_title));
+                    }
+                }
+                if let Some(system_prompt) = req.system_prompt {
+                    let new_sys = if system_prompt.trim().is_empty() {
+                        None
+                    } else {
+                        Some(system_prompt)
+                    };
+                    if thread.system_prompt != new_sys {
+                        thread.system_prompt = new_sys.clone();
+                        changes.insert("system_prompt".to_string(), json!(new_sys));
+                    }
+                }
+
+                if !changes.is_empty() {
+                    thread.updated_at = Utc::now();
+                }
+                changes
+            })
+            .await?;
+
+        // A posture change on a loaded thread reaches the engine without a
+        // turn, so a turn it synthesizes while idle runs under it. The
+        // reader's approval auto-decision already reads this record; the
+        // engine's own posture — mode, tool surface, trust — used to move
+        // only with the next real turn.
+        if changes
+            .keys()
+            .any(|key| POSTURE_FIELDS.contains(&key.as_str()))
         {
-            thread.archived = archived;
-            changes.insert("archived".to_string(), json!(archived));
-        }
-        if let Some(allow_shell) = req.allow_shell
-            && thread.allow_shell != allow_shell
-        {
-            thread.allow_shell = allow_shell;
-            changes.insert("allow_shell".to_string(), json!(allow_shell));
-        }
-        if let Some(trust_mode) = req.trust_mode
-            && thread.trust_mode != trust_mode
-        {
-            thread.trust_mode = trust_mode;
-            changes.insert("trust_mode".to_string(), json!(trust_mode));
-        }
-        if let Some(auto_approve) = req.auto_approve
-            && thread.auto_approve != auto_approve
-        {
-            thread.auto_approve = auto_approve;
-            changes.insert("auto_approve".to_string(), json!(auto_approve));
-        }
-        if let Some(model) = req.model
-            && thread.model != model
-        {
-            thread.model = model.clone();
-            changes.insert("model".to_string(), json!(model));
-        }
-        if let Some(mode) = req.mode
-            && thread.mode != mode
-        {
-            thread.mode = mode.clone();
-            changes.insert("mode".to_string(), json!(mode));
-        }
-        if let Some(title) = req.title {
-            // Empty string clears a previously-set title and reverts to derived.
-            let new_title = if title.trim().is_empty() {
-                None
-            } else {
-                Some(title)
-            };
-            if thread.title != new_title {
-                thread.title = new_title.clone();
-                changes.insert("title".to_string(), json!(new_title));
-            }
-        }
-        if let Some(system_prompt) = req.system_prompt {
-            let new_sys = if system_prompt.trim().is_empty() {
-                None
-            } else {
-                Some(system_prompt)
-            };
-            if thread.system_prompt != new_sys {
-                thread.system_prompt = new_sys.clone();
-                changes.insert("system_prompt".to_string(), json!(new_sys));
+            let engine = self
+                .active
+                .lock()
+                .await
+                .engines
+                .get(id)
+                .map(|state| state.engine.clone());
+            if let Some(engine) = engine {
+                let posture = thread_posture(
+                    parse_mode(&thread.mode),
+                    thread.allow_shell,
+                    thread.trust_mode,
+                    thread.auto_approve,
+                );
+                if let Err(err) = engine.send(Op::ChangeMode { posture }).await {
+                    // The record is the source of truth and is already
+                    // updated; a dead engine is rebuilt from it at the
+                    // thread's next use.
+                    tracing::warn!(
+                        "failed to record the patched posture with thread '{}': {err:#}",
+                        thread.id
+                    );
+                }
             }
         }
 
         if !changes.is_empty() {
-            thread.updated_at = Utc::now();
-            self.save_thread_queue_synced(&mut thread).await?;
             self.emit_event(
                 &thread.id,
                 None,
@@ -1829,7 +2014,7 @@ impl RuntimeThreadManager {
         for turn in &turns {
             items.extend(self.store.list_items_for_turn(&turn.id)?);
         }
-        let latest_seq = self.store.current_seq().await;
+        let latest_seq = self.store.current_seq();
         let queue = thread.queue.clone();
         Ok(ThreadDetail {
             thread,
@@ -2069,6 +2254,10 @@ impl RuntimeThreadManager {
         forked.updated_at = now;
         forked.latest_turn_id = None;
         forked.archived = false;
+        // Prompts parked on the source belong to the source: an inherited
+        // queue would run them a second time on the fork, against the same
+        // workspace, with no `queue.updated` record on the fork's stream.
+        forked.queue = Vec::new();
         self.store.save_thread(&forked)?;
 
         let source_turns = self.store.list_turns_for_thread(&source.id)?;
@@ -2188,6 +2377,10 @@ impl RuntimeThreadManager {
         forked.updated_at = now;
         forked.latest_turn_id = None;
         forked.archived = false;
+        // Prompts parked on the source belong to the source: an inherited
+        // queue would run them a second time on the fork, against the same
+        // workspace, with no `queue.updated` record on the fork's stream.
+        forked.queue = Vec::new();
         self.store.save_thread(&forked)?;
 
         for source_turn in source_turns.iter().take(target_turn_idx) {
@@ -2234,8 +2427,11 @@ impl RuntimeThreadManager {
         thread_id: &str,
         messages: &[Message],
     ) -> Result<()> {
-        let mut thread = self.get_thread(thread_id).await?;
+        // Checked to exist; updated at the end by field (see
+        // `update_thread_record`), never written back from this copy.
+        self.get_thread(thread_id).await?;
         let now = Utc::now();
+        let mut last_turn_id = None;
 
         let mut user_buf: Vec<String> = Vec::new();
         let mut pending_pairs: Vec<(String, Option<String>)> = Vec::new();
@@ -2339,13 +2535,20 @@ impl RuntimeThreadManager {
                 steer_count: 0,
                 tool_catalog: None,
                 base_url: None,
+                model: None,
             })?;
 
-            thread.latest_turn_id = Some(turn_id);
-            thread.updated_at = now;
+            last_turn_id = Some(turn_id);
         }
 
-        self.store.save_thread(&thread)?;
+        self.update_thread_record(thread_id, |thread| {
+            if let Some(turn_id) = last_turn_id {
+                thread.latest_turn_id = Some(turn_id);
+                thread.updated_at = now;
+            }
+        })
+        .await?;
+        let thread = self.get_thread(thread_id).await?;
         self.emit_event(
             thread_id,
             None,
@@ -2430,10 +2633,16 @@ impl RuntimeThreadManager {
         } else {
             (requested_model, None)
         };
+        // The record as it is now: a `PATCH` that landed while this launch
+        // waited on the engine load or the route must govern the turn it
+        // launches — turning `auto_approve` off is the case that matters.
+        thread = self.get_thread(thread_id).await?;
         let allow_shell = req_allow_shell.unwrap_or(thread.allow_shell);
         let trust_mode = req_trust_mode.unwrap_or(thread.trust_mode);
         let auto_approve = req_auto_approve.unwrap_or(thread.auto_approve);
-        let settings = crate::settings::Settings::load().unwrap_or_default();
+        let settings = crate::settings::Settings::load_off_runtime()
+            .await
+            .unwrap_or_default();
         let show_thinking = settings.show_thinking;
         let is_simple = settings.is_simple;
 
@@ -2455,6 +2664,7 @@ impl RuntimeThreadManager {
             steer_count: 0,
             tool_catalog: None,
             base_url: None,
+            model: Some(model.clone()),
         };
 
         let user_item_id = format!("item_{}", &Uuid::new_v4().to_string()[..8]);
@@ -2503,10 +2713,11 @@ impl RuntimeThreadManager {
         let launched: Result<()> = async {
             self.store.save_item(&user_item)?;
             self.store.save_turn(&turn)?;
-
-            thread.latest_turn_id = Some(turn_id.clone());
-            thread.updated_at = now;
-            self.save_thread_queue_synced(&mut thread).await?;
+            self.update_thread_record(thread_id, |thread| {
+                thread.latest_turn_id = Some(turn_id.clone());
+                thread.updated_at = now;
+            })
+            .await?;
 
             self.emit_event(
                 thread_id,
@@ -2533,29 +2744,26 @@ impl RuntimeThreadManager {
             )
             .await?;
 
+            let posture = thread_posture(mode, allow_shell, trust_mode, auto_approve);
             engine
                 .send(Op::SendMessage {
                     content: content.clone(),
                     image_paths,
-                    mode,
+                    mode: posture.mode,
                     model: model.clone(),
                     goal_objective: None,
                     reasoning_effort: reasoning_effort.clone(),
                     reasoning_effort_auto: auto_model,
                     auto_model,
-                    allow_shell,
-                    trust_mode,
-                    auto_approve,
+                    allow_shell: posture.allow_shell,
+                    trust_mode: posture.trust_mode,
+                    auto_approve: posture.auto_approve,
                     translation_enabled: false,
                     show_thinking,
                     is_simple,
-                    allowed_tools: None,
-                    blocked_tools: Vec::new(),
-                    approval_mode: if auto_approve {
-                        codesmith_agent_runtime::mode::ApprovalMode::Auto
-                    } else {
-                        codesmith_agent_runtime::mode::ApprovalMode::Suggest
-                    },
+                    allowed_tools: posture.allowed_tools,
+                    blocked_tools: posture.blocked_tools,
+                    approval_mode: posture.approval_mode,
                 })
                 .await
                 .map_err(|e| anyhow!("Failed to start turn: {e}"))
@@ -2605,6 +2813,12 @@ impl RuntimeThreadManager {
                 .cancel_with_reason(CancelReason::External);
             touch_lru(&mut active.lru, thread_id);
         }
+
+        // The engine's approval wait is cancellation-aware, so the turn
+        // ends at once; the reader that owns it is parked on the decision
+        // channel until a client answers, shutdown, or the timeout. Drop
+        // this turn's pending approvals so it reads on now.
+        self.cancel_pending_approvals_for_turn(turn_id);
 
         self.emit_event(
             thread_id,
@@ -2747,21 +2961,32 @@ impl RuntimeThreadManager {
         state.active_turn.is_some() || state.engine.turn_in_flight()
     }
 
-    /// Whole-record save that keeps the queue's two homes consistent: the
-    /// in-memory mirror owns the queue while the engine is loaded
-    /// (`mutate_queue` syncs record←mirror under the `active` lock), so a
-    /// caller's snapshot saved outside that lock would revert a prompt parked
-    /// in the gap — most visibly `launch_turn`, whose pre-claim auto-routing
-    /// can hold the window open for a model call's duration, erasing the
-    /// parked item from the durable record (a restart or LRU eviction would
-    /// then lose the user's prompt). Sync the queue from the mirror and save
-    /// under the same lock `mutate_queue` serializes on.
-    async fn save_thread_queue_synced(&self, thread: &mut ThreadRecord) -> Result<()> {
-        let mut active = self.active.lock().await;
-        if let Some(state) = active.engines.get_mut(&thread.id) {
-            thread.queue = state.queue.clone();
+    /// Apply `apply` to the thread's record as it is on disk NOW, save it,
+    /// and return it together with `apply`'s own result. Runs under the
+    /// `active` lock `mutate_queue` serializes on, with the queue mirrored
+    /// from the in-memory state (the mirror owns the queue while the engine
+    /// is loaded). Every caller changes one or two known fields; a caller
+    /// that wrote its own earlier copy back instead would revert whatever
+    /// landed while it waited on an engine load or a model call — most
+    /// visibly a `PATCH` answered 200 a moment before.
+    async fn update_thread_record<T>(
+        &self,
+        thread_id: &str,
+        apply: impl FnOnce(&mut ThreadRecord) -> T,
+    ) -> Result<(ThreadRecord, T)> {
+        let active = self.active.lock().await;
+        // The same context `get_thread` adds: `map_thread_err` maps it to
+        // 404, where the bare read error became a 400.
+        let mut thread = self
+            .store
+            .load_thread(thread_id)
+            .with_context(|| format!("Thread not found: {thread_id}"))?;
+        if let Some(queue) = active.engines.get(thread_id).map(|state| &state.queue) {
+            thread.queue = queue.clone();
         }
-        self.store.save_thread(thread)
+        let value = apply(&mut thread);
+        self.store.save_thread(&thread)?;
+        Ok((thread, value))
     }
 
     /// Apply one mutation to a loaded thread's queue. The closure sees the
@@ -2771,7 +2996,8 @@ impl RuntimeThreadManager {
     /// the engine is loaded; the thread record is overwritten from it
     /// inside the same `active` lock, so the two homes cannot disagree (the
     /// record load/save takes no store lock — the module's lock-ordering
-    /// invariant concerns `store::state`, which only `append_event` takes),
+    /// invariant concerns `store::state`, which only `append_event_blocking`
+    /// takes),
     /// and `queue.updated` is emitted after the lock is released.
     async fn mutate_queue<T>(
         &self,
@@ -2988,9 +3214,8 @@ impl RuntimeThreadManager {
     /// `POST /threads/{id}/queue/{item_id}/steer`: pull one queued item out
     /// and steer the running turn with it (upstream's queue steer). The pop
     /// is durable before the steer is sent; a steer the engine refuses puts
-    /// the item back at the head. Text-only items only — the steer channel
-    /// takes text, so an attachment-carrying item refuses loudly instead of
-    /// silently dropping its files.
+    /// the item back at the head. Attachments ride along: image store paths
+    /// on the steer payload, the appendix folded into the text.
     pub async fn steer_queued(&self, thread_id: &str, item_id: &str) -> Result<TurnRecord> {
         let thread = self.get_thread(thread_id).await?;
         self.ensure_engine_loaded(&thread).await?;
@@ -3046,7 +3271,7 @@ impl RuntimeThreadManager {
         thread_id: &str,
         req: CompactThreadRequest,
     ) -> Result<TurnRecord> {
-        let mut thread = self.get_thread(thread_id).await?;
+        let thread = self.get_thread(thread_id).await?;
         let engine = self.ensure_engine_loaded(&thread).await?;
 
         let now = Utc::now();
@@ -3071,6 +3296,7 @@ impl RuntimeThreadManager {
             steer_count: 0,
             tool_catalog: None,
             base_url: None,
+            model: None,
         };
 
         // Check-and-claim under one lock (see `start_turn`). A compaction
@@ -3095,10 +3321,11 @@ impl RuntimeThreadManager {
 
         let launched: Result<()> = async {
             self.store.save_turn(&turn)?;
-
-            thread.latest_turn_id = Some(turn_id.clone());
-            thread.updated_at = now;
-            self.save_thread_queue_synced(&mut thread).await?;
+            self.update_thread_record(thread_id, |thread| {
+                thread.latest_turn_id = Some(turn_id.clone());
+                thread.updated_at = now;
+            })
+            .await?;
 
             self.emit_event(
                 thread_id,
@@ -3172,7 +3399,9 @@ impl RuntimeThreadManager {
             .lsp
             .clone()
             .map(crate::config::LspConfigToml::into_runtime);
-        let settings = crate::settings::Settings::load().unwrap_or_default();
+        let settings = crate::settings::Settings::load_off_runtime()
+            .await
+            .unwrap_or_default();
         let runtime_services = crate::tools::spec::RuntimeToolServices {
             task_manager: self
                 .task_manager
@@ -3402,6 +3631,20 @@ impl RuntimeThreadManager {
         }
 
         let mut active = self.active.lock().await;
+        // Two callers can pass the loaded check above and each build an
+        // engine (the build spans awaits). One engine per thread: the
+        // later build stands down and both share the first. Replacing the
+        // entry instead orphaned the first engine — its reader never
+        // exited, and a turn claimed on it ran with no journal.
+        if let Some(loaded) = active
+            .engines
+            .get(thread.id.as_str())
+            .map(|state| state.engine.clone())
+        {
+            drop(active);
+            let _ = engine.send(Op::Shutdown).await;
+            return Ok(loaded);
+        }
         let evicted = enforce_lru_capacity(&mut active, self.manager_cfg.max_active_threads);
         active.engines.insert(
             thread.id.clone(),
@@ -3528,6 +3771,15 @@ impl RuntimeThreadManager {
         engine: EngineHandle,
         started: EngineEvent,
     ) -> Result<String> {
+        // The reader was spawned with a copy of the record; a `PATCH` since
+        // then — `auto_approve` turned off, most importantly — must govern
+        // this turn too. (`update_thread` also records a posture `PATCH`
+        // with `Op::ChangeMode`, so the engine's own posture follows from
+        // the next turn on. This read still covers a turn that was already
+        // running, and `remember_thread_auto_approve`, which flips the
+        // record without telling the engine.)
+        let fresh = self.get_thread(&thread.id).await?;
+        let thread = &fresh;
         let now = Utc::now();
         let turn_id = format!("turn_{}", &Uuid::new_v4().to_string()[..8]);
         let mut turn = TurnRecord {
@@ -3546,6 +3798,7 @@ impl RuntimeThreadManager {
             steer_count: 0,
             tool_catalog: None,
             base_url: None,
+            model: None,
         };
 
         // Marker user item: the engine's real wake message (and the drained
@@ -3789,6 +4042,7 @@ impl RuntimeThreadManager {
         // Event-sourcing slice 2 — the turn's request envelope.
         let mut turn_tool_catalog: Option<Vec<crate::models::Tool>> = None;
         let mut turn_base_url: Option<String> = None;
+        let mut turn_reported_model = None;
         let mut turn_status = RuntimeTurnStatus::Completed;
         let mut turn_error: Option<String> = None;
 
@@ -4155,10 +4409,12 @@ impl RuntimeThreadManager {
                     description,
                     reason,
                 } => {
-                    let mut thread = self.store.load_thread(&thread_id)?;
-                    thread.coherence_state = state;
-                    thread.updated_at = Utc::now();
-                    self.save_thread_queue_synced(&mut thread).await?;
+                    let (thread, ()) = self
+                        .update_thread_record(&thread_id, |thread| {
+                            thread.coherence_state = state;
+                            thread.updated_at = Utc::now();
+                        })
+                        .await?;
                     self.emit_event(
                         &thread_id,
                         Some(&turn_id),
@@ -4430,7 +4686,7 @@ impl RuntimeThreadManager {
                         continue;
                     }
 
-                    let rx = self.register_pending_approval(&id);
+                    let rx = self.register_pending_approval(&id, &turn_id);
                     match tokio::time::timeout(APPROVAL_DECISION_TIMEOUT, rx).await {
                         Ok(Ok(ExternalApprovalDecision::Allow { remember })) => {
                             if remember {
@@ -4638,9 +4894,9 @@ impl RuntimeThreadManager {
                     error,
                     tool_catalog,
                     base_url,
-                    // REPL-display data (status-bar model label); the
-                    // runtime turn record does not carry it.
-                    reported_model: _,
+                    // The model the turn actually ran on, registry fallback
+                    // included — usage is priced by it.
+                    reported_model,
                     // REPL-persist bookkeeping (SavedSession); the runtime
                     // turn record does not carry it.
                     failed_attempts: _,
@@ -4650,6 +4906,7 @@ impl RuntimeThreadManager {
                     // persist what the turn's model request actually carried.
                     turn_tool_catalog = tool_catalog;
                     turn_base_url = base_url;
+                    turn_reported_model = reported_model;
                     turn_status = match status {
                         TurnOutcomeStatus::Completed => RuntimeTurnStatus::Completed,
                         TurnOutcomeStatus::Interrupted => RuntimeTurnStatus::Interrupted,
@@ -4672,123 +4929,132 @@ impl RuntimeThreadManager {
             turn_status = RuntimeTurnStatus::Interrupted;
         }
 
-        // The turn's provider usage settles with the final agent item: this
-        // flush runs after `TurnComplete` was consumed, so the item's
-        // completion payload can carry it (additive key — clients that don't
-        // read it ignore it). Exactly one item takes it, so a turn with a
-        // trailing message AND reasoning doesn't double-account.
-        let mut final_usage = turn_usage
-            .as_ref()
-            .map(|usage| serde_json::to_value(usage).unwrap_or(Value::Null))
-            .filter(|usage| !usage.is_null());
+        // Released below on every outcome. A finalization that failed (a
+        // transient store error) used to return early with the claim still
+        // set, and with the engine turn over nothing drove it to release:
+        // every later prompt was refused with "Thread already has an active
+        // turn".
+        let finalized: Result<()> = async {
+            // The turn's provider usage settles with the final agent item: this
+            // flush runs after `TurnComplete` was consumed, so the item's
+            // completion payload can carry it (additive key — clients that don't
+            // read it ignore it). Exactly one item takes it, so a turn with a
+            // trailing message AND reasoning doesn't double-account.
+            let mut final_usage = turn_usage
+                .as_ref()
+                .map(|usage| serde_json::to_value(usage).unwrap_or(Value::Null))
+                .filter(|usage| !usage.is_null());
 
-        // A message that settled during the turn emits now (deferred, see
-        // `pending_message_emit`) — first in line for the usage, because a
-        // text message outranks a trailing reasoning item.
-        if let Some((item_id, item)) = pending_message_emit.take() {
-            let mut payload = json!({ "item": item });
-            if let Some(usage) = final_usage.take() {
-                payload["usage"] = usage;
+            // A message that settled during the turn emits now (deferred, see
+            // `pending_message_emit`) — first in line for the usage, because a
+            // text message outranks a trailing reasoning item.
+            if let Some((item_id, item)) = pending_message_emit.take() {
+                let mut payload = json!({ "item": item });
+                if let Some(usage) = final_usage.take() {
+                    payload["usage"] = usage;
+                }
+                self.emit_event(
+                    &thread_id,
+                    Some(&turn_id),
+                    Some(&item_id),
+                    "item.completed",
+                    payload,
+                )
+                .await?;
             }
-            self.emit_event(
-                &thread_id,
-                Some(&turn_id),
-                Some(&item_id),
-                "item.completed",
-                payload,
-            )
-            .await?;
-        }
 
-        if let Some((item_id, text)) = current_message_item.take() {
-            let mut item = self.store.load_item(&item_id)?;
-            if turn_status == RuntimeTurnStatus::Interrupted {
-                item.status = TurnItemLifecycleStatus::Interrupted;
-            } else {
-                item.status = TurnItemLifecycleStatus::Completed;
-            }
-            item.summary = summarize_text(&text, SUMMARY_LIMIT);
-            item.detail = Some(text);
-            item.ended_at = Some(Utc::now());
-            self.store.save_item(&item)?;
-            let mut payload = json!({ "item": item });
-            if let Some(usage) = final_usage.take() {
-                payload["usage"] = usage;
-            }
-            self.emit_event(
-                &thread_id,
-                Some(&turn_id),
-                Some(&item_id),
-                if item.status == TurnItemLifecycleStatus::Interrupted {
-                    "item.interrupted"
+            if let Some((item_id, text)) = current_message_item.take() {
+                let mut item = self.store.load_item(&item_id)?;
+                if turn_status == RuntimeTurnStatus::Interrupted {
+                    item.status = TurnItemLifecycleStatus::Interrupted;
                 } else {
-                    "item.completed"
-                },
-                payload,
-            )
-            .await?;
-        }
+                    item.status = TurnItemLifecycleStatus::Completed;
+                }
+                item.summary = summarize_text(&text, SUMMARY_LIMIT);
+                item.detail = Some(text);
+                item.ended_at = Some(Utc::now());
+                self.store.save_item(&item)?;
+                let mut payload = json!({ "item": item });
+                if let Some(usage) = final_usage.take() {
+                    payload["usage"] = usage;
+                }
+                self.emit_event(
+                    &thread_id,
+                    Some(&turn_id),
+                    Some(&item_id),
+                    if item.status == TurnItemLifecycleStatus::Interrupted {
+                        "item.interrupted"
+                    } else {
+                        "item.completed"
+                    },
+                    payload,
+                )
+                .await?;
+            }
 
-        if let Some((item_id, text)) = current_reasoning_item.take() {
-            let mut item = self.store.load_item(&item_id)?;
-            if turn_status == RuntimeTurnStatus::Interrupted {
-                item.status = TurnItemLifecycleStatus::Interrupted;
-            } else {
-                item.status = TurnItemLifecycleStatus::Completed;
+            if let Some((item_id, text)) = current_reasoning_item.take() {
+                let mut item = self.store.load_item(&item_id)?;
+                if turn_status == RuntimeTurnStatus::Interrupted {
+                    item.status = TurnItemLifecycleStatus::Interrupted;
+                } else {
+                    item.status = TurnItemLifecycleStatus::Completed;
+                }
+                item.summary = summarize_text(&text, SUMMARY_LIMIT);
+                item.detail = Some(text);
+                item.ended_at = Some(Utc::now());
+                self.store.save_item(&item)?;
+                let mut payload = json!({ "item": item });
+                if let Some(usage) = final_usage.take() {
+                    payload["usage"] = usage;
+                }
+                self.emit_event(
+                    &thread_id,
+                    Some(&turn_id),
+                    Some(&item_id),
+                    if item.status == TurnItemLifecycleStatus::Interrupted {
+                        "item.interrupted"
+                    } else {
+                        "item.completed"
+                    },
+                    payload,
+                )
+                .await?;
             }
-            item.summary = summarize_text(&text, SUMMARY_LIMIT);
-            item.detail = Some(text);
-            item.ended_at = Some(Utc::now());
-            self.store.save_item(&item)?;
-            let mut payload = json!({ "item": item });
-            if let Some(usage) = final_usage.take() {
-                payload["usage"] = usage;
-            }
-            self.emit_event(
+
+            let ended_at = Utc::now();
+            let mut turn = self.store.load_turn(&turn_id)?;
+            turn.status = turn_status;
+            turn.ended_at = Some(ended_at);
+            turn.duration_ms = turn.started_at.map(|start| duration_ms(start, ended_at));
+            turn.usage = turn_usage;
+            turn.error = turn_error;
+            turn.tool_catalog = turn_tool_catalog;
+            turn.base_url = turn_base_url;
+            turn.model = turn_reported_model.or(turn.model);
+            self.store.save_turn(&turn)?;
+
+            self.update_thread_record(&thread_id, |thread| {
+                thread.latest_turn_id = Some(turn_id.clone());
+                thread.updated_at = Utc::now();
+            })
+            .await?;
+
+            self.emit_event_inline(
                 &thread_id,
                 Some(&turn_id),
-                Some(&item_id),
-                if item.status == TurnItemLifecycleStatus::Interrupted {
-                    "item.interrupted"
-                } else {
-                    "item.completed"
-                },
-                payload,
-            )
-            .await?;
+                "turn.completed",
+                // Event-stream dedup design (see EngineEvent::LlmRequest in
+                // agent-runtime events.rs): the authoritative tool catalog rides
+                // the TURN RECORD (save_turn above); embedding the full turn
+                // clone here would duplicate the whole catalog into the
+                // append-only stream on every completed turn. The event carries
+                // the turn view with the catalog reduced to its length — the
+                // SSE compat layer reads only `turn.usage`.
+                turn_completed_payload(&mut turn),
+            )?;
+            Ok(())
         }
-
-        let ended_at = Utc::now();
-        let mut turn = self.store.load_turn(&turn_id)?;
-        turn.status = turn_status;
-        turn.ended_at = Some(ended_at);
-        turn.duration_ms = turn.started_at.map(|start| duration_ms(start, ended_at));
-        turn.usage = turn_usage;
-        turn.error = turn_error;
-        turn.tool_catalog = turn_tool_catalog;
-        turn.base_url = turn_base_url;
-        self.store.save_turn(&turn)?;
-
-        let mut thread = self.get_thread(&thread_id).await?;
-        thread.latest_turn_id = Some(turn_id.clone());
-        thread.updated_at = Utc::now();
-        self.save_thread_queue_synced(&mut thread).await?;
-
-        self.emit_event(
-            &thread_id,
-            Some(&turn_id),
-            None,
-            "turn.completed",
-            // Event-stream dedup design (see EngineEvent::LlmRequest in
-            // agent-runtime events.rs): the authoritative tool catalog rides
-            // the TURN RECORD (save_turn above); embedding the full turn
-            // clone here would duplicate the whole catalog into the
-            // append-only stream on every completed turn. The event carries
-            // the turn view with the catalog reduced to its length — the
-            // SSE compat layer reads only `turn.usage`.
-            turn_completed_payload(&mut turn),
-        )
-        .await?;
+        .await;
 
         {
             let mut active = self.active.lock().await;
@@ -4803,7 +5069,7 @@ impl RuntimeThreadManager {
             touch_lru(&mut active.lru, &thread_id);
         }
 
-        Ok(())
+        finalized
     }
 
     fn attach_item_to_turn(&self, turn_id: &str, item_id: &str) -> Result<()> {
@@ -5062,6 +5328,35 @@ fn parse_mode(mode: &str) -> AppMode {
     }
 }
 
+/// The `UpdateThreadRequest` fields that move a thread's turn posture.
+const POSTURE_FIELDS: [&str; 4] = ["mode", "allow_shell", "trust_mode", "auto_approve"];
+
+/// The posture a turn of a runtime thread runs under, off the flags that
+/// govern it. `start_turn` sends it (with the request's overrides applied)
+/// and a posture `PATCH` records it with `Op::ChangeMode`, so a turn the
+/// engine synthesizes between client turns runs under the posture the next
+/// `start_turn` would send.
+fn thread_posture(
+    mode: AppMode,
+    allow_shell: bool,
+    trust_mode: bool,
+    auto_approve: bool,
+) -> TurnPosture {
+    TurnPosture {
+        mode,
+        allow_shell,
+        trust_mode,
+        auto_approve,
+        approval_mode: if auto_approve {
+            codesmith_agent_runtime::mode::ApprovalMode::Auto
+        } else {
+            codesmith_agent_runtime::mode::ApprovalMode::Suggest
+        },
+        allowed_tools: None,
+        blocked_tools: Vec::new(),
+    }
+}
+
 fn tool_kind_for_name(name: &str) -> TurnItemKind {
     let lower = name.to_ascii_lowercase();
     if lower == "exec_shell" || lower == "exec_shell_wait" || lower == "exec_shell_interact" {
@@ -5253,7 +5548,7 @@ fn goal_seed_from_items(items: &[TurnItemRecord]) -> Option<(String, Option<u32>
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::config::DEFAULT_TEXT_MODEL;
     use crate::core::engine::{MockApprovalEvent, mock_engine_handle};
@@ -5299,6 +5594,7 @@ mod tests {
                 input_examples: None,
             }]),
             base_url: Some("https://api.example.test/v1".into()),
+            model: None,
         };
         let json = serde_json::to_string(&turn).expect("serialize");
         assert!(json.contains("read_file"), "catalog persisted: {json}");
@@ -5387,6 +5683,7 @@ mod tests {
             steer_count: 0,
             tool_catalog: None,
             base_url: None,
+            model: None,
         }
     }
 
@@ -6270,6 +6567,66 @@ mod tests {
         Ok(())
     }
 
+    /// A posture `PATCH` on a loaded thread reaches the engine without a
+    /// turn. The reader's approval auto-decision already read the record
+    /// (`idle_wake_turn_honours_a_later_patch_of_auto_approve`), but the
+    /// engine's own posture moved only with the next real turn, so a turn
+    /// it synthesized while idle ran under the posture the `PATCH` had just
+    /// replaced.
+    #[tokio::test]
+    async fn a_posture_patch_records_the_posture_with_the_loaded_engine() -> Result<()> {
+        let manager = test_manager(test_runtime_dir())?;
+        let thread = manager.create_thread(create_request(Some(true))).await?;
+        let harness = install_mock_engine(&manager, &thread.id).await;
+        let mut rx_op = harness.rx_op;
+
+        let updated = manager
+            .update_thread(
+                &thread.id,
+                UpdateThreadRequest {
+                    mode: Some("plan".to_string()),
+                    auto_approve: Some(false),
+                    ..Default::default()
+                },
+            )
+            .await?;
+
+        match tokio::time::timeout(Duration::from_secs(2), rx_op.recv()).await {
+            Ok(Some(Op::ChangeMode { posture })) => assert_eq!(
+                posture,
+                TurnPosture {
+                    mode: AppMode::Plan,
+                    allow_shell: updated.allow_shell,
+                    trust_mode: false,
+                    auto_approve: false,
+                    approval_mode: codesmith_agent_runtime::mode::ApprovalMode::Suggest,
+                    allowed_tools: None,
+                    blocked_tools: Vec::new(),
+                }
+            ),
+            other => panic!("expected a ChangeMode op, got {other:?}"),
+        }
+
+        // A `PATCH` that moves no posture field records nothing.
+        manager
+            .update_thread(
+                &thread.id,
+                UpdateThreadRequest {
+                    title: Some("renamed".to_string()),
+                    ..Default::default()
+                },
+            )
+            .await?;
+        assert!(
+            tokio::time::timeout(Duration::from_millis(200), rx_op.recv())
+                .await
+                .is_err(),
+            "a title PATCH must not record a posture"
+        );
+
+        Ok(())
+    }
+
     #[tokio::test]
     async fn start_turn_can_override_thread_auto_approve_to_false() -> Result<()> {
         let manager = test_manager(test_runtime_dir())?;
@@ -6315,22 +6672,23 @@ mod tests {
     }
 
     /// Test-only CODESMITH_HOME scoping: the attachment intake stores into
-    /// the home it names, so the attachment tests below run against a
-    /// scratch home instead of the user's. One global lock — env mutation is
-    /// process-wide; the same idiom config's tests use. The process-wide
+    /// the home it names, so the attachment tests here and in `runtime_api`
+    /// run against a scratch home instead of the user's. One global lock —
+    /// env mutation is process-wide; the same idiom config's tests use. The process-wide
     /// env mutex is held too: these tests await while mounted, and without
     /// it a concurrently-running team/mailbox test (which holds that mutex
     /// across its own awaits) could observe this home swap mid-flight.
-    struct ScratchHome {
+    pub(crate) struct ScratchHome {
         _env_lock: std::sync::MutexGuard<'static, ()>,
         _lock: std::sync::MutexGuard<'static, ()>,
         previous: Option<std::ffi::OsString>,
+        dir: PathBuf,
     }
 
     static HOME_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
     impl ScratchHome {
-        fn mount() -> Self {
+        pub(crate) fn mount() -> Self {
             let lock = HOME_LOCK
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
@@ -6344,7 +6702,13 @@ mod tests {
                 _env_lock: env_lock,
                 _lock: lock,
                 previous,
+                dir,
             }
+        }
+
+        /// The scratch home itself: `~/.codesmith` for as long as mounted.
+        pub(crate) fn path(&self) -> &std::path::Path {
+            &self.dir
         }
     }
 
@@ -7542,6 +7906,464 @@ mod tests {
         Ok(())
     }
 
+    fn create_request(auto_approve: Option<bool>) -> CreateThreadRequest {
+        CreateThreadRequest {
+            model: None,
+            workspace: None,
+            mode: None,
+            allow_shell: None,
+            trust_mode: None,
+            auto_approve,
+            archived: false,
+            system_prompt: None,
+            task_id: None,
+        }
+    }
+
+    fn start_request(prompt: &str) -> StartTurnRequest {
+        StartTurnRequest {
+            prompt: prompt.to_string(),
+            input_summary: None,
+            model: None,
+            mode: None,
+            allow_shell: None,
+            trust_mode: None,
+            auto_approve: None,
+            attachments: Vec::new(),
+        }
+    }
+
+    fn turn_complete(status: TurnOutcomeStatus) -> EngineEvent {
+        EngineEvent::TurnComplete {
+            usage: Usage::default(),
+            status,
+            error: None,
+            tool_catalog: None,
+            base_url: None,
+            reported_model: None,
+            failed_attempts: Vec::new(),
+        }
+    }
+
+    /// A fork starts with an empty queue: prompts parked on the source
+    /// belong to the source, and an inherited queue ran them a second time
+    /// on the fork.
+    #[tokio::test]
+    async fn fork_thread_starts_with_an_empty_queue() -> Result<()> {
+        let manager = test_manager(test_runtime_dir())?;
+        let mut source = sample_thread("thr_fork_src");
+        source.queue.push(QueuedItemRecord {
+            schema_version: CURRENT_RUNTIME_SCHEMA_VERSION,
+            id: "qitem_parked01".to_string(),
+            text: "run me on the source only".to_string(),
+            appendix: None,
+            image_paths: Vec::new(),
+            attachments_metadata: None,
+            rpc_id: None,
+            input_summary: "run me".to_string(),
+            created_at: Utc::now(),
+        });
+        manager.store.save_thread(&source)?;
+
+        let forked = manager.fork_thread(&source.id).await?;
+
+        assert!(forked.queue.is_empty(), "{:?}", forked.queue);
+        assert!(manager.get_thread(&forked.id).await?.queue.is_empty());
+        assert_eq!(manager.get_thread(&source.id).await?.queue.len(), 1);
+        Ok(())
+    }
+
+    /// Items are read through the ids the turn keeps. The whole-directory
+    /// scan it replaces failed every listing once one unrelated file in
+    /// `items/` was unreadable; a record from before `item_ids` still finds
+    /// its items on disk.
+    #[test]
+    fn list_items_for_turn_reads_by_id_and_tolerates_unrelated_files() -> Result<()> {
+        let store = RuntimeThreadStore::open(test_runtime_dir())?;
+        let mut turn = sample_turn("thr_items", "turn_listed", RuntimeTurnStatus::Completed);
+        let item = sample_item(
+            "turn_listed",
+            "item_listed",
+            TurnItemLifecycleStatus::Completed,
+        );
+        turn.item_ids.push(item.id.clone());
+        store.save_turn(&turn)?;
+        store.save_item(&item)?;
+        store.save_item(&sample_item(
+            "turn_legacy",
+            "item_legacy",
+            TurnItemLifecycleStatus::Completed,
+        ))?;
+        store.save_turn(&sample_turn(
+            "thr_items",
+            "turn_legacy",
+            RuntimeTurnStatus::Completed,
+        ))?;
+        let legacy = store.list_items_for_turn("turn_legacy")?;
+        assert_eq!(legacy.len(), 1);
+        assert_eq!(legacy[0].id, "item_legacy");
+
+        std::fs::write(store.items_dir.join("garbage.json"), "not json")?;
+
+        let listed = store.list_items_for_turn("turn_listed")?;
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].id, "item_listed");
+        Ok(())
+    }
+
+    /// Usage follows the model each turn ran on — the request's resolved
+    /// model — not the thread's current model.
+    #[tokio::test]
+    async fn aggregate_usage_prices_each_turn_by_its_own_model() -> Result<()> {
+        let manager = test_manager(test_runtime_dir())?;
+        let mut thread = sample_thread("thr_usage_model");
+        thread.model = "auto".to_string();
+        manager.store.save_thread(&thread)?;
+
+        let mut routed = sample_turn(
+            "thr_usage_model",
+            "turn_routed",
+            RuntimeTurnStatus::Completed,
+        );
+        routed.model = Some("deepseek-chat".to_string());
+        routed.usage = Some(Usage {
+            input_tokens: 1000,
+            output_tokens: 1000,
+            ..Usage::default()
+        });
+        let mut own = sample_turn(
+            "thr_usage_model",
+            "turn_thread_model",
+            RuntimeTurnStatus::Completed,
+        );
+        own.usage = Some(Usage {
+            input_tokens: 10,
+            output_tokens: 5,
+            ..Usage::default()
+        });
+        manager.store.save_turn(&routed)?;
+        manager.store.save_turn(&own)?;
+
+        let by_model = manager
+            .aggregate_usage(None, None, UsageGroupBy::Model)
+            .await?;
+        let keys: Vec<&str> = by_model.buckets.iter().map(|b| b.key.as_str()).collect();
+        assert_eq!(
+            keys,
+            vec!["auto", "deepseek-chat"],
+            "one bucket per turn model"
+        );
+        assert!(
+            by_model.buckets[1].cost_usd > 0.0,
+            "the routed turn is priced"
+        );
+        assert_eq!(by_model.buckets[1].turns, 1);
+        assert_eq!(
+            by_model.buckets[0].cost_usd, 0.0,
+            "`auto` itself has no price"
+        );
+        Ok(())
+    }
+
+    /// Interrupting a turn that waits on an approval ends the turn at once.
+    /// The reader is parked on the decision channel, so the cancel reached
+    /// only the engine — the thread then looked busy until a client answered,
+    /// shutdown, or the 300 s timeout.
+    #[tokio::test]
+    async fn interrupt_releases_a_turn_parked_on_an_approval() -> Result<()> {
+        let manager = test_manager(test_runtime_dir())?;
+        let thread = manager.create_thread(create_request(None)).await?;
+        let mut harness = install_mock_engine(&manager, &thread.id).await;
+        let turn = manager
+            .start_turn(&thread.id, start_request("needs a decision"))
+            .await?;
+        assert!(matches!(
+            harness.rx_op.recv().await,
+            Some(Op::SendMessage { .. })
+        ));
+
+        harness
+            .tx_event
+            .send(EngineEvent::TurnStarted {
+                turn_id: "engine_turn_parked".to_string(),
+                synthesized: false,
+            })
+            .await?;
+        harness
+            .tx_event
+            .send(EngineEvent::ApprovalRequired {
+                approval_key: "key_parked".to_string(),
+                approval_grouping_key: "key_parked".to_string(),
+                id: "tool_parked".to_string(),
+                tool_name: "exec_shell".to_string(),
+                description: "parked on the client".to_string(),
+                input: serde_json::json!({}),
+                intent_summary: None,
+            })
+            .await?;
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < deadline && manager.pending_approvals_count() == 0 {
+            sleep(Duration::from_millis(20)).await;
+        }
+        assert_eq!(manager.pending_approvals_count(), 1);
+
+        // The engine's approval wait is cancellation-aware: the turn ends as
+        // soon as the cancel lands.
+        let cancel_token = harness.cancel_token.clone();
+        let tx_event = harness.tx_event.clone();
+        tokio::spawn(async move {
+            cancel_token.cancelled().await;
+            let _ = tx_event
+                .send(turn_complete(TurnOutcomeStatus::Interrupted))
+                .await;
+        });
+
+        manager.interrupt_turn(&thread.id, &turn.id).await?;
+
+        let final_turn = wait_for_terminal_turn(&manager, &turn.id, Duration::from_secs(3)).await?;
+        assert_eq!(final_turn.status, RuntimeTurnStatus::Interrupted);
+        assert_eq!(
+            harness.recv_approval_event().await,
+            Some(MockApprovalEvent::Denied {
+                id: "tool_parked".to_string()
+            })
+        );
+        assert_eq!(manager.pending_approvals_count(), 0);
+        // The record settles just before the claim is released; wait for it.
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < deadline
+            && manager
+                .active_turn_flags(&thread.id, &turn.id)
+                .await
+                .is_some()
+        {
+            sleep(Duration::from_millis(20)).await;
+        }
+
+        // And the thread takes a new turn right away.
+        let second = manager
+            .start_turn(&thread.id, start_request("after the interrupt"))
+            .await;
+        assert!(
+            second.is_ok(),
+            "{}",
+            second.err().map(|err| err.to_string()).unwrap_or_default()
+        );
+        Ok(())
+    }
+
+    /// A finalization that fails must still release the turn claim: with the
+    /// engine turn over nothing else drives the claim, and the thread then
+    /// refused every later prompt with "Thread already has an active turn".
+    #[tokio::test]
+    async fn a_failed_finalization_releases_the_turn_claim() -> Result<()> {
+        let manager = test_manager(test_runtime_dir())?;
+        let thread = manager.create_thread(create_request(None)).await?;
+        let mut harness = install_mock_engine(&manager, &thread.id).await;
+        let turn = manager
+            .start_turn(&thread.id, start_request("break on finalize"))
+            .await?;
+        assert!(matches!(
+            harness.rx_op.recv().await,
+            Some(Op::SendMessage { .. })
+        ));
+        harness
+            .tx_event
+            .send(EngineEvent::TurnStarted {
+                turn_id: "engine_turn_finalize".to_string(),
+                synthesized: false,
+            })
+            .await?;
+        harness
+            .tx_event
+            .send(EngineEvent::MessageStarted { index: 0 })
+            .await?;
+        wait_for_thread_event(&manager, &thread.id, Duration::from_secs(2), |event| {
+            event.event == "item.started"
+                && event.payload["item"]["kind"].as_str() == Some("agent_message")
+        })
+        .await?;
+
+        // The message item is on disk now; the turn-end flush reads it back.
+        let item_id = manager
+            .store
+            .list_items_for_turn(&turn.id)?
+            .into_iter()
+            .find(|item| item.kind == TurnItemKind::AgentMessage)
+            .context("agent message item")?
+            .id;
+        std::fs::write(manager.store.item_path(&item_id)?, "not json")?;
+        harness
+            .tx_event
+            .send(turn_complete(TurnOutcomeStatus::Completed))
+            .await?;
+
+        // The finalization fails reading the item back; the claim must go.
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < deadline
+            && manager
+                .active_turn_flags(&thread.id, &turn.id)
+                .await
+                .is_some()
+        {
+            sleep(Duration::from_millis(20)).await;
+        }
+        assert!(
+            manager
+                .active_turn_flags(&thread.id, &turn.id)
+                .await
+                .is_none(),
+            "the claim outlived its turn"
+        );
+        assert!(
+            !manager
+                .events_since(&thread.id, None)?
+                .iter()
+                .any(|event| event.event == "turn.completed")
+        );
+
+        let second = manager
+            .start_turn(&thread.id, start_request("after the failed finalization"))
+            .await;
+        assert!(
+            second.is_ok(),
+            "{}",
+            second.err().map(|err| err.to_string()).unwrap_or_default()
+        );
+        Ok(())
+    }
+
+    /// Two loads of one thread that overlap each build one engine each. The
+    /// second used to replace the first silently: the first engine leaked
+    /// with its reader, and a turn claimed on it ran with no journal.
+    #[tokio::test]
+    async fn concurrent_loads_of_one_thread_share_one_engine() -> Result<()> {
+        let manager = test_manager(test_runtime_dir())?;
+        let thread = manager.create_thread(create_request(None)).await?;
+
+        let (first, second) = tokio::join!(
+            manager.ensure_engine_loaded(&thread),
+            manager.ensure_engine_loaded(&thread)
+        );
+        let first = first?;
+        let second = second?;
+        assert!(
+            Arc::ptr_eq(&first.rx_event, &second.rx_event),
+            "each caller built its own engine"
+        );
+        let active = manager.active.lock().await;
+        assert_eq!(active.engines.len(), 1);
+        Ok(())
+    }
+
+    /// `launch_turn` changes `latest_turn_id` on the record as it is on
+    /// disk, never on the caller's earlier copy: a `PATCH` that lands while
+    /// the launch waits must survive it.
+    #[tokio::test]
+    async fn launch_turn_updates_the_stored_thread_not_the_callers_copy() -> Result<()> {
+        let manager = test_manager(test_runtime_dir())?;
+        let thread = manager.create_thread(create_request(None)).await?;
+        let thread_id = thread.id.clone();
+        let engine = install_mock_engine(&manager, &thread_id).await;
+
+        // The rename lands after the caller took its copy of the record.
+        let mut renamed = manager.get_thread(&thread_id).await?;
+        renamed.title = Some("renamed meanwhile".to_string());
+        manager.store.save_thread(&renamed)?;
+
+        manager
+            .launch_turn(
+                thread,
+                engine.handle.clone(),
+                TurnLaunch {
+                    content: "hello".to_string(),
+                    image_paths: Vec::new(),
+                    attachments_metadata: None,
+                    rpc_id: None,
+                    input_summary: None,
+                    model: None,
+                    mode: None,
+                    allow_shell: None,
+                    trust_mode: None,
+                    auto_approve: None,
+                },
+            )
+            .await?;
+
+        let stored = manager.get_thread(&thread_id).await?;
+        assert_eq!(stored.title.as_deref(), Some("renamed meanwhile"));
+        assert!(stored.latest_turn_id.is_some());
+        Ok(())
+    }
+
+    /// An idle-wake turn takes the thread's flags from the record as it is
+    /// now, not from the copy its reader was spawned with: a `PATCH` that
+    /// turned `auto_approve` off governs it.
+    #[tokio::test]
+    async fn idle_wake_turn_honours_a_later_patch_of_auto_approve() -> Result<()> {
+        let manager = test_manager(test_runtime_dir())?;
+        let thread = manager.create_thread(create_request(Some(true))).await?;
+        let mut harness = install_mock_engine(&manager, &thread.id).await;
+        manager
+            .update_thread(
+                &thread.id,
+                UpdateThreadRequest {
+                    auto_approve: Some(false),
+                    ..Default::default()
+                },
+            )
+            .await?;
+
+        harness
+            .tx_event
+            .send(EngineEvent::TurnStarted {
+                turn_id: "turn_synth_flags".to_string(),
+                synthesized: true,
+            })
+            .await?;
+        harness
+            .tx_event
+            .send(EngineEvent::ApprovalRequired {
+                approval_key: "key_synth".to_string(),
+                approval_grouping_key: "key_synth".to_string(),
+                id: "tool_synth".to_string(),
+                tool_name: "exec_shell".to_string(),
+                description: "needs a decision".to_string(),
+                input: serde_json::json!({}),
+                intent_summary: None,
+            })
+            .await?;
+
+        // The load-time flag would have approved the call outright; the
+        // patched one leaves the decision to the client.
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < deadline && manager.pending_approvals_count() == 0 {
+            sleep(Duration::from_millis(20)).await;
+        }
+        assert_eq!(
+            manager.pending_approvals_count(),
+            1,
+            "the synthesized turn must wait for the client"
+        );
+        assert!(
+            tokio::time::timeout(Duration::from_millis(200), harness.recv_approval_event())
+                .await
+                .is_err(),
+            "the call was already decided"
+        );
+
+        assert!(manager.deliver_external_approval(
+            "tool_synth",
+            ExternalApprovalDecision::Deny { remember: false }
+        ));
+        harness
+            .tx_event
+            .send(turn_complete(TurnOutcomeStatus::Completed))
+            .await?;
+        wait_for_idle_wake_records(&manager, &thread.id, 1, Duration::from_secs(5)).await?;
+        Ok(())
+    }
+
     #[tokio::test]
     async fn interrupt_turn_marks_interrupted_after_cleanup() -> Result<()> {
         let manager = test_manager(test_runtime_dir())?;
@@ -7985,7 +8807,12 @@ mod tests {
             })
             .await?;
 
-        let deadline = Instant::now() + Duration::from_secs(2);
+        // One generous deadline for both events. A receive that times out
+        // only means "not yet" — the reader journals each event (an fsync
+        // apiece), which is slow on a loaded disk. Only a closed or lagged
+        // channel ends the wait early; a per-receive budget used to end it
+        // on the first stall and fail a correct run.
+        let deadline = Instant::now() + Duration::from_secs(5);
         let mut delta_seen = false;
         let mut completed_seen = false;
         while Instant::now() < deadline && (!delta_seen || !completed_seen) {
@@ -8012,7 +8839,9 @@ mod tests {
                         completed_seen = true;
                     }
                 }
-                _ => break,
+                // Not yet: the deadline above bounds the wait.
+                Err(_elapsed) => continue,
+                Ok(Err(_closed_or_lagged)) => break,
             }
         }
         assert!(delta_seen, "expected item.delta with kind=agent_reasoning");
@@ -8724,6 +9553,7 @@ mod tests {
             steer_count: 0,
             tool_catalog: None,
             base_url: None,
+            model: None,
         })?;
         manager.store.save_turn(&TurnRecord {
             schema_version: CURRENT_RUNTIME_SCHEMA_VERSION,
@@ -8741,6 +9571,7 @@ mod tests {
             steer_count: 0,
             tool_catalog: None,
             base_url: None,
+            model: None,
         })?;
         drop(manager);
 
@@ -8952,6 +9783,7 @@ mod tests {
                 steer_count: 0,
                 tool_catalog: None,
                 base_url: None,
+                model: None,
             })?;
             turn_ids.push(turn_id);
         }
@@ -9220,7 +10052,7 @@ mod tests {
     #[tokio::test]
     async fn torn_event_tail_is_dropped_before_the_next_append() {
         let dir = test_runtime_dir();
-        let store = RuntimeThreadStore::open(dir.clone()).expect("store");
+        let store = Arc::new(RuntimeThreadStore::open(dir.clone()).expect("store"));
         store
             .append_event("thr_child", None, None, "subagent.descriptor", json!({}))
             .await
@@ -9269,6 +10101,71 @@ mod tests {
                 "map the auth middleware",
             ))
             .expect("child journal")
+    }
+
+    /// Two calls of the same tool in one parallel batch: the executor ends
+    /// them in reverse start order. FIFO pairing swapped every such pair's
+    /// arguments and results in the persisted transcript.
+    #[tokio::test]
+    async fn child_journal_pairs_parallel_same_name_results_with_their_calls() {
+        let data_dir = test_runtime_dir();
+        let manager = test_manager(data_dir).expect("manager");
+        manager
+            .store
+            .save_thread(&sample_thread("thr_parent"))
+            .expect("parent thread");
+        let journal = open_child_journal(
+            &manager,
+            "agent_pair",
+            "thr_parent",
+            ChildSessionMode::OneShot,
+        )
+        .await;
+        journal.record(ChildSessionEvent::Started).await;
+        journal
+            .record(ChildSessionEvent::UserMessage {
+                text: "read both".to_string(),
+            })
+            .await;
+        for (id, path) in [("call_a", "a.rs"), ("call_b", "b.rs")] {
+            journal
+                .record(ChildSessionEvent::ToolStarted {
+                    id: id.to_string(),
+                    name: "read_file".to_string(),
+                    input: json!({ "path": path }),
+                })
+                .await;
+        }
+        // Engine order: the last started call ends first.
+        for content in ["RESULT_B", "RESULT_A"] {
+            journal
+                .record(ChildSessionEvent::ToolFinished {
+                    name: "read_file".to_string(),
+                    ok: true,
+                    content: content.to_string(),
+                })
+                .await;
+        }
+
+        let detail = manager
+            .get_thread_detail("agent_pair")
+            .await
+            .expect("child detail");
+        let detail_for = |path: &str| {
+            detail
+                .items
+                .iter()
+                .find(|item| {
+                    item.metadata
+                        .as_ref()
+                        .and_then(|metadata| metadata.pointer("/arguments/path"))
+                        .and_then(Value::as_str)
+                        == Some(path)
+                })
+                .and_then(|item| item.detail.clone())
+        };
+        assert_eq!(detail_for("a.rs").as_deref(), Some("RESULT_A"));
+        assert_eq!(detail_for("b.rs").as_deref(), Some("RESULT_B"));
     }
 
     /// A child session is a durable thread/turn/item record: its transcript
@@ -9835,7 +10732,7 @@ mod tests {
 
     #[tokio::test]
     async fn store_events_append_replay_and_seq_filtering() -> Result<()> {
-        let store = RuntimeThreadStore::open(test_runtime_dir())?;
+        let store = Arc::new(RuntimeThreadStore::open(test_runtime_dir())?);
         store.save_thread(&sample_thread("thr_events"))?;
 
         let first = store
@@ -9866,7 +10763,7 @@ mod tests {
                 json!({ "n": 3 }),
             )
             .await?;
-        assert_eq!(store.current_seq().await, 3);
+        assert_eq!(store.current_seq(), 3);
 
         let all = store.events_since("thr_events", None)?;
         assert_eq!(all.len(), 3);
@@ -9885,7 +10782,7 @@ mod tests {
 
     #[tokio::test]
     async fn appending_after_a_torn_tail_repairs_the_stream() -> Result<()> {
-        let store = RuntimeThreadStore::open(test_runtime_dir())?;
+        let store = Arc::new(RuntimeThreadStore::open(test_runtime_dir())?);
         store.save_thread(&sample_thread("thr_torn"))?;
         store
             .append_event("thr_torn", None, None, "first", json!({}))

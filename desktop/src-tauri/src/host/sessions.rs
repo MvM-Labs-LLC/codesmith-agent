@@ -828,6 +828,8 @@ async fn prompt_attachments(
             .map_err(|err| anyhow!("{}", err.message))?,
         );
     }
+    super::uploads::check_message_attachments(&attachments)
+        .map_err(|err| anyhow!("{}", err.message))?;
     Ok(attachments)
 }
 
@@ -1318,7 +1320,7 @@ pub async fn search(host: &HostState, request: &Value) -> Result<Value> {
         .get("query")
         .and_then(Value::as_str)
         .context("session/search without query")?;
-    let encoded = urlencode(&format!("search={query}&limit=50"));
+    let encoded = format!("search={}&limit=50", urlencode(query));
     let threads: Vec<Value> = host
         .backend
         .get(&format!("/v1/threads/summary?{encoded}"))
@@ -1336,12 +1338,14 @@ pub async fn search(host: &HostState, request: &Value) -> Result<Value> {
     Ok(json!({ "items": items, "hasMore": false }))
 }
 
-/// Percent-encode one query component set (`a=b&c=d` form).
-fn urlencode(s: &str) -> String {
+/// Percent-encode one query component: alphanumerics and `-_.~` stay bare,
+/// everything else (including `&` and `=`) is escaped — the user's own text
+/// must never read as a separator.
+pub(super) fn urlencode(s: &str) -> String {
     let mut out = String::new();
     for byte in s.bytes() {
         match byte {
-            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' | b'=' | b'&' => {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
                 out.push(byte as char)
             }
             _ => out.push_str(&format!("%{byte:02X}")),
@@ -1505,7 +1509,8 @@ fn session_title(detail: &Value) -> Value {
         .map_or(Value::Null, Value::String)
 }
 
-/// The latest completed turn's provider-reported prompt size.
+/// The latest completed turn's provider-reported prompt size — the
+/// occupancy the context meter divides by the window.
 fn context_pressure(detail: &Value) -> Option<u64> {
     detail
         .get("turns")
@@ -1518,9 +1523,18 @@ fn context_pressure(detail: &Value) -> Option<u64> {
         })
         .map(|usage| {
             let tokens = |key: &str| usage.get(key).and_then(Value::as_u64).unwrap_or(0);
-            tokens("input_tokens")
-                + tokens("prompt_cache_hit_tokens")
-                + tokens("prompt_cache_miss_tokens")
+            let input = tokens("input_tokens");
+            let cached = tokens("prompt_cache_hit_tokens") + tokens("prompt_cache_miss_tokens");
+            // The cache buckets sit inside `input_tokens` for OpenAI-compatible
+            // providers (the runtime's own convention), so adding them counted
+            // the cached share twice — found in the desktop: a half-full context
+            // read as full. Anthropic reports them on top of a smaller
+            // `input_tokens`: a bucket set larger than the total is that shape.
+            if cached <= input {
+                input
+            } else {
+                input + cached
+            }
         })
 }
 
@@ -2163,6 +2177,33 @@ pub(super) fn projection_update(session_id: &str, seq: u64, values: &Value) -> V
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Found in the desktop: the meter added the cache buckets to
+    /// `input_tokens`, which already contains them for OpenAI-compatible
+    /// providers — a half-full context read as full.
+    #[test]
+    fn context_pressure_counts_the_prompt_once() {
+        let detail = json!({ "turns": [{ "usage": {
+            "input_tokens": 100, "prompt_cache_hit_tokens": 90, "prompt_cache_miss_tokens": 10,
+        } }] });
+        assert_eq!(context_pressure(&detail), Some(100));
+        // Anthropic reports the cache read on top of a smaller `input_tokens`.
+        let anthropic = json!({ "turns": [{ "usage": {
+            "input_tokens": 10, "prompt_cache_hit_tokens": 90,
+        } }] });
+        assert_eq!(context_pressure(&anthropic), Some(100));
+        assert_eq!(context_pressure(&json!({ "turns": [] })), None);
+    }
+
+    /// Found in the desktop: the term was interpolated before it was
+    /// percent-encoded, so a query holding `&` reached the runtime cut at
+    /// that character — `R&D` searched for `r`, and `x&limit=1` sent the
+    /// limit twice.
+    #[test]
+    fn a_search_term_is_encoded_as_one_query_component() {
+        assert_eq!(urlencode("R&D = 100%"), "R%26D%20%3D%20100%25");
+        assert_eq!(urlencode("plain-term_1.0~"), "plain-term_1.0~");
+    }
 
     #[test]
     fn todos_fold_takes_the_latest_successful_whole_list() {

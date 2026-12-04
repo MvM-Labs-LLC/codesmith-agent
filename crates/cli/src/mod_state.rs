@@ -2,13 +2,13 @@
 //! layer).
 //!
 //! Backs `/mods activate|disable|enable` + the `manage_mods` tool. Mirrors
-//! `ExtensionStateStore` (`crates/tui/src/extension_state.rs`) — same
-//! atomic-write, malformed→default, BTreeSet-for-determinism strategy —
-//! with one divergence: a malformed file is set aside as
-//! `mods_state.toml.bak` (then `.bak.1`, `.bak.2`, … — first free slot)
-//! before the default fallback, so the next persist cannot destroy the
-//! original and a later corruption never overwrites an earlier recovery
-//! copy (the sibling stores do not do this).
+//! `ExtensionStateStore` (`crates/cli/src/extension_state.rs`) — same
+//! atomic-write, malformed→default, BTreeSet-for-determinism strategy. Both
+//! set a malformed file aside before the default fallback, so the next
+//! persist cannot destroy the original; this store numbers its own backups
+//! (`mods_state.toml.bak`, then `.bak.1`, `.bak.2`, … — first free slot,
+//! so a later corruption never overwrites an earlier recovery copy) where
+//! the sibling calls `preserve_corrupt_state_file`.
 //!
 //! Storage shape (TOML at `~/.codesmith/mods_state.toml`):
 //!
@@ -344,11 +344,18 @@ mod tests {
     #[test]
     fn redundant_activate_is_noop() {
         let (dir, mut store) = fresh();
+        let path = dir.path().join(STATE_FILE_NAME);
         store.activate("m1", "hash-m1").unwrap();
-        let before = fs::read_to_string(dir.path().join(STATE_FILE_NAME)).unwrap();
+        assert!(path.is_file(), "the first activate persists");
+        // The file's absence is the observable: comparing content cannot
+        // tell "no write" from "the same bytes written again".
+        fs::remove_file(&path).unwrap();
         store.activate("m1", "hash-m1").unwrap();
-        let after = fs::read_to_string(dir.path().join(STATE_FILE_NAME)).unwrap();
-        assert_eq!(before, after, "no-op activate must not rewrite the file");
+        assert!(!path.exists(), "redundant activate must not persist");
+        // Positive control: a changed hash does persist.
+        store.activate("m1", "hash-m2").unwrap();
+        let raw = fs::read_to_string(&path).unwrap();
+        assert!(raw.contains("\"hash-m2\""), "raw: {raw}");
     }
 
     #[test]
@@ -423,8 +430,29 @@ mod tests {
     fn activated_serializes_as_toml_array() {
         let (dir, mut store) = fresh();
         store.activate("m1", "hash-m1").unwrap();
+        store.activate("m2", "hash-m2").unwrap();
         let raw = fs::read_to_string(dir.path().join(STATE_FILE_NAME)).unwrap();
-        assert!(raw.contains("activated"), "raw: {raw}");
-        assert!(raw.contains("m1"));
+        // Parsed, not substring-matched: `activated` and `disabled` are
+        // arrays of ids — the shape older binaries parse — and the hashes
+        // sit in their own table.
+        let value: toml::Value = toml::from_str(&raw).unwrap();
+        let ids = |key: &str| -> Option<Vec<String>> {
+            value.get(key)?.as_array().map(|items| {
+                items
+                    .iter()
+                    .map(|item| item.as_str().unwrap().to_string())
+                    .collect()
+            })
+        };
+        assert_eq!(
+            ids("activated"),
+            Some(vec!["m1".to_string(), "m2".to_string()])
+        );
+        assert_eq!(ids("disabled"), Some(Vec::new()));
+        let hash = value
+            .get("activation_hashes")
+            .and_then(|hashes| hashes.get("m1"))
+            .and_then(toml::Value::as_str);
+        assert_eq!(hash, Some("hash-m1"));
     }
 }

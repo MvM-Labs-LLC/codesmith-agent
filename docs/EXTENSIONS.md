@@ -525,6 +525,13 @@ arm's approval-gate-plus-run. Never awaiting `next` vetoes. The general-agent
 `tools/execute` middleware and this seam are one vocabulary; the
 `Waterfall` fold above stays a fold.
 
+The chain is consulted at execute time only. A read-only call may already
+have started speculatively at `ContentBlockStop` (`early_start_safe` in
+`engine/turn/stream.rs`) before any handler saw it, so a call the chain would
+veto — or a `ToolCall` handler would `Block` or `Ask` about — has run once for
+real; the denial is what feeds back to the model. Accepted by founder
+decision; the known-gap note lives in the `stream.rs` module doc.
+
 | Variant | Emit site | Honored outcome | Effect |
 |---|---|---|---|
 | `SessionStart { reason }` | `engine/mod.rs` pre-op-loop | emit | — |

@@ -22,7 +22,9 @@
 //! Known limitations (recorded beside the behaviour it owns):
 //!
 //! - Stdio and URL servers come over (`command`/`args`/`env`, and
-//!   `url`/`transport`/`headers`). An entry with neither is skipped.
+//!   `url`/`transport`/`headers`; Gemini's `httpUrl`, and Codex's
+//!   `http_headers` and `bearer_token_env_var`, are read under those). An
+//!   entry with neither is skipped.
 //!   Per-server timeouts and OAuth blocks are not carried: they are
 //!   CodeSmith-specific shapes the source tools do not have.
 //! - A server whose name already exists in `~/.codesmith/mcp.json` is left
@@ -306,8 +308,10 @@ fn imported_from_json(name: &str, entry: &serde_json::Value) -> ImportedServer {
             .map(str::to_string),
         args,
         env: strings("env"),
+        // Gemini CLI spells a remote server's endpoint `httpUrl`.
         url: entry
             .get("url")
+            .or_else(|| entry.get("httpUrl"))
             .and_then(|value| value.as_str())
             .map(str::to_string),
         transport: entry
@@ -389,7 +393,27 @@ pub fn servers_from_toml(document: &str) -> Found {
                 .get("transport")
                 .and_then(|value| value.as_str())
                 .map(str::to_string),
-            headers: strings("headers"),
+            // Codex spells the headers `http_headers` and a bearer token as
+            // the env var that holds it (`bearer_token_env_var`).
+            headers: {
+                let mut headers = strings("headers");
+                headers.extend(strings("http_headers"));
+                let has_authorization = headers
+                    .iter()
+                    .any(|(name, _)| name.eq_ignore_ascii_case("authorization"));
+                if !has_authorization {
+                    let token = entry.get("bearer_token").and_then(scalar).or_else(|| {
+                        entry
+                            .get("bearer_token_env_var")
+                            .and_then(scalar)
+                            .and_then(|name| std::env::var(&name).ok())
+                    });
+                    if let Some(token) = token {
+                        headers.push(("Authorization".to_string(), format!("Bearer {token}")));
+                    }
+                }
+                headers
+            },
         };
         if let Some(server) = usable(candidate, &mut found.skipped) {
             found.servers.push(server);
@@ -449,7 +473,7 @@ pub fn scan(source: Source, home: Option<&Path>, workspace: &Path) -> Found {
 }
 
 /// `/import` — report, and with `--yes` write.
-pub fn run(state: &ReplState, arg: &str, yes: bool) {
+pub async fn run(state: &ReplState, arg: &str, yes: bool) {
     let words: Vec<String> = arg
         .split_whitespace()
         .map(|word| word.to_ascii_lowercase())
@@ -485,8 +509,27 @@ pub fn run(state: &ReplState, arg: &str, yes: bool) {
     let home = crate::config::effective_home_dir();
     println!("{}", "importing from other agent CLIs".bold());
     let mut candidates: Vec<ImportedServer> = Vec::new();
-    for source in sources {
-        let found = scan(source, home.as_deref(), &state.workspace);
+    // The source configs are read and parsed off the runtime —
+    // `~/.claude.json` alone is often megabytes.
+    let (workspace, home_for_scan) = (state.workspace.clone(), home.clone());
+    let scanned = tokio::task::spawn_blocking(move || {
+        sources
+            .into_iter()
+            .map(|source| {
+                let found = scan(source, home_for_scan.as_deref(), &workspace);
+                (source, found)
+            })
+            .collect::<Vec<_>>()
+    })
+    .await;
+    let scanned = match scanned {
+        Ok(scanned) => scanned,
+        Err(err) => {
+            println!("{} import worker failed: {err}", "✗".red());
+            return;
+        }
+    };
+    for (source, found) in scanned {
         println!();
         println!("{}", source.label().bold());
         for path in &found.read_files {
@@ -522,7 +565,13 @@ pub fn run(state: &ReplState, arg: &str, yes: bool) {
     // arm means an existing mcp.json that is unreadable/unparseable. With
     // `--yes` the later save would then overwrite it with only the
     // imported servers — silently destroying the user's existing config.
-    let mut config = match codesmith_agent_runtime::mcp::load_config(&config_path) {
+    let loaded = tokio::task::spawn_blocking({
+        let path = config_path.clone();
+        move || codesmith_agent_runtime::mcp::load_config(&path)
+    })
+    .await
+    .unwrap_or_else(|err| Err(err.into()));
+    let mut config = match loaded {
         Ok(config) => config,
         Err(err) => {
             println!(
@@ -593,7 +642,13 @@ pub fn run(state: &ReplState, arg: &str, yes: bool) {
         println!("{}", "nothing new to add".dimmed());
         return;
     }
-    match codesmith_agent_runtime::mcp::save_config(&config_path, &config) {
+    let saved = tokio::task::spawn_blocking({
+        let path = config_path.clone();
+        move || codesmith_agent_runtime::mcp::save_config(&path, &config)
+    })
+    .await
+    .unwrap_or_else(|err| Err(err.into()));
+    match saved {
         Ok(()) => println!(
             "{}",
             format!(
@@ -609,6 +664,9 @@ pub fn run(state: &ReplState, arg: &str, yes: bool) {
 
 #[cfg(test)]
 mod tests {
+    // Async tests hold the test-env mutex across awaits.
+    #![allow(clippy::await_holding_lock)]
+
     use super::*;
     use codesmith_agent_runtime::test_support::{EnvVarGuard, lock_test_env};
 
@@ -617,11 +675,13 @@ mod tests {
     /// into a scratch dir. Every test that constructs a `ReplState` or scans
     /// from a home must hold the env lock for the whole test.
     struct ScratchEnv {
-        _home: tempfile::TempDir,
-        _lock: std::sync::MutexGuard<'static, ()>,
+        // Field order is load-bearing: the guards restore the variables
+        // while `_lock` is still held; the scratch dir goes last.
         _home_guard: EnvVarGuard,
         _smith_home_guard: EnvVarGuard,
         _config_guard: EnvVarGuard,
+        _lock: std::sync::MutexGuard<'static, ()>,
+        _home: tempfile::TempDir,
     }
 
     fn scratch_env() -> ScratchEnv {
@@ -634,17 +694,18 @@ mod tests {
         let config_guard =
             EnvVarGuard::set("CODESMITH_CONFIG_PATH", codesmith_home.join("config.toml"));
         ScratchEnv {
-            _home: home,
-            _lock: lock,
             _home_guard: home_guard,
             _smith_home_guard: smith_home_guard,
             _config_guard: config_guard,
+            _lock: lock,
+            _home: home,
         }
     }
 
     fn test_repl_state(mcp_config_path: std::path::PathBuf) -> ReplState {
         let workspace = tempfile::tempdir().expect("tempdir");
         let options = crate::app_state::InteractiveOptions {
+            load_project_presets: false,
             model: "test-model".to_string(),
             workspace: workspace.path().to_path_buf(),
             config_path: None,
@@ -845,6 +906,56 @@ args = ["mcp-server-fetch"]
         );
     }
 
+    /// Gemini CLI spells a remote server's endpoint `httpUrl`: it is a URL
+    /// server, not "neither command nor url".
+    #[test]
+    fn gemini_remote_servers_come_over_by_http_url() {
+        let found = servers_from_json(&serde_json::json!({
+            "mcpServers": {
+                "github": {"httpUrl": "https://example.test/mcp", "headers": {"X-A": "1"}}
+            }
+        }));
+        assert!(found.skipped.is_empty(), "{:?}", found.skipped);
+        assert_eq!(found.servers.len(), 1);
+        assert_eq!(
+            found.servers[0].url.as_deref(),
+            Some("https://example.test/mcp")
+        );
+        assert_eq!(
+            found.servers[0].headers,
+            vec![("X-A".to_string(), "1".to_string())]
+        );
+    }
+
+    /// Codex names the headers `http_headers` and a bearer token by the env
+    /// var holding it: without them the server is imported unauthenticated.
+    #[test]
+    fn codex_http_headers_and_bearer_token_come_over() {
+        let _lock = codesmith_agent_runtime::test_support::lock_test_env();
+        let _token = codesmith_agent_runtime::test_support::EnvVarGuard::set(
+            "CODESMITH_IMPORT_TEST_TOKEN",
+            "s3cret",
+        );
+        let found = servers_from_toml(
+            r#"
+[mcp_servers.remote]
+url = "https://example.test/mcp"
+http_headers = { "X-Thing" = "value" }
+bearer_token_env_var = "CODESMITH_IMPORT_TEST_TOKEN"
+"#,
+        );
+        assert_eq!(found.servers.len(), 1);
+        let headers = &found.servers[0].headers;
+        assert!(
+            headers.contains(&("X-Thing".to_string(), "value".to_string())),
+            "{headers:?}"
+        );
+        assert!(
+            headers.contains(&("Authorization".to_string(), "Bearer s3cret".to_string())),
+            "{headers:?}"
+        );
+    }
+
     /// The TOML side stringifies legal non-string scalars with the same
     /// policy as the JSON side.
     #[test]
@@ -993,8 +1104,8 @@ env = { TOKEN = 12345, VERBOSE = false, RATIO = 1.5 }
 
     /// `/import claude` without `--yes` is a report: nothing is written and
     /// no config file appears.
-    #[test]
-    fn run_dry_run_reports_without_writing() {
+    #[tokio::test]
+    async fn run_dry_run_reports_without_writing() {
         let _env = scratch_env();
         let home = std::path::PathBuf::from(std::env::var("HOME").unwrap());
         write(
@@ -1006,7 +1117,7 @@ env = { TOKEN = 12345, VERBOSE = false, RATIO = 1.5 }
         let mcp_path = out.path().join("mcp.json");
         let state = test_repl_state(mcp_path.clone());
 
-        run(&state, "claude", false);
+        run(&state, "claude", false).await;
 
         assert!(
             !mcp_path.exists(),
@@ -1016,8 +1127,8 @@ env = { TOKEN = 12345, VERBOSE = false, RATIO = 1.5 }
 
     /// `/import claude --yes` writes the found server into the configured
     /// `mcp.json`.
-    #[test]
-    fn run_with_yes_writes_the_found_servers() {
+    #[tokio::test]
+    async fn run_with_yes_writes_the_found_servers() {
         let _env = scratch_env();
         let home = std::path::PathBuf::from(std::env::var("HOME").unwrap());
         write(
@@ -1029,7 +1140,7 @@ env = { TOKEN = 12345, VERBOSE = false, RATIO = 1.5 }
         let mcp_path = out.path().join("mcp.json");
         let state = test_repl_state(mcp_path.clone());
 
-        run(&state, "claude", true);
+        run(&state, "claude", true).await;
 
         let body = std::fs::read_to_string(&mcp_path).expect("mcp.json written");
         let config: serde_json::Value = serde_json::from_str(&body).expect("mcp.json parses");
@@ -1046,8 +1157,8 @@ env = { TOKEN = 12345, VERBOSE = false, RATIO = 1.5 }
 
     /// A name already present in the target config is left alone — the
     /// existing entry wins.
-    #[test]
-    fn run_leaves_pre_configured_names_alone() {
+    #[tokio::test]
+    async fn run_leaves_pre_configured_names_alone() {
         let _env = scratch_env();
         let home = std::path::PathBuf::from(std::env::var("HOME").unwrap());
         write(
@@ -1064,7 +1175,7 @@ env = { TOKEN = 12345, VERBOSE = false, RATIO = 1.5 }
         .unwrap();
         let state = test_repl_state(mcp_path.clone());
 
-        run(&state, "claude", true);
+        run(&state, "claude", true).await;
 
         let config: serde_json::Value =
             serde_json::from_str(&std::fs::read_to_string(&mcp_path).unwrap()).unwrap();
@@ -1082,8 +1193,8 @@ env = { TOKEN = 12345, VERBOSE = false, RATIO = 1.5 }
 
     /// Two sources defining the same name import it once (dry run and write
     /// agree on which one).
-    #[test]
-    fn run_deduplicates_a_name_shared_by_two_sources() {
+    #[tokio::test]
+    async fn run_deduplicates_a_name_shared_by_two_sources() {
         let _env = scratch_env();
         let home = std::path::PathBuf::from(std::env::var("HOME").unwrap());
         write(
@@ -1101,7 +1212,7 @@ env = { TOKEN = 12345, VERBOSE = false, RATIO = 1.5 }
         let mcp_path = out.path().join("mcp.json");
         let state = test_repl_state(mcp_path.clone());
 
-        run(&state, "claude cursor", true);
+        run(&state, "claude cursor", true).await;
 
         let config: serde_json::Value =
             serde_json::from_str(&std::fs::read_to_string(&mcp_path).unwrap()).unwrap();
@@ -1116,8 +1227,8 @@ env = { TOKEN = 12345, VERBOSE = false, RATIO = 1.5 }
 
     /// A typo'd source word with `--yes` must not fall through to "all
     /// sources" and write everything it finds.
-    #[test]
-    fn run_with_only_rejected_source_words_scans_nothing() {
+    #[tokio::test]
+    async fn run_with_only_rejected_source_words_scans_nothing() {
         let _env = scratch_env();
         let home = std::path::PathBuf::from(std::env::var("HOME").unwrap());
         write(
@@ -1129,7 +1240,7 @@ env = { TOKEN = 12345, VERBOSE = false, RATIO = 1.5 }
         let mcp_path = out.path().join("mcp.json");
         let state = test_repl_state(mcp_path.clone());
 
-        run(&state, "claudee --yes", true);
+        run(&state, "claudee --yes", true).await;
 
         assert!(
             !mcp_path.exists(),
@@ -1137,28 +1248,38 @@ env = { TOKEN = 12345, VERBOSE = false, RATIO = 1.5 }
         );
     }
 
-    /// No positional word scans every source; with nothing found the
-    /// command reports and writes nothing (also covers each source's
-    /// extra-notes surface on a present home).
-    #[test]
-    fn run_without_a_source_word_scans_every_source_and_finds_nothing() {
+    /// No positional word scans every source: a server that only Cursor
+    /// defines is found and, with `--yes`, written.
+    #[tokio::test]
+    async fn run_without_a_source_word_scans_every_source() {
         let _env = scratch_env();
+        let home = std::path::PathBuf::from(std::env::var("HOME").unwrap());
+        write(
+            &home,
+            ".cursor/mcp.json",
+            &serde_json::json!({"mcpServers": {"cursor-only": {"command": "cursor-command"}}})
+                .to_string(),
+        );
         let out = tempfile::tempdir().expect("tempdir");
         let mcp_path = out.path().join("mcp.json");
         let state = test_repl_state(mcp_path.clone());
 
-        run(&state, "--dry-run", false);
+        run(&state, "", true).await;
 
-        assert!(
-            !mcp_path.exists(),
-            "nothing was found, so nothing may be written"
+        let config: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&mcp_path).expect("written"))
+                .expect("mcp.json parses");
+        assert_eq!(
+            config["servers"]["cursor-only"]["command"],
+            serde_json::json!("cursor-command"),
+            "the default scans every source, not Claude alone"
         );
     }
 
     /// An existing `mcp.json` that cannot be parsed is never overwritten —
     /// with `--yes` the save would otherwise destroy the user's config.
-    #[test]
-    fn run_refuses_to_clobber_an_unparseable_config() {
+    #[tokio::test]
+    async fn run_refuses_to_clobber_an_unparseable_config() {
         let _env = scratch_env();
         let home = std::path::PathBuf::from(std::env::var("HOME").unwrap());
         write(
@@ -1171,7 +1292,7 @@ env = { TOKEN = 12345, VERBOSE = false, RATIO = 1.5 }
         std::fs::write(&mcp_path, "{definitely not json").unwrap();
         let state = test_repl_state(mcp_path.clone());
 
-        run(&state, "claude", true);
+        run(&state, "claude", true).await;
 
         assert_eq!(
             std::fs::read_to_string(&mcp_path).unwrap(),

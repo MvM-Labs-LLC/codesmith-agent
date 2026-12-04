@@ -9,8 +9,10 @@
 //!
 //! Failure modes are non-blocking by design: a missing LSP binary, a
 //! crashed server, or a timeout all degrade to "no diagnostics this turn"
-//! rather than stalling the agent. We log a one-time warning per language
-//! when the binary is missing.
+//! rather than stalling the agent. A server that cannot be spawned
+//! (binary missing, wrong command, dead on arrival) is reported once per
+//! language as a `tracing::warn!` event, which the binary's file log
+//! records (`logging::file_log`).
 //!
 //! # Wiring
 //!
@@ -181,7 +183,7 @@ impl LspManager {
             Severity::Hint => 3u8,
         });
         let mut block = DiagnosticBlock {
-            file: relative_to_workspace(&self.workspace, file),
+            file: relative_to_workspace(&self.workspace, file).await,
             items,
         };
         block.truncate(self.config.max_diagnostics_per_file);
@@ -234,6 +236,10 @@ impl LspManager {
         // first deadline check breaks out immediately).
         if let Err(err) = transport.diagnostics_for(file, &text, Duration::ZERO).await {
             tracing::debug!(?err, file = %file.display(), "lsp: document sync failed");
+            // The transport's writer is gone: it cannot send again. Same
+            // rule as `diagnostics_for` — drop it so the next call lazily
+            // respawns instead of handing out the dead server all session.
+            self.transports.lock().await.remove(&lang);
             return None;
         }
 
@@ -255,7 +261,7 @@ impl LspManager {
         };
         text_document.insert(
             "uri".to_string(),
-            Value::String(client::uri_from_path(file)),
+            Value::String(client::uri_from_path(file).await),
         );
 
         // The enum→wire mapping happens here, at the host boundary: the
@@ -310,8 +316,8 @@ impl LspManager {
             tracing::warn!(
                 language = %lang.as_key(),
                 command = %cmd,
-                error = %err,
-                "lsp: server unavailable; diagnostics disabled for this language"
+                error = ?err,
+                "lsp: server unavailable; diagnostics and navigation disabled for this language"
             );
         }
     }
@@ -335,13 +341,18 @@ impl LspManager {
 /// back to the full canonical path — never to a bare file name, which made
 /// two `mod.rs` files in different directories indistinguishable in the
 /// rendered `DiagnosticBlock`.
-fn relative_to_workspace(workspace: &Path, path: &Path) -> PathBuf {
+async fn relative_to_workspace(workspace: &Path, path: &Path) -> PathBuf {
     if let Ok(rel) = path.strip_prefix(workspace) {
         return rel.to_path_buf();
     }
-    let canonical_workspace =
-        std::fs::canonicalize(workspace).unwrap_or_else(|_| workspace.to_path_buf());
-    let canonical_path = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    // Async: the caller is on the Tokio runtime, and `canonicalize` is a
+    // syscall that stalls for the filesystem's latency.
+    let canonical_workspace = tokio::fs::canonicalize(workspace)
+        .await
+        .unwrap_or_else(|_| workspace.to_path_buf());
+    let canonical_path = tokio::fs::canonicalize(path)
+        .await
+        .unwrap_or_else(|_| path.to_path_buf());
     if let Ok(rel) = canonical_path.strip_prefix(&canonical_workspace) {
         return rel.to_path_buf();
     }
@@ -430,6 +441,9 @@ pub(crate) mod tests {
         async fn shutdown(&self) {}
     }
 
+    /// The `enabled = false` guard alone answers `None`: a transport that
+    /// would report an error if reached is installed, so with the guard
+    /// gone the result is a block — and no real server is forked either way.
     #[tokio::test]
     async fn returns_none_when_disabled() {
         let mgr = LspManager::new(
@@ -442,7 +456,21 @@ pub(crate) mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("foo.rs");
         tokio::fs::write(&path, b"fn main() {}").await.unwrap();
+        let fake = Arc::new(FakeTransport::new(vec![Diagnostic {
+            line: 1,
+            column: 1,
+            severity: Severity::Error,
+            message: "must not be reported while disabled".to_string(),
+        }]));
+        mgr.install_test_transport(Language::Rust, fake.clone())
+            .await;
+
         assert!(mgr.diagnostics_for(&path, 1).await.is_none());
+        assert_eq!(
+            fake.call_count(),
+            0,
+            "a disabled manager must not consult the server"
+        );
     }
 
     #[tokio::test]
@@ -601,12 +629,12 @@ pub(crate) mod tests {
 
     /// Outside the workspace the full path is kept — a bare file name made
     /// two `mod.rs` in different directories indistinguishable.
-    #[test]
-    fn relative_path_keeps_full_path_when_outside_workspace() {
+    #[tokio::test]
+    async fn relative_path_keeps_full_path_when_outside_workspace() {
         let workspace = PathBuf::from("/foo/bar");
         let path = PathBuf::from("/baz/qux.rs");
         assert_eq!(
-            relative_to_workspace(&workspace, &path),
+            relative_to_workspace(&workspace, &path).await,
             PathBuf::from("/baz/qux.rs")
         );
     }
@@ -632,6 +660,8 @@ pub(crate) mod tests {
 
     // === round-4 TODO-45: navigation_request =================================
 
+    /// Same guard on the navigation path: the scripted transport would
+    /// answer if reached.
     #[tokio::test]
     async fn navigation_request_returns_none_when_disabled() {
         let mgr = LspManager::new(
@@ -644,10 +674,22 @@ pub(crate) mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("foo.rs");
         tokio::fs::write(&path, b"fn main() {}").await.unwrap();
+        let fake = Arc::new(FakeTransport::with_responses(
+            Vec::new(),
+            vec![Ok(json!({ "ok": true }))],
+        ));
+        mgr.install_test_transport(Language::Rust, fake.clone())
+            .await;
+
         assert!(
             mgr.navigation_request(&path, LspNavigationMethod::Hover, json!({}))
                 .await
                 .is_none()
+        );
+        assert_eq!(
+            fake.call_count(),
+            0,
+            "a disabled manager must not consult the server"
         );
     }
 
@@ -772,6 +814,47 @@ pub(crate) mod tests {
             mgr.navigation_request(&path, LspNavigationMethod::Definition, json!({}))
                 .await
                 .is_none()
+        );
+    }
+
+    /// A transport whose document sync fails cannot send again. The
+    /// navigation path used to answer `None` and keep it cached, so every
+    /// later `lsp_navigate` hit the same dead server until an edit evicted it.
+    #[tokio::test]
+    async fn navigation_request_evicts_a_transport_that_cannot_send() {
+        struct DeadWriter;
+        #[async_trait]
+        impl LspTransport for DeadWriter {
+            async fn diagnostics_for(
+                &self,
+                _path: &Path,
+                _text: &str,
+                _wait: Duration,
+            ) -> anyhow::Result<Vec<Diagnostic>> {
+                Err(anyhow::anyhow!("LSP outbound channel closed"))
+            }
+            async fn request(&self, _method: &str, _params: Value) -> anyhow::Result<Value> {
+                unreachable!("no request is sent after a failed document sync")
+            }
+            async fn shutdown(&self) {}
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let mgr = LspManager::new(LspConfig::default(), dir.path().to_path_buf());
+        let path = dir.path().join("foo.rs");
+        tokio::fs::write(&path, b"fn main() {}").await.unwrap();
+        mgr.transports
+            .lock()
+            .await
+            .insert(Language::Rust, Arc::new(DeadWriter));
+
+        assert!(
+            mgr.navigation_request(&path, LspNavigationMethod::Definition, json!({}))
+                .await
+                .is_none()
+        );
+        assert!(
+            !mgr.transports.lock().await.contains_key(&Language::Rust),
+            "the dead transport is dropped so the next call respawns"
         );
     }
 }

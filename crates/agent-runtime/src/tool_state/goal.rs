@@ -496,17 +496,38 @@ mod tests {
     #[test]
     fn sync_from_host_transition_to_active_drops_stale_evidence() {
         let mut state = GoalState::default();
-        state.sync_from_host(Some("ship the release"), Some(1000), false);
-        state.sync_from_host(Some("ship the release"), None, true);
-        assert_eq!(state.snapshot().status, "complete");
+        state.create("ship the release".to_string(), Some(1000));
+        // `mark_complete` is the only writer of evidence: seed it, or the
+        // assertion below holds with the reconcile deleted.
+        state.mark_complete("shipped v1".to_string()).unwrap();
+        assert_eq!(state.snapshot().evidence.as_deref(), Some("shipped v1"));
 
-        // A changed objective restarts the goal as active; stale evidence
-        // from the previous completion must not ride along.
-        state.sync_from_host(Some("ship the next release"), None, false);
+        // Same objective, the host no longer reports it completed: leaves
+        // Complete through the status-transition reconcile.
+        state.sync_from_host(Some("ship the release"), None, false);
         assert_eq!(state.snapshot().status, "active");
         assert!(
             state.snapshot().evidence.is_none(),
             "leaving Complete must drop stale evidence"
+        );
+    }
+
+    #[test]
+    fn sync_from_host_changed_objective_drops_the_previous_evidence() {
+        // A new objective that the host reports complete at once: the
+        // previous completion's evidence must not pass as this goal's. Only
+        // the changed-objective reset clears it — the status stays Complete,
+        // so the transition reconcile does not run.
+        let mut state = GoalState::default();
+        state.create("ship the release".to_string(), None);
+        state.mark_complete("shipped v1".to_string()).unwrap();
+        assert_eq!(state.snapshot().evidence.as_deref(), Some("shipped v1"));
+
+        state.sync_from_host(Some("ship the next release"), None, true);
+        assert_eq!(state.snapshot().status, "complete");
+        assert!(
+            state.snapshot().evidence.is_none(),
+            "a changed objective must not inherit the previous evidence"
         );
     }
 }

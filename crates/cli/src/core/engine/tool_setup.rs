@@ -18,6 +18,20 @@ use crate::tools::todo::SharedTodoList;
 // the engine test module) keep resolving verbatim.
 pub(crate) use codesmith_agent_runtime::sandbox_policy_for_mode;
 
+/// The per-workspace trusted paths for [`build_tool_context_for`], read on
+/// the blocking pool. `load_for` already tolerates an unreadable file; a
+/// worker panic is treated the same way (no trusted paths).
+pub(super) async fn load_trusted_external_paths(workspace: &std::path::Path) -> Vec<PathBuf> {
+    let workspace = workspace.to_path_buf();
+    tokio::task::spawn_blocking(move || {
+        crate::workspace_trust::WorkspaceTrust::load_for(&workspace)
+            .paths()
+            .to_vec()
+    })
+    .await
+    .unwrap_or_default()
+}
+
 /// Build a [`ToolContext`] from explicit inputs rather than an `&Engine`
 /// borrow.
 ///
@@ -28,6 +42,8 @@ pub(crate) use codesmith_agent_runtime::sandbox_policy_for_mode;
 /// `Engine` struct + `impl Engine` blocks are still being migrated to
 /// `codesmith-agent-runtime` — the factory lives on `EngineHost` and cannot
 /// call `impl Engine` methods.
+// Eight inputs: the trusted-path list rides in from the blocking pool.
+#[allow(clippy::too_many_arguments)]
 pub(super) fn build_tool_context_for(
     host: &EngineHost,
     session: &Session,
@@ -36,13 +52,15 @@ pub(super) fn build_tool_context_for(
     auto_approve: bool,
     cancel_token: CancellationToken,
     runtime_ui: &Arc<dyn RuntimeUi>,
+    trusted_external_paths: Vec<PathBuf>,
 ) -> ToolContext {
-    // Load the per-workspace trusted-paths list (#29) on every tool-context
-    // build. Cheap (a small JSON file) and always reflects the latest
-    // `/trust add` / `/trust remove` mutations without an explicit cache
-    // refresh hook.
-    let trusted = crate::workspace_trust::WorkspaceTrust::load_for(&session.workspace);
-    let mut trusted_external_paths = trusted.paths().to_vec();
+    // The per-workspace trusted-paths list (#29) is reloaded for every
+    // tool-context build, so it always reflects the latest `/trust add` /
+    // `/trust remove` mutation without a cache refresh hook. Runtime callers
+    // take it from `load_trusted_external_paths`: the read is a file plus a
+    // `canonicalize`, and the per-turn dispatcher is built on the engine's
+    // op-loop task.
+    let mut trusted_external_paths = trusted_external_paths;
     let clipboard_images_dir = runtime_ui.clipboard_images_dir(&session.workspace);
     if !trusted_external_paths
         .iter()
@@ -173,13 +191,11 @@ pub(super) fn build_tool_context_for(
     // routing of the synthesis call itself. The utility model handle rides
     // along so routing synthesises through `[utility_model]` when configured;
     // without it routing falls back to the truncation preview.
-    if let Some(workshop_cfg) = config.workshop.as_ref()
-        && let Some(vars_arc) = host.workshop_vars.as_ref()
-    {
+    if let Some(workshop_cfg) = config.workshop.as_ref() {
         let router = codesmith_agent_runtime::tools::large_output_router::LargeOutputRouter::new(
             workshop_cfg.clone(),
         );
-        ctx = ctx.with_large_output_router(router, vars_arc.clone());
+        ctx = ctx.with_large_output_router(router);
     }
 
     // Wire the external sandbox backend (#516). exec_shell checks this
@@ -217,6 +233,27 @@ pub(super) fn build_turn_tool_registry_builder_for(
     plan_state: SharedPlanState,
     mod_reload: Option<crate::mod_ops::ModReloadCtx>,
 ) -> ToolRegistryBuilder {
+    // The base prompt tells the model to use the `task_*_v2` tools in agent
+    // and plan mode, but the registry only mounts them behind a manager —
+    // and no production `EngineConfig` ever set one, so every call answered
+    // "not registered". The active team's store is the one teammates claim
+    // from; a session without a team keeps its tasks under its own id.
+    let task_v2_manager = config.task_v2_manager.clone().or_else(|| {
+        config
+            .team_context
+            .as_ref()
+            .and_then(|team| team.try_lock().ok())
+            .and_then(|team| team.as_ref().map(|ctx| ctx.task_v2_manager.clone()))
+            .or_else(|| match crate::tools::task_v2::new_shared_task_v2_manager(&session.id) {
+                Ok(manager) => Some(manager),
+                Err(err) => {
+                    crate::logging::warn(format!(
+                        "task store unavailable; task_create_v2 and friends stay unregistered: {err}"
+                    ));
+                    None
+                }
+            })
+    });
     let mut builder = if mode == AppMode::Plan {
         ToolRegistryBuilder::new()
             .with_read_only_file_tools()
@@ -241,7 +278,7 @@ pub(super) fn build_turn_tool_registry_builder_for(
                     config.plan_state.clone(),
                 ),
             ))
-            .with_task_v2_read_only_tools_if_available(config.task_v2_manager.clone())
+            .with_task_v2_read_only_tools_if_available(task_v2_manager.clone())
             .with_goal_tools(config.goal_state.clone())
     } else if mode == AppMode::Coordinator {
         // Coordinator mode: empty builder. Subagent + send_message tools
@@ -251,11 +288,11 @@ pub(super) fn build_turn_tool_registry_builder_for(
         ToolRegistryBuilder::new()
     } else {
         ToolRegistryBuilder::new()
-            .with_agent_tools(session.allow_shell)
+            .with_agent_tools(session.allow_shell, &config.features)
             .with_todo_tool(todo_list)
             .with_plan_tool(plan_state)
             .with_plan_mode_tools(config.plan_mode_state.clone(), config.plan_state.clone())
-            .with_task_v2_tools_if_available(config.task_v2_manager.clone())
+            .with_task_v2_tools_if_available(task_v2_manager.clone())
             .with_goal_tools(config.goal_state.clone())
             .with_worktree_tools(config.worktree_state.clone())
             .with_mods_tool(mod_reload)
@@ -296,22 +333,27 @@ pub(super) fn build_turn_tool_registry_builder_for(
 
     if mode != AppMode::Plan && mode != AppMode::Coordinator {
         builder = builder
-            .with_rlm_tool(llm_client.clone(), session.model.clone())
+            .with_rlm_tool(
+                llm_client.clone(),
+                crate::tools::registry::rlm_child_model(
+                    &session.model,
+                    config
+                        .auto_route
+                        .tier_models
+                        .as_ref()
+                        .map(|tiers| tiers.light.clone()),
+                ),
+            )
             .with_fim_tool(llm_client.clone(), session.model.clone());
     }
 
-    if config.features.enabled(Feature::ApplyPatch)
-        && mode != AppMode::Plan
-        && mode != AppMode::Coordinator
-    {
-        builder = builder.with_patch_tools();
-    }
-    if config.features.enabled(Feature::WebSearch) && mode != AppMode::Coordinator {
+    // Plan's registry is assembled from the read-only families above, so
+    // the web tools are the one family it adds here. Agent and Yolo get web,
+    // patch and shell from `with_agent_tools`, which reads the same
+    // `[features]` switches.
+    if mode == AppMode::Plan && config.features.enabled(Feature::WebSearch) {
         builder = builder.with_web_tools();
     }
-    // Shell tools (exec_shell, task_shell_start, etc.) are already gated
-    // behind `allow_shell` inside `with_agent_tools`. No separate
-    // feature-flag gate here to avoid double-registration.
 
     // Register the `remember` tool only when the user has opted in to
     // user-memory (#489). Without that opt-in the tool would always

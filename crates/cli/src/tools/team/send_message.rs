@@ -13,7 +13,9 @@ use crate::tools::team::protocol_handlers::{
     handle_plan_approval_auto_approve, handle_plan_approval_rejection, handle_shutdown_rejection,
     handle_shutdown_request,
 };
-use crate::tools::team::teammate_mailbox::{parse_structured_protocol_from, read_mailbox};
+use crate::tools::team::teammate_mailbox::{
+    is_structured_protocol_message, parse_structured_protocol_from, read_mailbox,
+};
 use crate::tools::team::{
     SharedTeamContext, StructuredProtocolMessage, TeammateMessage, find_member_by_name,
     read_team_file, team_lead_name, write_to_mailbox,
@@ -82,11 +84,14 @@ fn authorize_protocol_action(action: &str, sender: &str, team_name: &str) -> Res
     // runtime injects the agent NAME as `team_sender`). A teammate spawned
     // with the display name "team-lead" would pass `is_lead` above and
     // gain every lead-only action — shutdowns, plan approvals, permission
-    // grants. The real lead is not a roster member (its identity lives in
-    // `lead_agent_id`), so any roster entry carrying the lead name is a
-    // squatter: the name no longer proves lead identity, and we refuse
-    // rather than guess which "team-lead" is real.
-    if is_lead && find_member_by_name(&team_file, team_lead_name()).is_some() {
+    // grants. `team_create` registers the lead itself as a roster member
+    // under that name, so the entry is a squatter only when it belongs to
+    // a different agent than `lead_agent_id`; reading the lead's own entry
+    // as one refused the real lead every lead-only action.
+    if is_lead
+        && find_member_by_name(&team_file, team_lead_name())
+            .is_some_and(|member| member.agent_id != team_file.lead_agent_id)
+    {
         return Err(ToolError::invalid_input(format!(
             "a roster member of team '{team_name}' is named 'team-lead'; the lead name no \
              longer proves lead identity — refusing lead authorization"
@@ -300,15 +305,50 @@ impl ToolSpec for SendMessageTool {
             }
         };
 
+        // Everything below is flock-guarded mailbox and roster file work:
+        // on the blocking pool, not the runtime.
+        tokio::task::spawn_blocking(move || {
+            Self::execute_blocking(&recipient, &input, summary, &team_name, &sender_name)
+        })
+        .await
+        .map_err(|err| ToolError::execution_failed(format!("send_message worker failed: {err}")))?
+    }
+}
+
+impl SendMessageTool {
+    /// [`ToolSpec::execute`]'s body once the team and the sender are known.
+    fn execute_blocking(
+        recipient: &str,
+        input: &serde_json::Value,
+        summary: Option<String>,
+        team_name: &str,
+        sender_name: &str,
+    ) -> Result<ToolResult, ToolError> {
         let message_val = input
             .get("message")
             .ok_or_else(|| ToolError::missing_field("message"))?;
 
-        // Plain text string — write as regular TeammateMessage.
-        if message_val.is_string() {
-            let text = message_val.as_str().unwrap().to_string();
-            return self.send_plain_text(&recipient, &team_name, &sender_name, &text, summary);
-        }
+        // Plain text string — write as regular TeammateMessage. A string
+        // that IS a protocol document takes the protocol path below: the
+        // recipient's inbox scan parses it as one either way, and the string
+        // form used to skip every authorization and binding check (a
+        // non-lead's `shutdown_request` went through as text).
+        let parsed_document;
+        let message_val = if message_val.is_string() {
+            let text = message_val.as_str().unwrap();
+            if !is_structured_protocol_message(text) {
+                let text = text.to_string();
+                return Self::send_plain_text(recipient, team_name, sender_name, &text, summary);
+            }
+            parsed_document = serde_json::from_str::<serde_json::Value>(text).map_err(|e| {
+                ToolError::invalid_input(format!(
+                    "Message parses as a protocol document but is not valid JSON: {e}"
+                ))
+            })?;
+            &parsed_document
+        } else {
+            message_val
+        };
 
         // Structured protocol — dispatch to handler.
         let obj = message_val
@@ -324,8 +364,8 @@ impl ToolSpec for SendMessageTool {
         // permission grants) — authorize the sender against the roster
         // before dispatching, then confirm the recipient exists so a
         // typo'd name cannot "deliver" into an inbox nobody polls.
-        authorize_protocol_action(type_str, &sender_name, &team_name)?;
-        ensure_known_recipient(&recipient, &team_name)?;
+        authorize_protocol_action(type_str, sender_name, team_name)?;
+        ensure_known_recipient(recipient, team_name)?;
 
         match type_str {
             "shutdown_request" => {
@@ -333,10 +373,10 @@ impl ToolSpec for SendMessageTool {
                     .get("reason")
                     .and_then(|v| v.as_str())
                     .map(|s| s.to_string());
-                let request_id =
-                    handle_shutdown_request(&sender_name, &recipient, &team_name, reason).map_err(
-                        |e| ToolError::execution_failed(format!("Shutdown request failed: {}", e)),
-                    )?;
+                let request_id = handle_shutdown_request(sender_name, recipient, team_name, reason)
+                    .map_err(|e| {
+                        ToolError::execution_failed(format!("Shutdown request failed: {}", e))
+                    })?;
                 ToolResult::json(&json!({
                     "success": true,
                     "message": format!("Shutdown request sent to {}. Request ID: {}", recipient, request_id),
@@ -360,7 +400,7 @@ impl ToolSpec for SendMessageTool {
                         "shutdown_approved must be addressed to the team lead",
                     ));
                 }
-                let mailbox = read_mailbox(&sender_name, &team_name).map_err(|e| {
+                let mailbox = read_mailbox(sender_name, team_name).map_err(|e| {
                     ToolError::execution_failed(format!("Failed to read mailbox: {e}"))
                 })?;
                 let pending = mailbox.iter().any(|msg| {
@@ -386,9 +426,9 @@ impl ToolSpec for SendMessageTool {
                 // Write approval protocol to teammate mailbox (informational).
                 // Actual cancellation happens via inbox poller on leader side.
                 deliver_protocol(
-                    &recipient,
-                    &team_name,
-                    &sender_name,
+                    recipient,
+                    team_name,
+                    sender_name,
                     json!({
                         "type": "shutdown_approved",
                         "request_id": request_id.clone(),
@@ -415,19 +455,41 @@ impl ToolSpec for SendMessageTool {
                     .and_then(|v| v.as_str())
                     .unwrap_or("No reason provided")
                     .to_string();
+                // The same two checks as the approval: the rejection must be
+                // bound to a real, outstanding shutdown request issued to
+                // THIS sender, and addressed to the lead. Without them a
+                // member could mark a request issued to a teammate as
+                // answered by "rejecting" its id.
+                if recipient != team_lead_name() {
+                    return Err(ToolError::invalid_input(
+                        "shutdown_rejected must be addressed to the team lead",
+                    ));
+                }
+                let mailbox = read_mailbox(sender_name, team_name).map_err(|e| {
+                    ToolError::execution_failed(format!("Failed to read mailbox: {e}"))
+                })?;
+                let pending = mailbox.iter().any(|msg| {
+                    matches!(
+                        parse_structured_protocol_from(&msg.text, &msg.from),
+                        Some(StructuredProtocolMessage::ShutdownRequest {
+                            request_id: id,
+                            from,
+                            ..
+                        }) if id == request_id && from == team_lead_name()
+                    )
+                });
+                if !pending {
+                    return Err(ToolError::invalid_input(format!(
+                        "No outstanding shutdown request '{request_id}' issued to '{sender_name}'"
+                    )));
+                }
                 if request_already_handled(&request_id) {
                     return Err(ToolError::invalid_input(format!(
                         "Shutdown request '{request_id}' was already answered"
                     )));
                 }
-                handle_shutdown_rejection(
-                    &request_id,
-                    &sender_name,
-                    &recipient,
-                    &team_name,
-                    reason,
-                )
-                .map_err(|e| {
+                handle_shutdown_rejection(&request_id, sender_name, recipient, team_name, reason)
+                    .map_err(|e| {
                     ToolError::execution_failed(format!("Shutdown rejection failed: {}", e))
                 })?;
                 mark_request_handled(&request_id);
@@ -455,7 +517,7 @@ impl ToolSpec for SendMessageTool {
                 // caller-chosen permission_mode) into the teammate's
                 // mailbox, where the inbox poller applies it to whatever
                 // plan happens to be pending.
-                let mailbox = read_mailbox(&sender_name, &team_name).map_err(|e| {
+                let mailbox = read_mailbox(sender_name, team_name).map_err(|e| {
                     ToolError::execution_failed(format!("Failed to read mailbox: {e}"))
                 })?;
                 let pending = mailbox.iter().any(|msg| {
@@ -487,17 +549,26 @@ impl ToolSpec for SendMessageTool {
                         .to_string();
                     handle_plan_approval_auto_approve(
                         &request_id,
-                        &recipient,
-                        &team_name,
+                        recipient,
+                        team_name,
                         &permission_mode,
                     )
                     .map_err(|e| {
                         ToolError::execution_failed(format!("Plan approval failed: {}", e))
                     })?;
                     mark_request_handled(&request_id);
+                    // A requested mode is recorded by the teammate, not
+                    // enforced on its runs: say so rather than imply a switch.
+                    let mode_note = if obj.get("permission_mode").is_some() {
+                        format!(
+                            " (permission_mode {permission_mode} recorded; not yet enforced on its runs)"
+                        )
+                    } else {
+                        String::new()
+                    };
                     ToolResult::json(&json!({
                         "success": true,
-                        "message": format!("Plan approved for {}", recipient),
+                        "message": format!("Plan approved for {}{mode_note}", recipient),
                         "request_id": request_id,
                     }))
                     .map_err(|e| ToolError::execution_failed(e.to_string()))
@@ -507,10 +578,10 @@ impl ToolSpec for SendMessageTool {
                         .and_then(|v| v.as_str())
                         .unwrap_or("No feedback provided")
                         .to_string();
-                    handle_plan_approval_rejection(&request_id, &recipient, &team_name, feedback)
+                    handle_plan_approval_rejection(&request_id, recipient, team_name, feedback)
                         .map_err(|e| {
-                        ToolError::execution_failed(format!("Plan rejection failed: {}", e))
-                    })?;
+                            ToolError::execution_failed(format!("Plan rejection failed: {}", e))
+                        })?;
                     mark_request_handled(&request_id);
                     ToolResult::json(&json!({
                         "success": true,
@@ -527,9 +598,9 @@ impl ToolSpec for SendMessageTool {
                     .ok_or_else(|| ToolError::missing_field("permission_mode"))?
                     .to_string();
                 deliver_protocol(
-                    &recipient,
-                    &team_name,
-                    &sender_name,
+                    recipient,
+                    team_name,
+                    sender_name,
                     json!({
                         "type": "mode_set_request",
                         "from": sender_name,
@@ -539,7 +610,10 @@ impl ToolSpec for SendMessageTool {
                 )?;
                 ToolResult::json(&json!({
                     "success": true,
-                    "message": format!("Mode set request sent to {}: {}", recipient, permission_mode),
+                    "message": format!(
+                        "Mode set request sent to {}: {} (recorded by the teammate; not yet enforced on its runs)",
+                        recipient, permission_mode
+                    ),
                 })).map_err(|e| ToolError::execution_failed(e.to_string()))
             }
             "team_permission_update" => {
@@ -562,9 +636,9 @@ impl ToolSpec for SendMessageTool {
                     })
                     .unwrap_or_default();
                 deliver_protocol(
-                    &recipient,
-                    &team_name,
-                    &sender_name,
+                    recipient,
+                    team_name,
+                    sender_name,
                     json!({
                         "type": "team_permission_update",
                         "from": sender_name,
@@ -584,9 +658,9 @@ impl ToolSpec for SendMessageTool {
                 let mut forwarded = obj.clone();
                 forwarded.insert("from".to_string(), json!(sender_name));
                 deliver_protocol(
-                    &recipient,
-                    &team_name,
-                    &sender_name,
+                    recipient,
+                    team_name,
+                    sender_name,
                     serde_json::Value::Object(forwarded),
                     &format!("sandbox permission: {}", type_str),
                 )?;
@@ -607,7 +681,6 @@ impl ToolSpec for SendMessageTool {
 impl SendMessageTool {
     /// Send a plain text message to a single recipient or broadcast.
     fn send_plain_text(
-        &self,
         recipient: &str,
         team_name: &str,
         sender_name: &str,
@@ -752,6 +825,76 @@ mod tests {
         })
     }
 
+    /// A protocol document passed as a STRING used to take the plain-text
+    /// route — no authorization, no binding check — while the recipient's
+    /// inbox parsed it as the protocol message anyway.
+    #[tokio::test]
+    async fn a_string_protocol_document_takes_the_authorized_path() {
+        let _guard = lock_test_env();
+        let _home = ScopedCodeSmithHome::new();
+        create_team_file(&make_team("auth-test")).expect("team");
+        let (tool, _ctx) = setup().await;
+
+        let document = serde_json::to_string(&json!({
+            "type": "shutdown_request",
+            "request_id": "r1",
+            "from": "worker1",
+            "reason": "x",
+            "timestamp": "t"
+        }))
+        .expect("serialize");
+        let err = tool
+            .execute(
+                json!({"to": "worker1", "message": document}),
+                &context_with_sender(Some("worker1".to_string())),
+            )
+            .await
+            .expect_err("a member cannot send a lead-only action, in either form");
+        assert!(err.to_string().contains("lead-only"), "{err}");
+        assert!(
+            !read_mailbox("worker1", "auth-test")
+                .expect("mailbox")
+                .iter()
+                .any(|m| is_structured_protocol_message(&m.text)),
+            "nothing protocol-shaped was delivered"
+        );
+    }
+
+    /// `team_create` registers the lead itself as a roster member named
+    /// `team-lead`; the squatting guard read that entry as a squatter and
+    /// refused the real lead every lead-only action.
+    #[test]
+    fn the_lead_registered_as_a_roster_member_keeps_lead_authority() {
+        let _guard = lock_test_env();
+        let _home = ScopedCodeSmithHome::new();
+        let mut team = make_team("auth-test");
+        team.members.push(TeamMember {
+            agent_id: format_lead_agent_id("auth-test"),
+            name: team_lead_name().to_string(),
+            agent_type: None,
+            model: None,
+            prompt: None,
+            color: None,
+            joined_at: 1234567890,
+            cwd: "/tmp".to_string(),
+            worktree_path: None,
+            session_id: None,
+            is_active: true,
+        });
+        create_team_file(&team).expect("team");
+
+        authorize_protocol_action("shutdown_request", team_lead_name(), "auth-test")
+            .expect("the lead's own roster entry is not a squatter");
+
+        // Another agent under the lead name still is.
+        team.members.last_mut().expect("lead member").agent_id = "squatter@t".to_string();
+        create_team_file(&team).expect("rewrite team");
+        assert!(
+            authorize_protocol_action("shutdown_request", team_lead_name(), "auth-test").is_err(),
+            "a squatter is refused"
+        );
+    }
+
     #[tokio::test]
     async fn unknown_sender_cannot_exercise_protocol_actions() {
         let _guard = lock_test_env();
@@ -834,25 +977,31 @@ mod tests {
     async fn non_member_and_inactive_member_are_denied() {
         let _guard = lock_test_env();
         let _home = ScopedCodeSmithHome::new();
-        let mut tf = make_team("auth-test");
+        // worker1 is the deactivated ex-member; worker2 stays active and is
+        // the recipient, so only the sender can be the reason for a refusal.
+        // (Addressed to the inactive worker1, the recipient check refused the
+        // call with the same phrase and the sender branch was never read.)
+        let mut tf = make_wide_team("auth-test");
         tf.members[0].is_active = false;
         create_team_file(&tf).expect("team");
         let (tool, _ctx) = setup().await;
 
-        for sender in ["stranger".to_string(), "worker1".to_string()] {
+        for sender in ["stranger", "worker1"] {
             let err = tool
                 .execute(
                     json!({
-                        "to": "worker1",
+                        "to": "worker2",
                         "message": {"type": "sandbox_permission_request", "tool_name": "t"}
                     }),
-                    &context_with_sender(Some(sender)),
+                    &context_with_sender(Some(sender.to_string())),
                 )
                 .await
                 .expect_err("non-member/inactive must be denied");
             assert!(
-                err.to_string().contains("not an active member"),
-                "got: {err}"
+                err.to_string().contains(&format!(
+                    "Sender '{sender}' is not an active member of team 'auth-test'"
+                )),
+                "the sender authorization must be the branch that refused, got: {err}"
             );
         }
     }
@@ -1400,6 +1549,74 @@ mod tests {
             .await
             .expect_err("already answered");
         assert!(err.to_string().contains("already answered"), "{err}");
+    }
+
+    /// The rejection carries the same two checks as the approval. Without
+    /// them a member could mark a request issued to a teammate as answered
+    /// by "rejecting" its id, and a rejection could be delivered anywhere.
+    #[tokio::test]
+    async fn a_rejection_is_bound_to_an_outstanding_request_and_addressed_to_the_lead() {
+        let _guard = lock_test_env();
+        let _home = ScopedCodeSmithHome::new();
+        create_team_file(&make_team("auth-test")).expect("team");
+        let (tool, _ctx) = setup().await;
+        let worker = context_with_sender(Some("worker1".to_string()));
+
+        let err = tool
+            .execute(
+                json!({
+                    "to": team_lead_name(),
+                    "message": {"type": "shutdown_rejected", "request_id": "req-fabricated"}
+                }),
+                &worker,
+            )
+            .await
+            .expect_err("a rejection of a request nobody issued is refused");
+        assert!(
+            err.to_string().contains("No outstanding shutdown request"),
+            "{err}"
+        );
+
+        // With a real request outstanding, the rejection still has to be
+        // addressed to the lead.
+        let request = tool
+            .execute(
+                shutdown_request_input(),
+                &context_with_sender(Some(team_lead_name().to_string())),
+            )
+            .await
+            .expect("lead must be allowed");
+        let request_id = serde_json::from_str::<serde_json::Value>(&request.content)
+            .expect("request result json")["request_id"]
+            .as_str()
+            .expect("request_id")
+            .to_string();
+        let err = tool
+            .execute(
+                json!({
+                    "to": "worker1",
+                    "message": {"type": "shutdown_rejected", "request_id": request_id}
+                }),
+                &worker,
+            )
+            .await
+            .expect_err("a rejection must be addressed to the lead");
+        assert!(
+            err.to_string().contains("addressed to the team lead"),
+            "{err}"
+        );
+
+        // The refused attempt marked nothing: the same request can still be
+        // rejected properly.
+        tool.execute(
+            json!({
+                "to": team_lead_name(),
+                "message": {"type": "shutdown_rejected", "request_id": request_id}
+            }),
+            &worker,
+        )
+        .await
+        .expect("the request was left unanswered by the refused attempts");
     }
 
     /// Seed the lead's mailbox with an outstanding plan approval request

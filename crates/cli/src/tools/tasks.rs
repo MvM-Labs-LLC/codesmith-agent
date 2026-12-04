@@ -336,36 +336,54 @@ impl ToolSpec for TaskStopTool {
                 let task_mgr = ctx.task_v2_manager.clone();
                 let team_name = ctx.team_name.clone();
                 drop(slot);
-                {
-                    let mut task_mgr = task_mgr.lock().unwrap_or_else(|e| e.into_inner());
-                    if let Ok(tasks) = task_mgr.list_tasks() {
-                        for task in tasks {
-                            if task.owner.as_deref() == Some(target) {
-                                let _ = task_mgr.update_task(
-                                    &task.id,
-                                    Some(crate::tools::task_v2::TaskV2Status::Pending),
-                                    None,
-                                    None,
-                                    None,
-                                    None,
-                                    Some(metadata.clone()),
-                                    None,
-                                    None,
-                                );
+                // The task store and the roster are flock-guarded file
+                // work: the whole release runs on the blocking pool.
+                let (target_owned, team_owned) = (target.to_string(), team_name.clone());
+                let released = tokio::task::spawn_blocking(move || {
+                    {
+                        let mut task_mgr = task_mgr.lock().unwrap_or_else(|e| e.into_inner());
+                        if let Ok(tasks) = task_mgr.list_tasks() {
+                            for task in tasks {
+                                if task.owner.as_deref() == Some(target_owned.as_str()) {
+                                    // Only in-flight work goes back to the pool.
+                                    // Resetting every owned task re-queued the
+                                    // teammate's completed tasks, and the next
+                                    // idle teammate redid them.
+                                    let status = (task.status
+                                        == crate::tools::task_v2::TaskV2Status::InProgress)
+                                        .then_some(crate::tools::task_v2::TaskV2Status::Pending);
+                                    let _ = task_mgr.update_task(
+                                        &task.id,
+                                        status,
+                                        None,
+                                        None,
+                                        None,
+                                        None,
+                                        Some(metadata.clone()),
+                                        None,
+                                        None,
+                                    );
+                                }
                             }
                         }
+                        let _ = task_mgr.unassign_teammate_tasks(&target_owned);
                     }
-                    let _ = task_mgr.unassign_teammate_tasks(target);
-                }
-                // One locked read-modify-write: an unguarded
-                // read→set_inactive→write could erase a concurrent roster
-                // change from another agent process.
-                if let Err(err) = crate::tools::team::with_team_file(&team_name, |team_file| {
-                    crate::tools::team::set_member_inactive(team_file, target)
-                }) {
-                    crate::logging::warn(format!(
+                    // One locked read-modify-write: an unguarded
+                    // read→set_inactive→write could erase a concurrent roster
+                    // change from another agent process.
+                    crate::tools::team::with_team_file(&team_owned, |team_file| {
+                        crate::tools::team::set_member_inactive(team_file, &target_owned)
+                    })
+                })
+                .await;
+                match released {
+                    Ok(Ok(())) => {}
+                    Ok(Err(err)) => crate::logging::warn(format!(
                         "failed to mark teammate '{target}' inactive in '{team_name}': {err:#}"
-                    ));
+                    )),
+                    Err(err) => crate::logging::warn(format!(
+                        "failed to release the tasks of teammate '{target}': worker failed: {err}"
+                    )),
                 }
                 return Ok(ToolResult::success(format!("Stopped teammate: {target}"))
                     .with_metadata(json!({
@@ -399,10 +417,19 @@ impl ToolSpec for TaskStopTool {
             Err(_) => {}
         }
 
-        if let Some(manager) = context.runtime.task_manager.as_ref()
-            && let Ok(task) = manager.cancel_task(target).await
-        {
-            return task_result("task_stop", &task);
+        if let Some(manager) = context.runtime.task_manager.as_ref() {
+            // "Not found" is the expected miss — fall through to the summary
+            // error. An ambiguous prefix or a failed persist is a real
+            // failure and must not read as "No running task found".
+            match manager.cancel_task(target).await {
+                Ok(task) => return task_result("task_stop", &task),
+                Err(err) if err.to_string().contains("Task not found") => {}
+                Err(err) => {
+                    return Err(ToolError::execution_failed(format!(
+                        "failed to stop durable task '{target}': {err}"
+                    )));
+                }
+            }
         }
 
         Err(ToolError::execution_failed(format!(
@@ -718,8 +745,16 @@ impl ToolSpec for TaskShellWaitTool {
     }
 
     async fn execute(&self, input: Value, context: &ToolContext) -> Result<ToolResult, ToolError> {
+        // Honour this schema: `wait` defaults to false here ("without
+        // blocking the agent indefinitely"), while the exec_shell_wait tool
+        // underneath defaults it to true with a 30 s timeout — an omitted
+        // `wait` parked the agent for those 30 s on every poll.
+        let mut inner = input.clone();
+        if inner.get("wait").is_none() {
+            inner["wait"] = Value::Bool(false);
+        }
         let result = ShellWaitTool::new(EXEC_SHELL_WAIT_NAME)
-            .execute(input.clone(), context)
+            .execute(inner, context)
             .await?;
         let Some(gate) = optional_str(&input, "gate") else {
             return Ok(result);
@@ -1136,6 +1171,9 @@ fn write_runtime_artifact(
     ))
 }
 
+// Known limitation (the blocking-call convention): the three tools that
+// record an artifact write it inline — one small local file each. The
+// task-store and roster work in this file runs on the blocking pool.
 fn write_task_artifact_for(
     context: &ToolContext,
     task_id: &str,
@@ -1301,6 +1339,9 @@ fn sanitize_filename(input: &str) -> String {
 
 #[cfg(test)]
 mod tests {
+    // Async tests hold the test-env mutex across awaits.
+    #![allow(clippy::await_holding_lock)]
+
     use super::*;
     use crate::tools::spec::ToolSpec;
 
@@ -1333,7 +1374,13 @@ mod tests {
     #[tokio::test]
     async fn gate_run_executes_through_shell_manager() {
         let tmp = tempfile::tempdir().expect("tempdir");
-        let context = ToolContext::new(tmp.path().to_path_buf());
+        let mut context = ToolContext::new(tmp.path().to_path_buf());
+        // The manager decides from its own policy (workspace-write by
+        // default) and the runtime installed here — never from
+        // `context.sandbox_policy`. Switched off, every host decides the
+        // same; on the default the answer depends on the sandbox backends
+        // the host has.
+        context.sandbox_runtime.enabled = false;
         let input = json!({
             "gate": "test",
             "command": "echo gate-routed",
@@ -1351,9 +1398,11 @@ mod tests {
             result.content.contains("gate-routed"),
             "gate stdout must be captured"
         );
-        // Routing through ShellManager carries sandbox metadata.
+        // Routing through ShellManager carries the manager's decision: the
+        // value, not merely a `sandboxed` key (the metadata literal always
+        // has one).
         let metadata = result.metadata.expect("metadata");
-        assert!(metadata.get("sandboxed").is_some());
+        assert_eq!(metadata.get("sandboxed"), Some(&json!(false)), "{metadata}");
     }
 
     #[tokio::test]
@@ -1554,6 +1603,88 @@ mod tests {
         assert!(err.to_string().contains("id"), "{err}");
     }
 
+    /// `task_stop <teammate>` returns the teammate's in-flight work to the
+    /// pool; its completed tasks used to be rewritten as pending too, and
+    /// the next idle teammate redid them.
+    #[tokio::test]
+    async fn task_stop_requeues_only_a_teammates_in_progress_tasks() {
+        use codesmith_agent_runtime::test_support::{ScopedCodeSmithHome, lock_test_env};
+
+        let _guard = lock_test_env();
+        let _home = ScopedCodeSmithHome::new();
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let tasks =
+            crate::tools::task_v2::new_shared_task_v2_manager("stop-teammate").expect("manager");
+        {
+            let mut store = tasks.lock().unwrap();
+            let _done = store
+                .create_task(
+                    "done".to_string(),
+                    "d".to_string(),
+                    None,
+                    Some(crate::tools::task_v2::TaskV2Status::Completed),
+                    Some("tester".to_string()),
+                    Vec::new(),
+                    Vec::new(),
+                    None,
+                )
+                .expect("a completed task owned by tester");
+            let _wip = store
+                .create_task(
+                    "wip".to_string(),
+                    "d".to_string(),
+                    None,
+                    Some(crate::tools::task_v2::TaskV2Status::InProgress),
+                    Some("tester".to_string()),
+                    Vec::new(),
+                    Vec::new(),
+                    None,
+                )
+                .expect("an in-progress task owned by tester");
+        }
+        // The teammate branch fires on a name it has a cancel token for.
+        let team_context: crate::tools::team::SharedTeamContext =
+            std::sync::Arc::new(tokio::sync::Mutex::new(None));
+        *team_context.lock().await = Some(crate::tools::team::TeamContext {
+            team_name: "stop-teammate".to_string(),
+            team_file_path: std::path::PathBuf::new(),
+            lead_agent_id: crate::tools::team::format_lead_agent_id("stop-teammate"),
+            task_v2_manager: tasks.clone(),
+            teammates: std::collections::HashMap::new(),
+            teammate_cancel_tokens: [(
+                "tester".to_string(),
+                tokio_util::sync::CancellationToken::new(),
+            )]
+            .into_iter()
+            .collect(),
+        });
+        let mut context = ToolContext::new(tmp.path().to_path_buf());
+        context.runtime.team_context = Some(team_context);
+
+        TaskStopTool
+            .execute(json!({"id": "tester"}), &context)
+            .await
+            .expect("the teammate is stopped");
+
+        let statuses: Vec<(crate::tools::task_v2::TaskV2Status, Option<String>)> = {
+            let store = tasks.lock().unwrap();
+            let mut records = store.list_tasks().expect("list");
+            records.sort_by(|a, b| a.subject.cmp(&b.subject));
+            records
+                .into_iter()
+                .map(|record| (record.status, record.owner))
+                .collect()
+        };
+        assert_eq!(
+            statuses,
+            vec![
+                (crate::tools::task_v2::TaskV2Status::Completed, None),
+                (crate::tools::task_v2::TaskV2Status::Pending, None),
+            ],
+            "done stays completed, in-flight work returns to the pool unowned"
+        );
+    }
+
     #[tokio::test]
     async fn task_stop_unknown_target_fails_loud_after_all_lanes_miss() {
         let tmp = tempfile::tempdir().expect("tempdir");
@@ -1568,6 +1699,118 @@ mod tests {
             err.to_string()
                 .contains("No running task, worker, teammate, shell job, or durable task found"),
             "{err}"
+        );
+    }
+
+    /// The schema says `wait` defaults to false: a poll without `wait` must
+    /// return at once while the job is still running.
+    #[tokio::test]
+    async fn task_shell_wait_without_wait_returns_at_once() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let context = ToolContext::new(tmp.path().to_path_buf());
+        let started = TaskShellStartTool
+            .execute(json!({"command": "sleep 30"}), &context)
+            .await
+            .expect("task_shell_start");
+        let shell_task_id = started
+            .metadata
+            .as_ref()
+            .and_then(|m| m["task_id"].as_str())
+            .expect("background task id in metadata")
+            .to_string();
+
+        let began = Instant::now();
+        let polled = TaskShellWaitTool
+            .execute(json!({"task_id": shell_task_id}), &context)
+            .await
+            .expect("a poll of a running job");
+        assert!(
+            began.elapsed() < std::time::Duration::from_secs(5),
+            "an omitted `wait` must not block: {:?}",
+            began.elapsed()
+        );
+        assert!(polled.content.contains("running"), "{}", polled.content);
+
+        let _ = TaskStopTool
+            .execute(json!({"id": shell_task_id}), &context)
+            .await;
+    }
+
+    /// Two durable tasks whose generated ids share a prefix: `task_stop`
+    /// with that prefix must say "Ambiguous", not "No running task found".
+    /// Ids are `task_` plus eight hex characters, so forty tasks always put
+    /// two of them behind one `task_<digit>` prefix.
+    #[tokio::test]
+    async fn task_stop_reports_an_ambiguous_durable_prefix() {
+        use codesmith_agent_runtime::test_support::{ScopedCodeSmithHome, lock_test_env};
+
+        struct FinishesAtOnce;
+        #[async_trait]
+        impl crate::task_manager::TaskExecutor for FinishesAtOnce {
+            async fn execute(
+                &self,
+                _task: crate::task_manager::ExecutionTask,
+                _events: tokio::sync::mpsc::UnboundedSender<
+                    crate::task_manager::TaskExecutionEvent,
+                >,
+                _cancel: tokio_util::sync::CancellationToken,
+            ) -> crate::task_manager::TaskExecutionResult {
+                crate::task_manager::TaskExecutionResult {
+                    status: crate::task_manager::TaskStatus::Completed,
+                    result_text: None,
+                    error: None,
+                }
+            }
+        }
+
+        let _guard = lock_test_env();
+        let _home = ScopedCodeSmithHome::new();
+        let root = std::env::temp_dir().join(format!("codesmith-task-stop-{}", Uuid::new_v4()));
+        let manager = crate::task_manager::TaskManager::start_with_executor(
+            crate::task_manager::TaskManagerConfig {
+                data_dir: root.clone(),
+                worker_count: 1,
+                default_workspace: root,
+                default_model: "deepseek-v4-flash".to_string(),
+                default_mode: "agent".to_string(),
+                allow_shell: false,
+                trust_mode: false,
+                max_subagents: 2,
+            },
+            std::sync::Arc::new(FinishesAtOnce),
+        )
+        .await
+        .expect("manager");
+        let mut by_prefix = std::collections::HashMap::new();
+        for _ in 0..40 {
+            let task = manager
+                .add_task(crate::task_manager::NewTaskRequest::from_prompt(
+                    "never finishes",
+                ))
+                .await
+                .expect("add");
+            // `task_` plus its first id character: sixteen buckets.
+            let prefix = task.id[..6].to_string();
+            *by_prefix.entry(prefix).or_insert(0_usize) += 1;
+        }
+        let (prefix, count) = by_prefix
+            .into_iter()
+            .find(|(_, count)| *count >= 2)
+            .expect("forty ids over sixteen prefixes: one is shared");
+        assert!(count >= 2);
+
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let mut context = ToolContext::new(tmp.path().to_path_buf());
+        context.runtime.task_manager = Some(manager);
+        let err = TaskStopTool
+            .execute(json!({"id": prefix}), &context)
+            .await
+            .expect_err("an ambiguous prefix is refused");
+        let message = err.to_string();
+        assert!(message.contains("Ambiguous"), "{message}");
+        assert!(
+            !message.contains("No running task"),
+            "the real reason is not dressed up as a miss: {message}"
         );
     }
 

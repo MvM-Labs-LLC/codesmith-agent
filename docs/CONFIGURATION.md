@@ -43,6 +43,14 @@ Overrides:
 
 If both are set, `--config` wins. Environment variable overrides are applied after the file is loaded.
 
+When the file named by `CODESMITH_CONFIG_PATH` does not exist and
+`~/.codesmith/config.toml` does, that home config is loaded instead. `--config`
+never falls back like this: a missing file loads defaults. The fallback only
+changes what is read. Paths resolved independently of the load — the first-run
+template, the workspace-trust store, `codesmith auth set` — still target the
+`CODESMITH_CONFIG_PATH` file, so an interactive launch creates a file there and
+a trust decision is recorded in it, not in the home config that was read.
+
 Consolidated resolution order (highest first):
 
 1. CLI flags (`--provider`, `--model`, `--approval-policy`, …)
@@ -57,6 +65,14 @@ Consolidated resolution order (highest first):
 5. requirements validation (`requirements_path`, default
    `/etc/codesmith/requirements.toml`), which can reject the final result
    at startup
+
+The base URL follows the same file-first order as the API key: CLI flag →
+config file → `<PROVIDER>_BASE_URL` → built-in default. A stale
+`<PROVIDER>_BASE_URL` left in the environment no longer overrides an address
+written in config.toml. `CODESMITH_BASE_URL` is the exception: it still comes
+before the config file, because it is the channel a launcher uses to forward
+the top-level `--base-url`. A DeepSeek user who exported it in a shell keeps
+having the config file's `base_url` overridden by it.
 
 `codesmith config dump` prints the result of this whole fold for the
 current workspace, secrets redacted.
@@ -385,8 +401,8 @@ assists so the main model's budget is spent on the actual conversation:
 
 - Workshop large-output synthesis: tool results above the
   `large_output_threshold_tokens` threshold are condensed by this model;
-  only the synthesis enters the parent context, the raw text is kept in
-  the workshop variable `last_tool_result` (`raw = true` on a tool call
+  only the synthesis enters the parent context — the raw text is not kept,
+  so a caller that needs it re-runs the call with `raw = true` (which
   bypasses routing)
 - Auto-route classification (`/model auto` and sub-agent routing)
 - Flash seam default (`[context] seam_model`, when that key is unset)
@@ -517,16 +533,19 @@ If a profile is selected but missing, codesmith exits with an error listing avai
 ## Environment Variables
 
 Most runtime environment variables override config values. API-key variables are
-fallbacks after saved config values, and runtime client construction consults
-them before the credential store (`config -> env -> store`); `auth status` and
-the library resolver probe the store before the environment.
+fallbacks after saved config values — and so is a provider's `<PROVIDER>_BASE_URL`,
+with `CODESMITH_BASE_URL` as the exception (see the resolution order above).
+Runtime client construction consults the API-key variables before the credential
+store (`config -> env -> store`); `auth status` and the library resolver probe the
+store before the environment.
 
 App-level variables all use the `CODESMITH_*` prefix:
 
 - `CODESMITH_PROVIDER` —
   `deepseek|nvidia-nim|openai|atlascloud|wanjie-ark|volcengine|openrouter|xiaomi-mimo|novita|fireworks|siliconflow|moonshot|sglang|vllm|ollama|anthropic`
 - `CODESMITH_MODEL` — default model for the active provider
-- `CODESMITH_BASE_URL` — base URL for the active provider
+- `CODESMITH_BASE_URL` — base URL for the active provider; read before
+  config.toml (it forwards the top-level `--base-url`)
 
 Remaining app-level variables:
 
@@ -580,7 +599,7 @@ Remaining app-level variables:
 - `OLLAMA_API_KEY` (optional; many localhost Ollama servers do not require auth)
 - `ANTHROPIC_API_KEY` (alias `CLAUDE_API_KEY`)
 - `ANTHROPIC_BASE_URL`
-- `CODESMITH_LOG_LEVEL` (`info`/`debug`/`trace` enables lightweight verbose logs; `RUST_LOG` is not consulted by the CLI)
+- `CODESMITH_LOG_LEVEL` (`info`/`debug`/`trace` enables lightweight verbose console lines; the value is also the level of the file log under `~/.codesmith/logs/` — RUST_LOG-style directives, `info` by default, and `--verbose` raises it to `debug`. `RUST_LOG` shapes that file log only while `CODESMITH_LOG_LEVEL` is unset; `CODESMITH_FILE_LOG=off` turns it off. See `docs/OPERATIONS_RUNBOOK.md`.)
 - `CODESMITH_SKILLS_DIR`
 - `CODESMITH_MCP_CONFIG`
 - `CODESMITH_NOTES_PATH`
@@ -609,7 +628,10 @@ Remaining app-level variables:
 - `CODESMITH_REQUIREMENTS_PATH`
 - `CODESMITH_MAX_SUBAGENTS` (clamped to `1..=20`)
 - `CODESMITH_TASKS_DIR` (runtime task queue/artifact storage, default
-  `~/.codesmith/tasks`)
+  `~/.codesmith/tasks`; state written under `~/.codesmith/.codesmith/` by
+  v0.10–v0.12 (`snapshots/`, `tasks/`, `clipboard-images/`) moves up to
+  `~/.codesmith/` at the next start — to the default location;
+  `CODESMITH_TASKS_DIR` is not consulted)
 - `CODESMITH_HOME` (override the base data directory; defaults to `~/.codesmith`)
 - `CODESMITH_RELEASE_BASE_URL` (release asset mirror used by `codesmith update`)
 - `CODESMITH_AUTOMATIONS_DIR` (override the automations storage directory; uses
@@ -791,9 +813,13 @@ codesmith also stores user preferences in:
 
 Notable settings include `auto_compact` (default `true`, provider-neutral):
 near the active model limit the transcript is replacement-compacted
-automatically. On context windows of 400K tokens or larger the automatic
-trigger fires at four-fifths of the window, so the remaining headroom scales
-with the window instead of staying a fixed buffer. Set `auto_compact = off`
+automatically. The trigger is derived from the one effective context window
+and is capped below what the engine's capacity preflight lets through — the
+window minus the reserved turn output, the headroom and a 13K-token buffer,
+divided by the conservative estimator's 3/2 — so clean auto-compaction
+fires before the forced emergency path on every window size (a 1M window
+triggers at 482,554 tokens and 500K at 149,221; 128K keeps its tightened
+63,333). Set `auto_compact = off`
 for cache-first workflows that need the stable message prefix preserved;
 manual `/compact` always remains available. You can inspect or update these
 from the REPL with `/settings` and `/config` (interactive editor).
@@ -857,9 +883,11 @@ segment glyphs.
 - `default_mode` (agent, plan, yolo; legacy `normal` is accepted and normalized to `agent`)
 - `max_input_history` (number of submitted input history entries to save,
   default `500`). History is kept **per workspace**
-  (`~/.codesmith/history/<workspace>`); the pre-upgrade single-file history at
-  `~/.codesmith/history` is read once for a workspace that has none of its
-  own and then left in place.
+  (`~/.codesmith/history/<workspace>`); while that file has no entry, the
+  three older `$HOME/history` layouts are read as a fallback — the
+  per-workspace file from before the move, the pre-FNV key, then the single
+  shared file `~/history` from before per-workspace history — and those old
+  files are never moved or deleted.
 - `respond_to_shell_commands` (on/off, default on): whether a `!command` line
   (shell mode) starts a turn that answers from the command's output. `off`
   records the run in the transcript without asking the model about it.
@@ -1031,6 +1059,9 @@ and the capacity controller remains disabled unless configured.
   `CODESMITH_SANDBOX_API_KEY`. See [SANDBOX.md](SANDBOX.md).
 - `managed_config_path` (string, optional): managed config file loaded after user/env config.
 - `requirements_path` (string, optional): requirements file used to enforce allowed approval/sandbox values.
+  A path set here that names no file fails startup with `requirements file not found: …`
+  (`managed config file not found: …` for `managed_config_path`): a configured file is
+  never silently skipped. The built-in default being absent enforces nothing.
 - `max_subagents` (int, optional): defaults to `10` and is clamped to `1..=20`.
 - `stream_idle_timeout_secs` (int, optional, default `120`): streaming idle
   watchdog — the maximum silence between two consecutive stream events
@@ -1125,15 +1156,19 @@ and the capacity controller remains disabled unless configured.
   (integer, optional, default 1800) the per-run timeout. The child runs in
   the assignment's workspace; the role instruction is folded into the
   prompt (ACP baseline has no system-prompt field), mid-run progress does
-  not stream back, and the child's own model/step count are unobservable
-  (reported as the parent's model / 0 steps). When the child asks
-  permission for a gated tool call (`session/request_permission`), this
-  provider auto-answers from the parent's posture: `--auto` selects an
-  allow option, everything else selects a reject one — there is no human
-  on this side to ask.
+  not stream back, and the child's step count is unobservable (reported as
+  0 steps). Its model is reported only as the child itself announces it in
+  `session/new` (`models.currentModelId`); otherwise `agent_list` /
+  `agent_eval` show it as unknown (`null`), never as the parent's model.
+  When the child asks permission for a gated tool call
+  (`session/request_permission`), this provider auto-answers from the
+  parent's posture: `--auto` selects an allow option, everything else
+  selects a reject one — there is no human on this side to ask.
   `[subagents.models]` accepts lower-case role or type keys such as `worker`,
-  `explorer`, `general`, `explore`, `plan`, and `review`. Values must normalize
-  to a supported DeepSeek model id before an agent is spawned.
+  `explorer`, `general`, `explore`, `plan`, and `review`. On the DeepSeek
+  provider a value must normalize to a supported DeepSeek model id before an
+  agent is spawned; every other provider takes the id as its endpoint names
+  it (the same rule as `agent_open`'s `model` input).
   `[subagents.executors]` accepts agent-type keys (`general`, `explore`,
   `plan`, `review`, `implementer`, `verifier`, `tool-agent`, `custom`,
   `team`, `coordinator-worker`) with `turn_executor` registry-id values —
@@ -1194,16 +1229,19 @@ and the capacity controller remains disabled unless configured.
   command, and registers the `remember` tool.
   - `[memory].kod_enabled` (bool, default `false`): evolve memory from a
     single file to a directory-based Knowledge On Demand system
-    (frontmatter-parsed `.md` files, a `MEMORY.md` entrypoint, async
-    per-turn prefetch). Requires `enabled = true` and the
+    (frontmatter-parsed `.md` files and a `MEMORY.md` entrypoint block in
+    the system prompt; `remember` writes and `knowledge_recall` searches —
+    there is no automatic per-turn surfacing). Requires `enabled = true`
+    and the
     `knowledge_on_demand` feature flag.
   - `[memory].directory` (string, optional): memory directory override;
-    defaults to the parent of `memory_path` with `/memory/` appended.
+    defaults to the parent of `memory_path` with `/memory/` appended. A
+    leading `~` is expanded.
   - `[memory].excludes` (array, optional): paths dropped from the
-    four-tier CLAUDE.md memory merge. Entries are `~`/env-expanded and
-    canonicalized; the list is resolved into the
-    `CODESMITH_MEMORY_EXCLUDES` env var at engine startup so every load
-    site honours it.
+    four-tier CLAUDE.md memory merge. Entries are `~`-expanded and
+    canonicalized (`$VAR` is not expanded); the engine publishes the
+    list to every load site at startup, and `CODESMITH_MEMORY_EXCLUDES`
+    (`:`-separated) adds to it from the shell.
 - `memory_path` (string, optional): defaults to `~/.codesmith/memory.md`.
   Used by the user-memory feature when enabled — see
   [`MEMORY.md`](MEMORY.md) for the full feature surface (`# foo`
@@ -1270,6 +1308,9 @@ and the capacity controller remains disabled unless configured.
   - `[retry].initial_delay` (float seconds, default `1.0`)
   - `[retry].max_delay` (float seconds, default `60.0`)
   - `[retry].exponential_base` (float, default `2.0`)
+  - `[retry].total_timeout` (float seconds; default `0.0`, or `inf`, = no cap):
+    wall-clock cap on one call's whole retry process, in-flight request
+    included; a negative or NaN value fails at load
 - `capacity.*` (optional): runtime context-capacity controller. This is opt-in
   because its active interventions can rewrite the live transcript.
   - `[capacity].enabled` (bool, default `false`)
@@ -1306,7 +1347,9 @@ and the capacity controller remains disabled unless configured.
   When the table is absent the runtime applies the same `prompt` default
   (the first call to an unapproved host raises the standard approval
   prompt) instead of silently allowing every host; YOLO sessions
-  auto-approve as usual.
+  auto-approve as usual. `/network` edits this table in the user config
+  (`~/.codesmith/config.toml` by default); the running session keeps the
+  policy it loaded, so a change applies at the next session start.
 - `skills.*` (optional): community skill installer:
   - `[skills].registry_url` — curated registry index consulted by
     `/skill install <name>`; defaults to the bundled registry
@@ -1360,11 +1403,20 @@ and the capacity controller remains disabled unless configured.
     scheduled runs. The interactive engine default is effectively
     unlimited; raise this only if an automation legitimately needs longer
     turns.
+  - `[automations].max_run_record_bytes` (int, default `10737418240`, i.e.
+    10 GiB) — ceiling in bytes on the run records kept per automation (the
+    summed size of its run-record files under `automations/runs/<id>/`).
+    Once a record is written past the ceiling, that automation's oldest
+    finished records are deleted until it fits; queued or running records
+    are never deleted, and each automation gets the full ceiling. `0` keeps
+    every record.
 - `workshop.*` (optional): large-tool-output routing. Tool results
   above the threshold are condensed by the `[utility_model]` model; only
-  the synthesis enters the parent context while the raw text is kept in
-  the workshop variable `last_tool_result` (`raw = true` on a tool call
-  bypasses routing):
+  the synthesis enters the parent context and the raw text is not kept
+  anywhere — re-run the call with `raw = true` for the full text (`raw =
+  true` bypasses routing). Output that is not routed and too large for the
+  transcript is spilled to disk instead and read back with
+  `retrieve_tool_result`:
   - `[workshop].large_output_threshold_tokens` (int, default `4096`)
   - `[workshop].per_tool_thresholds` — map of tool name → threshold
     overriding the global value for that tool. Explicit values here sit
@@ -1513,7 +1565,8 @@ lists one fails at spawn with the `capabilities.toml` attribution.
 Unknown names are no-ops (tool names come and go); a
 malformed file fails startup with the offending field path. The
 `CODESMITH_CAPABILITIES_MANIFEST` env var overrides the file path
-(ops/tests). `/tools` renders the current catalog grouped by origin plus
+(ops/tests); a path set this way must exist — a missing file fails startup
+instead of loading an empty manifest that re-enables every tool. `/tools` renders the current catalog grouped by origin plus
 the disabled names. The file is read once per process — restart after
 edits.
 
@@ -1803,7 +1856,7 @@ configure reasoning effort.
 
 codesmith sends and receives tool calls only over the API tool channel
 (structured `tool_use` / `tool_call` items). The streaming loop in
-`crates/cli/src/core/engine.rs` recognizes a fixed set of fake-wrapper start
+`crates/agent-runtime/src/engine/turn/stream.rs` recognizes a fixed set of fake-wrapper start
 markers — `[TOOL_CALL]`, `<codesmith:tool_call`, `<tool_call`, `<invoke `,
 `<function_calls>` — and scrubs them from visible assistant text without ever
 turning them into structured tool calls. When a wrapper is stripped, the loop

@@ -152,7 +152,11 @@ pub(crate) fn latest_user_and_verified(messages: &[Message]) -> (Option<Message>
 /// `continue`s and rebuilds the request from `history.messages()`).
 pub(crate) fn reset_history_to_latest_user_and_verified(history: &mut dyn ChatHistory) {
     let kept = kept_verify_and_replan_messages(&history.messages());
-    history.replace_all("verify-and-replan reset", kept);
+    crate::engine::tool_catalog::replace_all_keeping_loaded(
+        history,
+        "verify-and-replan reset",
+        kept,
+    );
 }
 
 /// The kept transcript for a VerifyAndReplan reset: `{latest_user, pairing
@@ -272,16 +276,22 @@ fn flatten_tool_results_to_text(mut msg: Message) -> Message {
     msg
 }
 
-/// Shared error-escalation gate (production lines 332–353): no errors at
-/// all; transient-only without context overflow; non-overflow with fewer
-/// than 2 consecutive error steps. The overflow signal is the envelope
-/// CODE, not the broad InvalidInput category — bad tool arguments and bad
-/// model names are also InvalidInput and must not trigger a
-/// VerifyAndReplan reset. Network / rate-limit / timeout are transient and
-/// skip escalation; anything else only escalates with consecutive
-/// failures. Both the probe (`CapacityGateProbe::decide_error_escalation`)
-/// and the Engine copy consult this — the duplicated inline forms had
-/// drifted.
+/// Error-escalation gate (production lines 332–353): no errors at all;
+/// transient-only without context overflow; non-overflow with fewer than 2
+/// consecutive error steps. The overflow signal is the envelope CODE, not
+/// the broad InvalidInput category — bad tool arguments and bad model names
+/// are also InvalidInput and must not trigger a VerifyAndReplan reset.
+/// Network / rate-limit / timeout are transient and skip escalation;
+/// anything else only escalates with consecutive failures. A free function
+/// because the probe and the engine-side checkpoint once held two drifted
+/// inline copies; `CapacityGateProbe::decide_error_escalation` is now its
+/// one caller.
+///
+/// Known limitation: the executor loop feeds this gate only tool-dispatch
+/// errors (`ErrorEnvelope::from(ToolError>`), and no `ToolError` variant
+/// maps to the `context_overflow` code — a live turn cannot reach the
+/// overflow arm today. It stays as the gate's contract for an envelope that
+/// carries that code.
 fn error_escalation_gated(
     step_error_count: usize,
     consecutive_tool_error_steps: u32,
@@ -310,8 +320,8 @@ fn error_escalation_gated(
 }
 
 /// Force the snapshot to High + severe when the step's failures repeated
-/// (production lines 371–376). Shared by the probe and Engine
-/// error-escalation copies.
+/// (production lines 371–376). `CapacityGateProbe::decide_error_escalation`
+/// is its one caller.
 fn forced_high_severe(
     snapshot: &CapacitySnapshot,
     step_error_count: usize,
@@ -368,7 +378,11 @@ pub(crate) fn trim_oldest_messages_to_budget_history(
     if removed > 0 {
         messages.drain(..removed);
         removed += enforce_tool_pairs_after_front_trim(&mut messages);
-        history.replace_all("front trim to budget", messages);
+        crate::engine::tool_catalog::replace_all_keeping_loaded(
+            history,
+            "front trim to budget",
+            messages,
+        );
     }
     removed
 }
@@ -487,6 +501,9 @@ pub(crate) fn select_replay_candidate_from_messages(
             } = block
                 && let Some((content, is_error)) = results.get(id.as_str())
                 && *is_error != Some(true)
+                // A spilled result is a reference block in the transcript,
+                // never byte-equal to a re-execution: not comparable.
+                && !content.contains("retrieve_tool_result ref=")
                 && is_replayable_read_only(name, tool_registry)
                 // MCP tools are deliberately excluded on THIS transcript-
                 // based path: it re-executes through `registry.execute`
@@ -524,9 +541,14 @@ pub(crate) fn select_replay_candidate_from_messages(
 /// legacy path uses inside `execute_tool_with_lock`, minus the `ToolExecGuard`
 /// lock + `mcp_pool`). Returns the outcome so the host's post-`run` call can
 /// run the state work (canonical persist, system-prompt fold, emit, mark) with
-/// `skip_transcript = true`. Returns `None` when no candidate is found (the
-/// host then no-ops). Does **not** call `mark_replay_failed` — the
-/// `CapacityGateProbe` doesn't expose it, and it's state work (post-`run`).
+/// `skip_transcript = true`. Returns `None` when no candidate is found or the
+/// replay input needs approval (the host then no-ops). Does **not** call
+/// `mark_replay_failed` — the `CapacityGateProbe` doesn't expose it, and it's
+/// state work (post-`run`).
+///
+/// Known limitation: the replay goes straight to `ToolDispatcher::execute` —
+/// no extension `ToolCall` verdict, and no `on_tool_start` / `on_tool_end`
+/// for it (the result verifier's replay fires both).
 pub(crate) async fn replay_and_push_verification_note(
     history: &mut dyn ChatHistory,
     tool_registry: Option<&dyn ToolDispatcher>,
@@ -534,6 +556,15 @@ pub(crate) async fn replay_and_push_verification_note(
 ) -> Option<ReplayOutcome> {
     let candidate = select_replay_candidate_from_messages(&history.messages(), tool_registry)?;
     let registry = tool_registry?;
+
+    // Approval gate — the result verifier's rule: the original call's
+    // approval covered that invocation, not an unattended second one. A
+    // `Required` for the exact replay input means no replay.
+    if registry.approval_requirement_for(&candidate.name, &candidate.input)
+        == Some(codesmith_tools::ApprovalRequirement::Required)
+    {
+        return None;
+    }
 
     // Capture the pre-intervention token level BEFORE the verification note
     // lands in the transcript — mirrors `TargetedRefreshOutcome`'s
@@ -547,7 +578,16 @@ pub(crate) async fn replay_and_push_verification_note(
     let (pass, replay_outcome, diff_summary) = match replay_result {
         Ok(output) => {
             let original = candidate.original_result.as_str();
-            let replay = output.content.as_str();
+            // The transcript's form: the loop wraps a network tool's result
+            // in its provenance envelope, so a raw replay differed from a
+            // byte-identical fetch by construction — and quoted the raw
+            // external body into the note, outside the envelope.
+            let wrapped = codesmith_sandbox::sanitization::wrap_external_tool_content(
+                &candidate.name,
+                &candidate.input,
+                output.content.as_str(),
+            );
+            let replay = wrapped.as_str();
             let equal = original.trim() == replay.trim();
             let diff = if equal {
                 "output_match".to_string()
@@ -579,16 +619,21 @@ pub(crate) async fn replay_and_push_verification_note(
         "[verification replay] tool={} pass={} details={}",
         candidate.name, pass, diff_summary
     );
-    // Push as a plain user Text block, NOT a ToolResult keyed by the
-    // original call's tool_use_id: the original result for that id is
-    // still in the transcript, so a second one would ship two results for
-    // one call on every subsequent request — the strict-provider 400 shape
-    // (GLM "messages 参数非法") that `kept_verify_and_replan_messages`
-    // exists to repair.
+    // Push as a runtime-event frame — a user Text block, NOT a ToolResult
+    // keyed by the original call's tool_use_id: the original result for that
+    // id is still in the transcript, so a second one would ship two results
+    // for one call on every subsequent request (the strict-provider 400 shape
+    // (GLM "messages 参数非法") that `kept_verify_and_replan_messages` exists
+    // to repair). Framed like every other engine note: the filters that look
+    // for the human's last message skip the `RUNTIME_EVENT_PREFIX`, so a bare
+    // note here became the canonical "goal" and the replan anchor.
     history.push(Message {
         role: "user".to_string(),
         content: vec![ContentBlock::Text {
-            text: verification_note.clone(),
+            text: super::runtime_event::runtime_event_frame(
+                super::runtime_event::RuntimeEventKind::CapacityReplay,
+                &format!("\n\n{verification_note}"),
+            ),
             cache_control: None,
         }],
     });
@@ -779,12 +824,11 @@ impl CapacityGateProbe {
             .cloned()
     }
 
-    /// Error-escalation checkpoint (sub-slice 2 of Gate A, slice 34 §E).
-    /// Mirrors `Engine::run_capacity_error_escalation_checkpoint`'s
-    /// observe/force/decide logic. The executor tracks the per-step error
-    /// counts + categories; this method does the capacity-side
-    /// observe/force/decide, returning `Some(decision)` only when the
-    /// controller decides `VerifyAndReplan` (production lines 386–388).
+    /// Error-escalation checkpoint (sub-slice 2 of Gate A, slice 34 §E): the
+    /// one implementation. The executor tracks the per-step error counts +
+    /// categories; this method does the capacity-side observe/force/decide,
+    /// returning `Some(decision)` only when the controller decides
+    /// `VerifyAndReplan` (production lines 386–388).
     ///
     /// The controller's per-turn cooldown (`intervention_applied_turn`, set
     /// by seam 1/4's `mark_intervention_applied`) naturally blocks this when
@@ -798,9 +842,9 @@ impl CapacityGateProbe {
     /// `apply_verify_and_replan` records it via slice 33's
     /// `&decision.reason` plumbing.
     ///
-    /// Known asymmetry vs the Engine copy: this probe does not emit the
-    /// `CapacityDecision` event (no emit channel at this seam) — it RETURNS
-    /// the decision so the host can emit/record it post-`run`.
+    /// This probe does not emit the `CapacityDecision` event (no emit channel
+    /// at this seam) — it RETURNS the decision so the host can emit/record it
+    /// post-`run`.
     #[allow(clippy::too_many_arguments)]
     pub fn decide_error_escalation(
         &self,
@@ -812,10 +856,8 @@ impl CapacityGateProbe {
         consecutive_tool_error_steps: u32,
         error_envelopes: &[ErrorEnvelope],
     ) -> Option<CapacityDecision> {
-        // Shared gate + classification (see `error_escalation_gated` and
-        // `forced_high_severe` — extracted because this logic is duplicated
-        // verbatim by `Engine::run_capacity_error_escalation_checkpoint`
-        // and the two copies had drifted).
+        // Gate + classification: `error_escalation_gated` and
+        // `forced_high_severe`.
         if !error_escalation_gated(
             step_error_count,
             consecutive_tool_error_steps,
@@ -950,86 +992,12 @@ impl Engine {
                     snapshot.as_ref(),
                     "high_risk_post_tool",
                     false,
+                    None,
                 )
                 .await
             }
             GuardrailAction::NoIntervention | GuardrailAction::TargetedContextRefresh => false,
         }
-    }
-
-    pub async fn run_capacity_error_escalation_checkpoint(
-        &mut self,
-        turn: &TurnContext,
-        mode: AppMode,
-        step_error_count: usize,
-        consecutive_tool_error_steps: u32,
-        error_envelopes: &[ErrorEnvelope],
-    ) -> bool {
-        // Shared gate + classification — the probe copy
-        // (`CapacityGateProbe::decide_error_escalation`) uses the same
-        // helpers, so the two paths cannot drift again.
-        if !error_escalation_gated(
-            step_error_count,
-            consecutive_tool_error_steps,
-            error_envelopes,
-        ) {
-            return false;
-        }
-
-        let last = self
-            .capacity_controller
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .last_snapshot()
-            .cloned();
-        // Lock-ordering: the fallback observation is built before the
-        // second controller lock is taken (see the pre-request checkpoint)
-        // — and only when actually needed.
-        let snapshot = match last {
-            Some(snapshot) => Some(snapshot),
-            None => {
-                let input = self.capacity_observation(turn);
-                self.capacity_controller
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .observe_pre_turn(input)
-            }
-        };
-        let Some(snapshot) = snapshot else {
-            return false;
-        };
-
-        let forced = forced_high_severe(&snapshot, step_error_count, consecutive_tool_error_steps);
-
-        let decision = self
-            .capacity_controller
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .decide(self.turn_counter, Some(&forced));
-        self.emit_capacity_decision(turn, Some(&forced), &decision)
-            .await;
-
-        if decision.action != GuardrailAction::VerifyAndReplan {
-            return false;
-        }
-
-        let category_labels: Vec<String> = error_envelopes
-            .iter()
-            .map(|e| e.category.to_string())
-            .collect();
-        self.apply_verify_and_replan(
-            turn,
-            mode,
-            Some(&forced),
-            &format!(
-                "error_escalation: step_errors={}, consecutive_steps={}, categories={}",
-                step_error_count,
-                consecutive_tool_error_steps,
-                category_labels.join(",")
-            ),
-            false,
-        )
-        .await
     }
 
     pub fn capacity_observation(&self, turn: &TurnContext) -> CapacityObservationInput {
@@ -1664,8 +1632,13 @@ impl Engine {
         snapshot: Option<&CapacitySnapshot>,
         reason: &str,
         skip_transcript: bool,
+        before_reset_tokens: Option<usize>,
     ) -> bool {
-        let before_tokens = self.estimated_input_tokens();
+        // A mid-loop reset (`skip_transcript`) already replaced the
+        // transcript: the estimate the executor carried from just before it
+        // is the honest pre-intervention level — sampling here would make
+        // the reported reduction always 0.
+        let before_tokens = before_reset_tokens.unwrap_or_else(|| self.estimated_input_tokens());
         let canonical = self.build_canonical_state(turn, Some(reason));
         let source_message_ids = self.capacity_source_message_ids(turn);
         let record = self.build_capacity_record(
@@ -1957,7 +1930,15 @@ impl Engine {
         record: &CapacityMemoryRecord,
     ) -> String {
         let pointer = format!("memory://{}/{}", self.session.id, record.id);
-        if let Err(err) = append_capacity_record(&self.session.id, record) {
+        // A small JSONL append — on the blocking pool: it is a file write on
+        // the engine's async path, and a slow `~/.codesmith` mount must not
+        // stall the op loop.
+        let (session_id, record) = (self.session.id.clone(), record.clone());
+        let appended =
+            tokio::task::spawn_blocking(move || append_capacity_record(&session_id, &record))
+                .await
+                .expect("the capacity memory append task does not panic");
+        if let Err(err) = appended {
             let event = Event::CapacityMemoryPersistFailed {
                 session_id: VerifiedAnalyticsMetadata::verified(&self.session.telemetry_session_id),
                 turn_id: VerifiedAnalyticsMetadata::verified(&turn.id),
@@ -1972,10 +1953,25 @@ impl Engine {
     }
 
     pub fn rehydrate_latest_canonical_state(&mut self) {
-        let Ok(records) = load_last_k_capacity_records(&self.session.id, 1) else {
-            return;
-        };
-        let Some(last) = records.last() else {
+        // A sync file read + parse: for callers already off the runtime
+        // (engine construction). The op loop uses the offloaded form.
+        let records = load_last_k_capacity_records(&self.session.id, 1);
+        self.merge_rehydrated_canonical_state(records.ok());
+    }
+
+    /// [`Self::rehydrate_latest_canonical_state`] for a caller on the Tokio
+    /// runtime: the record is loaded on the blocking pool.
+    pub async fn rehydrate_latest_canonical_state_offloaded(&mut self) {
+        let session_id = self.session.id.clone();
+        let records =
+            tokio::task::spawn_blocking(move || load_last_k_capacity_records(&session_id, 1))
+                .await
+                .expect("the capacity memory load task does not panic");
+        self.merge_rehydrated_canonical_state(records.ok());
+    }
+
+    fn merge_rehydrated_canonical_state(&mut self, records: Option<Vec<CapacityMemoryRecord>>) {
+        let Some(last) = records.and_then(|records| records.into_iter().next_back()) else {
             return;
         };
         let pointer = format!("memory://{}/{}", self.session.id, last.id);

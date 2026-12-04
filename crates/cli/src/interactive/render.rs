@@ -94,6 +94,15 @@ impl Composer {
     }
 
     fn insert(&mut self, c: char) {
+        // A tab becomes four spaces at intake, so the buffer, the wire and
+        // the measurement agree: kept as a tab it counted as zero columns,
+        // the caret was parked short and wrapped rows were left behind.
+        if c == '\t' {
+            for _ in 0..4 {
+                self.insert(' ');
+            }
+            return;
+        }
         self.buffer.insert(self.cursor, c);
         self.cursor += c.len_utf8();
     }
@@ -448,8 +457,21 @@ const GROUPING_PART_SEPARATOR: &str = " + ";
 
 /// The parts of a `[a]` grant: a compound shell command names one family per
 /// top-level segment, everything else is a single part.
-fn grouping_parts(grouping_key: &str) -> Vec<&str> {
-    grouping_key.split(GROUPING_PART_SEPARATOR).collect()
+///
+/// A compound shell key joins bare family names (`shell:cargo build + git
+/// status` — only the first carries the prefix), so every part is returned in
+/// the `shell:<family>` shape the engine keys a single command by (and that
+/// `/permissions` writes): a later plain `git status` must match its part.
+fn grouping_parts(grouping_key: &str) -> Vec<String> {
+    let shell = grouping_key.starts_with("shell:");
+    grouping_key
+        .split(GROUPING_PART_SEPARATOR)
+        .map(|part| match (shell, part.strip_prefix("shell:")) {
+            (true, Some(bare)) => format!("shell:{bare}"),
+            (true, None) => format!("shell:{part}"),
+            (false, _) => part.to_string(),
+        })
+        .collect()
 }
 
 /// Record `[a]`: what the prompt promised this answer covers.
@@ -459,7 +481,7 @@ fn grouping_parts(grouping_key: &str) -> Vec<&str> {
 /// encodes), rather than needing a byte-identical chain.
 fn record_always_approved(approved: &mut HashSet<String>, grouping_key: &str) {
     for part in grouping_parts(grouping_key) {
-        approved.insert(part.to_string());
+        approved.insert(part);
     }
 }
 
@@ -478,7 +500,7 @@ fn approval_always_granted(
 ) -> bool {
     grouping_parts(grouping_key)
         .into_iter()
-        .all(|part| approved.contains(part) || grants.is_granted(workspace_key, part))
+        .all(|part| approved.contains(&part) || grants.is_granted(workspace_key, &part))
 }
 
 /// Whether a call is blocked by the session's denials: the exact key (what
@@ -488,18 +510,12 @@ fn approval_always_granted(
 ///
 /// The inverse of [`approval_always_granted`]: a grant needs every part
 /// approved, a denial vetoes when any family is denied — so `deny git status`
-/// also refuses a later `git status && cargo build`. A compound key joins
-/// bare family names (`shell:cargo build + git status` — only the first
-/// carries the prefix), so each family is re-prefixed before the lookup.
+/// also refuses a later `git status && cargo build`.
 fn approval_session_denied(denied: &HashSet<String>, exact_key: &str, grouping_key: &str) -> bool {
-    if denied.contains(exact_key) || denied.contains(grouping_key) {
-        return true;
-    }
-    grouping_key.strip_prefix("shell:").is_some_and(|families| {
-        families
-            .split(GROUPING_PART_SEPARATOR)
-            .any(|family| denied.contains(&format!("shell:{family}")))
-    })
+    denied.contains(exact_key)
+        || grouping_parts(grouping_key)
+            .into_iter()
+            .any(|family| denied.contains(&family))
 }
 
 /// What `[a]` actually covers for this tool, in the user's words.
@@ -719,7 +735,12 @@ async fn plan_approval_block(state: &ReplState) -> String {
     };
     match body.as_deref().map(str::trim) {
         Some(plan) if !plan.is_empty() => {
-            let rendered = super::plan_view::render_plan(plan);
+            // Reflowed to the width its rows print at: the full terminal
+            // width plus the indent below overflowed every full-width row.
+            let rendered = super::plan_view::render_plan_at_width(
+                plan,
+                super::plan_view::columns().saturating_sub(PLAN_BLOCK_INDENT),
+            );
             let mut block = String::from("\n  已定稿的计划（plan mode）:\n\n");
             for line in rendered {
                 block.push_str(" ".repeat(PLAN_BLOCK_INDENT).as_str());
@@ -824,7 +845,15 @@ pub async fn pump_turn(state: &mut ReplState) -> anyhow::Result<PumpExit> {
     };
 
     loop {
-        let event = tokio::select! {
+        // While this `select!` is pending, the `ctrl_c` arm below is live
+        // and owns Ctrl+C; the process-wide cleanup task stands down for it.
+        // The guard lives exactly as long as the `select!`. Created per
+        // loop iteration, it stayed armed straight through the handler below:
+        // with the pump parked in an approval prompt, Ctrl+C reached no one
+        // and only echoed `^C`.
+        let event = {
+            let _sigint_handoff = super::SigintHandoff::arm();
+            tokio::select! {
             event = async {
                 let mut rx = engine.rx_event.write().await;
                 rx.recv().await
@@ -853,6 +882,7 @@ pub async fn pump_turn(state: &mut ReplState) -> anyhow::Result<PumpExit> {
                 println!("{}", "^C — cancelling (Ctrl+C again to quit)".yellow());
                 continue;
             }
+            }
         };
 
         let Some(event) = event else {
@@ -865,7 +895,7 @@ pub async fn pump_turn(state: &mut ReplState) -> anyhow::Result<PumpExit> {
                 state.is_loading = true;
                 state.turn_started_at = Some(Instant::now());
                 state.tool_log_turn += 1;
-                save_crash_recovery_checkpoint(state);
+                save_crash_recovery_checkpoint(state).await;
             }
             Event::MessageStarted { .. } => {
                 view.clear_live();
@@ -1136,11 +1166,15 @@ pub async fn pump_turn(state: &mut ReplState) -> anyhow::Result<PumpExit> {
                     && let Ok(manager) =
                         codesmith_session::store::FileSessionStore::default_location()
                 {
-                    super::inbox_journal::rekey(
-                        manager.sessions_dir(),
-                        previous_session_id.as_deref().unwrap_or_default(),
-                        &session_id,
-                    );
+                    // A rename, with a durable copy-append as the fallback:
+                    // off the runtime like every other write on this path.
+                    let sessions_dir = manager.sessions_dir().to_path_buf();
+                    let previous = previous_session_id.clone().unwrap_or_default();
+                    let target = session_id.clone();
+                    let _ = tokio::task::spawn_blocking(move || {
+                        super::inbox_journal::rekey(&sessions_dir, &previous, &target)
+                    })
+                    .await;
                 }
                 if state.auto_model && model != "auto" {
                     state.last_effective_model = Some(model.clone());
@@ -1201,7 +1235,7 @@ pub async fn pump_turn(state: &mut ReplState) -> anyhow::Result<PumpExit> {
                 }
                 state.is_loading = false;
                 state.turn_started_at = None;
-                persist_session_turn_boundary(state);
+                persist_session_turn_boundary(state).await;
                 emit_turn_end_hooks(
                     state,
                     status,
@@ -1323,7 +1357,7 @@ async fn handle_turn_key(
             // Round-7 TODO-48 — queue text is durable the moment it is
             // queued (after clear_live, so the failure warning can never
             // share a row with the live region).
-            super::inbox_journal::journal_enqueue(state, &text);
+            super::inbox_journal::journal_enqueue(state, &text).await;
         }
         TurnKey::SendNow => {
             let text = view.composer.take();
@@ -1334,7 +1368,7 @@ async fn handle_turn_key(
                 // deliver it: the entry outlives the steer attempt (a
                 // failed steer re-queues the text) and is dropped only when
                 // the turn that consumed it persists.
-                super::inbox_journal::journal_enqueue(state, &text);
+                super::inbox_journal::journal_enqueue(state, &text).await;
             }
             flush_queue_into_turn(state, view, engine).await;
         }
@@ -1421,7 +1455,7 @@ async fn handle_turn_key(
             // Claude Code's rule: work that can move to the background does,
             // and the model keeps reading; only otherwise does Escape
             // interrupt the turn. Anything already queued goes out either
-            // way (a steer when the turn lives on, the next turn when it
+            // way (a steer when the turn lives on, the prompt's queue when it
             // does not).
             let backgroundable = view
                 .current_tool
@@ -1437,7 +1471,10 @@ async fn handle_turn_key(
                 if queued > 0 {
                     println!(
                         "{}",
-                        format!("⎋ interrupted — {queued} queued message(s) go out next").yellow()
+                        format!(
+                            "⎋ interrupted — {queued} queued message(s) wait at the prompt (Up takes the newest back)"
+                        )
+                        .yellow()
                     );
                 } else {
                     println!("{}", "⎋ interrupted".yellow());
@@ -1507,8 +1544,9 @@ async fn flush_queue_into_turn(
                 "{}",
                 format!("✗ could not deliver a queued message: {err}").red()
             );
-            // Nothing is lost: the message goes back on the queue and the
-            // REPL sends it as the next turn.
+            // Nothing is lost: the message goes back on the queue and waits
+            // at the prompt — `Up` takes it back, the next submission sends
+            // it first.
             state.queued_messages.push(text.clone());
         }
     }
@@ -1548,7 +1586,10 @@ fn push_tool_record(
     error: Option<String>,
 ) {
     state.tool_log.push(crate::tool_summary::ToolCallRecord {
-        seq: state.tool_log.len() + 1,
+        // From the surviving tail, not the length: records are only
+        // appended here and drained from the front, so past the cap the
+        // length froze and every new record repeated the same number.
+        seq: state.tool_log.last().map_or(1, |last| last.seq + 1),
         turn: state.tool_log_turn,
         name: name.to_string(),
         args_summary,
@@ -1588,14 +1629,25 @@ pub(super) fn replay_turn_tool_detail(state: &mut ReplState) {
 /// Auto-save the session at each turn boundary (the retired TUI's
 /// persistence-actor contract, reduced to the turn boundary). Failures are
 /// silent-by-print: a save miss never interrupts the conversation.
-fn persist_session_turn_boundary(state: &mut ReplState) {
+///
+/// The save is a whole-session write (temp file + fsync + rename), and the
+/// journal mirror and the checkpoint removal below sync too. On the runtime
+/// they held the worker that drives the pump, and every engine task parked
+/// on it (a background shell, a streaming sub-agent) stalled with them —
+/// tens to hundreds of milliseconds per turn end on a slow home. Each runs
+/// on the blocking pool.
+async fn persist_session_turn_boundary(state: &mut ReplState) {
     let Some(session) = saved_session_from_state(state) else {
         return;
     };
     let Ok(manager) = codesmith_session::store::FileSessionStore::default_location() else {
         return;
     };
-    if let Err(err) = manager.save_session(&session) {
+    let saved_id = session.metadata.id.clone();
+    let saver = manager.clone();
+    let saved = tokio::task::spawn_blocking(move || saver.save_session(&session)).await;
+    let saved = saved.unwrap_or_else(|err| Err(std::io::Error::other(err)));
+    if let Err(err) = saved {
         println!(
             "{}",
             format!("warning: could not auto-save session: {err}").yellow()
@@ -1604,27 +1656,33 @@ fn persist_session_turn_boundary(state: &mut ReplState) {
     }
     // Adopt the id so subsequent turns update the same session file
     // instead of minting a new one per turn.
-    state.current_session_id = Some(session.metadata.id.clone());
+    state.current_session_id = Some(saved_id);
     // Round-7 TODO-48 — the finished turn is now the durable record, so the
     // inbox journal mirrors the live queue again: entries the turn consumed
     // are dropped, anything still queued survives the next crash.
-    super::inbox_journal::mirror_after_persist(state, manager.sessions_dir());
+    super::inbox_journal::mirror_after_persist(
+        state.current_session_id.as_deref(),
+        state.queued_messages.clone(),
+        manager.sessions_dir(),
+    )
+    .await;
     // The turn is over and the regular session file is now the durable
     // record, so the in-flight crash-recovery checkpoint is redundant.
-    let _ = manager.clear_checkpoint();
+    let _ = tokio::task::spawn_blocking(move || manager.clear_checkpoint()).await;
 }
 
 /// Snapshot the session as it stands at turn start, so a crash mid-turn is
 /// recoverable on the next launch (`load_checkpoint` path). Best-effort and
 /// silent: a checkpoint miss must never interrupt a running turn.
-fn save_crash_recovery_checkpoint(state: &ReplState) {
+async fn save_crash_recovery_checkpoint(state: &ReplState) {
     let Some(session) = saved_session_from_state(state) else {
         return;
     };
     let Ok(manager) = codesmith_session::store::FileSessionStore::default_location() else {
         return;
     };
-    let _ = manager.save_checkpoint(&session);
+    // Another whole-session write with an fsync: off the runtime.
+    let _ = tokio::task::spawn_blocking(move || manager.save_checkpoint(&session)).await;
 }
 
 /// Build the persistable session record from REPL state, or `None` when
@@ -1648,6 +1706,25 @@ fn saved_session_from_state(state: &ReplState) -> Option<codesmith_session::stor
         state.system_prompt.as_ref(),
         Some(state.mode.label()),
     );
+    // Keep what only the stored record knows. The constructor derives the
+    // title from the first user message and stamps "now": saved under the
+    // existing id after every turn, that overwrote a `/rename` title, the
+    // creation time, a branch's lineage and the cost high-water marks (the
+    // `/rename` and `/branch` paths load, then update, for the same reason).
+    if let Some(session_id) = state.current_session_id.as_deref()
+        && let Ok(manager) = codesmith_session::store::FileSessionStore::default_location()
+        && let Ok(stored) = manager.load_session(session_id)
+    {
+        let metadata = &mut session.metadata;
+        metadata.title = stored.metadata.title;
+        metadata.created_at = stored.metadata.created_at;
+        metadata.parent_session_id = stored.metadata.parent_session_id;
+        metadata.forked_from_message_count = stored.metadata.forked_from_message_count;
+        metadata.cost.displayed_cost_high_water_usd =
+            stored.metadata.cost.displayed_cost_high_water_usd;
+        metadata.cost.displayed_cost_high_water_cny =
+            stored.metadata.cost.displayed_cost_high_water_cny;
+    }
     session.metadata.cost.session_cost_usd = state.session.session_cost;
     session.metadata.cost.session_cost_cny = state.session.session_cost_cny;
     session.metadata.cost.subagent_cost_usd = state.session.subagent_cost;
@@ -1854,19 +1931,9 @@ async fn handle_approval(
     // hand-approved or covered by an earlier `[a]` is not a record of what the
     // user agreed to; see `SavedSession::approvals` for what the record does
     // and does not cover.
-    if state.approval_mode == ApprovalMode::Auto {
-        log_approval(
-            state,
-            &id,
-            &tool_name,
-            &approval_key,
-            &approval_grouping_key,
-            "auto-mode",
-            None,
-        );
-        let _ = engine.approve_tool_call(id).await;
-        return;
-    }
+    // A session denial outranks every grant, the Auto posture included:
+    // `/permissions deny` is the only way to block a call in an auto session,
+    // and the gate used to approve before it looked at the deny set.
     if approval_session_denied(
         &state.approval_session_denied,
         &approval_key,
@@ -1882,6 +1949,19 @@ async fn handle_approval(
             None,
         );
         let _ = engine.deny_tool_call(id).await;
+        return;
+    }
+    if state.approval_mode == ApprovalMode::Auto {
+        log_approval(
+            state,
+            &id,
+            &tool_name,
+            &approval_key,
+            &approval_grouping_key,
+            "auto-mode",
+            None,
+        );
+        let _ = engine.approve_tool_call(id).await;
         return;
     }
     if approval_always_granted(
@@ -1997,12 +2077,14 @@ async fn handle_approval(
         ApprovalAnswer::Yolo => {
             // `/yolo` spelled from the gate: the mode switch turns on shell +
             // trust + auto-approve, and every later gate this session is then
-            // answered by the `ApprovalMode::Auto` checks above. The mode
-            // field is set directly too because `set_mode` no-ops when the
-            // mode is already Yolo — `/config approval_mode suggest` can
-            // re-arm prompts inside it.
+            // answered by the `ApprovalMode::Auto` checks above. The approval
+            // posture is set again because `set_mode` no-ops when the mode is
+            // already Yolo — `/config approval_mode suggest` can re-arm
+            // prompts inside it. Each of the two states the posture to the
+            // engine, so a turn it synthesizes once this one ends runs under
+            // the switch.
             state.set_mode(crate::app_state::AppMode::Yolo);
-            state.approval_mode = ApprovalMode::Auto;
+            state.set_approval_mode(ApprovalMode::Auto);
             log_approval(
                 state,
                 &id,
@@ -2201,7 +2283,15 @@ async fn handle_path_access(
         PathAccessAnswer::AllowAndRemember => {
             // Persist first: the engine's in-process grant covers this turn,
             // and a failure to write must not silently look like "remembered".
-            match crate::workspace_trust::add(&state.workspace, &path) {
+            // The grant write takes a file lock and rewrites
+            // workspace-trust.json: off the runtime.
+            let (workspace, granted) = (state.workspace.clone(), path.clone());
+            let stored = tokio::task::spawn_blocking(move || {
+                crate::workspace_trust::add(&workspace, &granted)
+            })
+            .await
+            .unwrap_or_else(|err| Err(anyhow::anyhow!("save task failed: {err}")));
+            match stored {
                 Ok(stored) => println!(
                     "{}",
                     format!(
@@ -2344,6 +2434,7 @@ mod tests {
 
     fn test_repl_state() -> ReplState {
         let options = crate::app_state::InteractiveOptions {
+            load_project_presets: false,
             model: "test-model".to_string(),
             workspace: std::env::temp_dir(),
             config_path: None,
@@ -2362,40 +2453,90 @@ mod tests {
         ReplState::new(options, &crate::config::Config::default())
     }
 
-    /// Redirect HOME (and USERPROFILE) for tests that go through
-    /// `FileSessionStore::default_location()`; the env lock serializes them.
-    fn with_home<T>(home: &std::path::Path, f: impl FnOnce() -> T) -> T {
-        let prev_home = std::env::var_os("HOME");
-        let prev_userprofile = std::env::var_os("USERPROFILE");
-        unsafe {
-            std::env::set_var("HOME", home);
-            std::env::set_var("USERPROFILE", home);
+    /// Found in the review: a tab in the mid-turn composer counted as zero
+    /// columns, so the caret was parked short and wrapped rows were left
+    /// behind. It becomes spaces at intake.
+    #[test]
+    fn a_pasted_tab_becomes_spaces_in_the_mid_turn_composer() {
+        let mut composer = Composer::default();
+        for c in "a\tb".chars() {
+            composer.insert(c);
         }
-        let result = f();
-        unsafe {
-            match prev_home {
-                Some(value) => std::env::set_var("HOME", value),
-                None => std::env::remove_var("HOME"),
-            }
-            match prev_userprofile {
-                Some(value) => std::env::set_var("USERPROFILE", value),
-                None => std::env::remove_var("USERPROFILE"),
-            }
-        }
-        result
+        assert_eq!(composer.buffer, "a    b");
+        assert_eq!(
+            composer.cursor,
+            composer.buffer.len(),
+            "the caret follows the expanded spaces, not a one-byte tab"
+        );
+    }
+
+    /// Found in the review: the turn-boundary autosave rebuilt the record
+    /// from state, so after every turn a `/rename` title, the creation time, a
+    /// branch's lineage and the cost high-water marks were overwritten.
+    #[tokio::test]
+    async fn turn_boundary_persist_keeps_what_only_the_stored_record_knows() {
+        let _lock = codesmith_agent_runtime::test_support::lock_test_env();
+        let tmp = tempfile::TempDir::new().unwrap();
+        let home = tmp.path().join("home");
+        std::fs::create_dir_all(&home).unwrap();
+        with_home_async(&home, async {
+            let manager =
+                codesmith_session::store::FileSessionStore::default_location().expect("manager");
+            let mut state = test_repl_state();
+            state.api_messages = Arc::new(vec![crate::models::Message {
+                role: "user".to_string(),
+                content: vec![crate::models::ContentBlock::Text {
+                    text: "hello".to_string(),
+                    cache_control: None,
+                }],
+            }]);
+            state.current_session_id = Some("sess-kept".to_string());
+            persist_session_turn_boundary(&mut state).await;
+            let created_at = manager
+                .load_session("sess-kept")
+                .expect("saved")
+                .metadata
+                .created_at;
+
+            // What `/rename` and `/branch` leave in the stored record.
+            let mut stored = manager.load_session("sess-kept").expect("saved");
+            stored.metadata.title = "fix-login".to_string();
+            stored.metadata.parent_session_id = Some("sess-parent".to_string());
+            stored.metadata.forked_from_message_count = Some(3);
+            stored.metadata.cost.displayed_cost_high_water_usd = 2.5;
+            manager.save_session(&stored).expect("renamed");
+
+            persist_session_turn_boundary(&mut state).await;
+            let saved = manager.load_session("sess-kept").expect("saved again");
+            assert_eq!(
+                saved.metadata.title, "fix-login",
+                "a /rename title survives"
+            );
+            assert_eq!(
+                saved.metadata.created_at, created_at,
+                "creation time stands still"
+            );
+            assert_eq!(
+                saved.metadata.parent_session_id.as_deref(),
+                Some("sess-parent")
+            );
+            assert_eq!(saved.metadata.forked_from_message_count, Some(3));
+            assert_eq!(stored.metadata.cost.displayed_cost_high_water_usd, 2.5);
+        })
+        .await;
     }
 
     /// Round-7 TODO-48 — the turn-boundary persist re-mirrors the inbox
     /// journal: entries the finished turn consumed are dropped (they are now
     /// durable in the session file), anything still queued survives the next
     /// crash.
-    #[test]
-    fn turn_boundary_persist_mirrors_inbox_journal() {
+    #[tokio::test]
+    async fn turn_boundary_persist_mirrors_inbox_journal() {
         let _lock = codesmith_agent_runtime::test_support::lock_test_env();
         let tmp = tempfile::TempDir::new().unwrap();
         let home = tmp.path().join("home");
         std::fs::create_dir_all(&home).unwrap();
-        with_home(&home, || {
+        with_home_async(&home, async {
             let manager =
                 codesmith_session::store::FileSessionStore::default_location().expect("manager");
             let sessions_dir = manager.sessions_dir().to_path_buf();
@@ -2417,7 +2558,7 @@ mod tests {
             journal.append("consumed by the finished turn").unwrap();
             state.queued_messages = vec!["still queued".to_string()];
 
-            persist_session_turn_boundary(&mut state);
+            persist_session_turn_boundary(&mut state).await;
 
             let contents = journal.load();
             assert_eq!(
@@ -2426,20 +2567,21 @@ mod tests {
                 "the persist must drop consumed entries and keep queued ones"
             );
             assert_eq!(contents.corrupt, 0);
-        });
+        })
+        .await;
     }
 
     /// Round-7 TODO-48 — startup harvest: a recent orphan journal (its
     /// session crashed before the first persist) seeds the fresh queue and
     /// is re-journaled under the live session id; a stale orphan is just
     /// deleted.
-    #[test]
-    fn harvest_orphans_seeds_queue_and_rejournals() {
+    #[tokio::test]
+    async fn harvest_orphans_seeds_queue_and_rejournals() {
         let _lock = codesmith_agent_runtime::test_support::lock_test_env();
         let tmp = tempfile::TempDir::new().unwrap();
         let home = tmp.path().join("home");
         std::fs::create_dir_all(&home).unwrap();
-        with_home(&home, || {
+        with_home_async(&home, async {
             let manager =
                 codesmith_session::store::FileSessionStore::default_location().expect("manager");
             let sessions_dir = manager.sessions_dir().to_path_buf();
@@ -2468,7 +2610,8 @@ mod tests {
 
             let mut state = test_repl_state();
             let harvested =
-                crate::interactive::inbox_journal::harvest_orphans_at_default_location(&mut state);
+                crate::interactive::inbox_journal::harvest_orphans_at_default_location(&mut state)
+                    .await;
             assert_eq!(harvested, 1, "only the fresh orphan is harvested");
             assert_eq!(
                 state.queued_messages,
@@ -2485,7 +2628,8 @@ mod tests {
                 vec!["typed during the crash".to_string()],
                 "harvested text is re-journaled under the live session id"
             );
-        });
+        })
+        .await;
     }
 
     /// Round-3 TODO-42 — the turn-boundary persist copies the session's
@@ -3068,6 +3212,42 @@ mod tests {
         assert_ne!(key_of("cargo build"), chain);
     }
 
+    /// A compound key joins bare family names: each `[a]` part and each
+    /// persisted grant is keyed the way a single command is, so the chain
+    /// covers its non-leading families and two single-command grants cover
+    /// the chain.
+    #[test]
+    fn compound_grants_cover_each_family_under_its_own_key() {
+        use crate::approval_grants::ApprovalGrants;
+        use codesmith_agent_runtime::tools::approval_cache::build_approval_grouping_key;
+        use serde_json::json;
+
+        let key_of = |command: &str| {
+            build_approval_grouping_key("exec_shell", &json!({ "command": command })).0
+        };
+        let chain = key_of("cargo build && git status");
+        assert!(chain.contains(" + "), "{chain}");
+
+        let mut approved = HashSet::new();
+        record_always_approved(&mut approved, &chain);
+        assert!(
+            approved.contains(&key_of("git status")),
+            "the non-leading family is recorded under its own key: {approved:?}"
+        );
+        assert!(
+            approval_always_granted(&approved, &ApprovalGrants::default(), "/w", &chain),
+            "and the chain is still covered"
+        );
+
+        let mut grants = ApprovalGrants::default();
+        grants.grant("/w", &key_of("cargo build"));
+        grants.grant("/w", &key_of("git status"));
+        assert!(
+            approval_always_granted(&HashSet::new(), &grants, "/w", &chain),
+            "two persisted single-command grants cover the chain"
+        );
+    }
+
     /// `[e]` and `/permissions deny` fill the same denial set through two key
     /// shapes: the exact call key and the grouping key. The gate honors both,
     /// and a grouping-key denial vetoes any call whose parts include it.
@@ -3365,10 +3545,9 @@ mod tests {
             "markdown markers are consumed: {plain}"
         );
         assert!(plain.contains('▸') && plain.contains('•'), "{plain}");
-        // Every plan line inside the block stays within the width budget.
-        // The render runs at the full terminal width and the block indent is
-        // added afterwards, so the printed row budget is width + indent.
-        let budget = super::super::plan_view::columns() + PLAN_BLOCK_INDENT;
+        // Every plan line inside the block stays within the printed width:
+        // the render runs at the terminal width less the block indent.
+        let budget = super::super::plan_view::columns();
         for line in plain.lines().filter(|line| {
             line.contains("合并")
                 || line.contains("状态筛选")
@@ -3378,6 +3557,51 @@ mod tests {
             assert!(
                 line.width() <= budget,
                 "plan line over budget ({budget}): {line:?}"
+            );
+        }
+    }
+
+    /// Found in the review: the plan block was reflowed to the full terminal
+    /// width and then indented by four columns, so every full-width row
+    /// overflowed by the indent.
+    #[tokio::test]
+    // Same env-lock justification as the plan-body test above.
+    #[allow(clippy::await_holding_lock)]
+    async fn plan_approval_block_reflows_to_the_width_its_rows_print_at() {
+        let _lock = codesmith_agent_runtime::test_support::lock_test_env();
+        let tmp = tempfile::TempDir::new().unwrap();
+        let home = tmp.path().join("home");
+        std::fs::create_dir_all(&home).unwrap();
+
+        let slug = "plan_printwidth";
+        let paragraph = std::iter::repeat_n("abcdefghij", 60)
+            .collect::<Vec<_>>()
+            .join(" ");
+        let block = with_home_async(&home, async {
+            codesmith_tool_impls::tools::plan_file::write_plan_file(slug, &paragraph)
+                .await
+                .expect("write plan file");
+            let state = test_repl_state();
+            *state.plan_mode_state.lock().await =
+                codesmith_agent_runtime::tool_state::plan_mode::PlanModeState {
+                    active: true,
+                    current_slug: Some(slug.to_string()),
+                };
+            plan_approval_block(&state).await
+        })
+        .await;
+
+        let plain = strip_ansi_for_test(&block);
+        let width = super::super::plan_view::columns();
+        let rows: Vec<&str> = plain
+            .lines()
+            .filter(|line| line.contains("abcdefghij"))
+            .collect();
+        assert!(rows.len() >= 2, "the paragraph wraps: {rows:?}");
+        for line in rows {
+            assert!(
+                line.width() <= width,
+                "plan line over the printed width ({width}): {line:?}"
             );
         }
     }
@@ -3409,31 +3633,62 @@ mod tests {
         assert!(plain.contains("plan_never_written"), "{plain}");
     }
 
-    /// [`with_home`] for async tests: the redirect has to be in place across
-    /// the await, and `tokio::runtime::Handle::block_on` inside a tokio test
-    /// would panic.
+    /// Redirect the home directories into `home` for `future`: `HOME` and
+    /// `USERPROFILE`, and `CODESMITH_HOME` — which outranks them for the
+    /// session store, the inbox journal and the plan directory, so without
+    /// it an exported override sent these tests' writes (and the orphan
+    /// harvest's deletes) to the real home. The redirect has to be in place
+    /// across the await, and `tokio::runtime::Handle::block_on` inside a
+    /// tokio test would panic. Callers hold the env lock, which is what
+    /// makes the guards' restore safe.
     async fn with_home_async<T>(
         home: &std::path::Path,
         future: impl std::future::Future<Output = T>,
     ) -> T {
-        let prev_home = std::env::var_os("HOME");
-        let prev_userprofile = std::env::var_os("USERPROFILE");
-        unsafe {
-            std::env::set_var("HOME", home);
-            std::env::set_var("USERPROFILE", home);
-        }
-        let result = future.await;
-        unsafe {
-            match prev_home {
-                Some(value) => std::env::set_var("HOME", value),
-                None => std::env::remove_var("HOME"),
-            }
-            match prev_userprofile {
-                Some(value) => std::env::set_var("USERPROFILE", value),
-                None => std::env::remove_var("USERPROFILE"),
-            }
-        }
-        result
+        use codesmith_agent_runtime::test_support::EnvVarGuard;
+
+        let _home = EnvVarGuard::set("HOME", home);
+        let _userprofile = EnvVarGuard::set("USERPROFILE", home);
+        let _smith_home = EnvVarGuard::set("CODESMITH_HOME", home.join(".codesmith"));
+        future.await
+    }
+
+    /// `with_home_async` has to cover every variable the session store, the
+    /// inbox journal and the plan directory resolve through: with
+    /// `CODESMITH_HOME` exported, a redirect of `HOME` alone left them on
+    /// the real home.
+    #[tokio::test]
+    async fn with_home_async_redirects_the_codesmith_home_too() {
+        let _lock = codesmith_agent_runtime::test_support::lock_test_env();
+        let tmp = tempfile::TempDir::new().unwrap();
+        let home = tmp.path().join("home");
+        std::fs::create_dir_all(&home).unwrap();
+        // The override a developer may have exported.
+        let _exported = codesmith_agent_runtime::test_support::EnvVarGuard::set(
+            "CODESMITH_HOME",
+            tmp.path().join("real"),
+        );
+        let scratch = home.join(".codesmith");
+
+        let store = with_home_async(&home, async {
+            codesmith_session::store::FileSessionStore::default_location().expect("manager")
+        })
+        .await;
+        assert_eq!(
+            store.sessions_dir(),
+            scratch.join("sessions").as_path(),
+            "the session store follows the scratch home"
+        );
+        let plans = with_home_async(&home, async {
+            codesmith_tool_impls::tools::plan_file::plans_dir().expect("plans dir")
+        })
+        .await;
+        assert_eq!(plans, scratch.join("plans"), "so do the plan files");
+        // The override is restored with the rest.
+        assert_eq!(
+            std::env::var_os("CODESMITH_HOME"),
+            Some(tmp.path().join("real").into_os_string())
+        );
     }
 
     /// ANSI-stripping for assertions on rendered blocks.
@@ -3493,7 +3748,7 @@ mod tests {
                 "probe the tree".to_string(),
                 Some("explorer".to_string()),
             ),
-            model: "test-model".to_string(),
+            model: Some("test-model".to_string()),
             nickname: None,
             status: crate::tools::subagent::SubAgentStatus::Running,
             agent_memory: None,
@@ -3648,6 +3903,17 @@ mod tests {
             crate::tool_summary::TOOL_LOG_CAP,
             "the oldest records are drained past the cap"
         );
+        // Sequence numbers keep counting past the cap: the length froze at
+        // it and every later record repeated `#201`.
+        let last = state.tool_log.len() - 1;
+        assert_eq!(
+            state.tool_log[last].seq,
+            crate::tool_summary::TOOL_LOG_CAP + 2
+        );
+        assert_eq!(
+            state.tool_log[last - 1].seq,
+            crate::tool_summary::TOOL_LOG_CAP + 1
+        );
         // The surviving records all belong to the current turn.
         assert!(state.tool_log.iter().all(|record| record.turn == 3));
 
@@ -3791,9 +4057,9 @@ mod tests {
         assert!(state.queued_messages.is_empty(), "both delivered");
         let mut steered = Vec::new();
         while let Ok(steer) = mock.rx_steer.try_recv() {
-            steered.push(steer);
+            steered.push(steer.text);
         }
-        assert_eq!(steered.len(), 2, "steers arrive in typed order");
+        assert_eq!(steered, ["first", "second"], "steers arrive in typed order");
 
         // Nothing queued: a no-op flush.
         flush_queue_into_turn(&mut state, &mut view, &engine).await;
@@ -3881,6 +4147,15 @@ mod tests {
             handle_turn_key(&mut state, &mut view, TurnKey::SendNow, &engine).await;
             assert!(state.queued_messages.is_empty());
             assert!(view.composer.is_empty());
+            let mut steered = Vec::new();
+            while let Ok(steer) = mock.rx_steer.try_recv() {
+                steered.push(steer.text);
+            }
+            assert_eq!(
+                steered,
+                vec!["note".to_string()],
+                "the draft rides the steer channel"
+            );
 
             // A bare Enter on an empty composer redraws without queueing.
             handle_turn_key(&mut state, &mut view, TurnKey::Queue, &engine).await;
@@ -3899,7 +4174,9 @@ mod tests {
             let effort_before = state.reasoning_effort;
             handle_turn_key(&mut state, &mut view, TurnKey::CycleThinking, &engine).await;
             assert_ne!(state.reasoning_effort, effort_before);
+            let mode_before = state.mode;
             handle_turn_key(&mut state, &mut view, TurnKey::CycleMode, &engine).await;
+            assert_ne!(state.mode, mode_before, "the mode ring advances");
 
             // Engine-facing keys arrive as ops.
             handle_turn_key(&mut state, &mut view, TurnKey::Background, &engine).await;
@@ -3911,21 +4188,18 @@ mod tests {
         })
         .await;
 
-        let mut saw_background = false;
+        let mut backgrounds = 0usize;
         let mut saw_cancel_all = false;
         while let Ok(op) = mock.rx_op.try_recv() {
-            saw_background |= matches!(op, Op::BackgroundCurrentShell);
+            backgrounds += usize::from(matches!(op, Op::BackgroundCurrentShell));
             saw_cancel_all |= matches!(op, Op::CancelAllBackgroundTasks);
         }
-        assert!(
-            saw_background,
-            "Ctrl+B and Esc background the running shell"
+        assert_eq!(
+            backgrounds, 2,
+            "one backgrounding op for Ctrl+B, one for Esc on a backgroundable tool"
         );
         assert!(saw_cancel_all, "a confirmed Ctrl+X Ctrl+K stops all work");
-        assert!(
-            state.queued_messages.is_empty(),
-            "the Esc flush delivered the queued note"
-        );
+        assert!(state.queued_messages.is_empty(), "nothing was re-queued");
 
         // Esc with nothing backgroundable cancels the turn instead.
         let mut view = TurnView::new();
@@ -3937,6 +4211,32 @@ mod tests {
         state.queued_messages = vec!["later".to_string()];
         handle_turn_key(&mut state, &mut view, TurnKey::Esc, &engine).await;
         assert_eq!(state.queued_messages, vec!["later".to_string()]);
+    }
+
+    /// `Shift+Tab` mid-turn switches the mode for the next turn and tells the
+    /// engine now: the running turn keeps its own posture, and a turn the
+    /// engine synthesizes after it — before the user's next message — must
+    /// find the switch recorded. Only the slash commands used to state it.
+    #[tokio::test]
+    async fn shift_tab_mid_turn_states_the_new_mode_to_the_engine() {
+        let _lock = codesmith_agent_runtime::test_support::lock_test_env();
+        let mut mock = crate::core::engine::mock_engine_handle();
+        let mut state = test_repl_state();
+        state.engine = Some(mock.handle.clone());
+        let mode_before = state.mode;
+        let mut view = TurnView::new();
+
+        handle_turn_key(&mut state, &mut view, TurnKey::CycleMode, &mock.handle).await;
+
+        assert_ne!(state.mode, mode_before, "the ring advanced");
+        let received = tokio::time::timeout(Duration::from_secs(2), mock.rx_op.recv()).await;
+        let Ok(Some(Op::ChangeMode { posture })) = received else {
+            panic!("the switch never reached the engine as a ChangeMode: {received:?}");
+        };
+        assert_eq!(
+            posture.mode, state.mode,
+            "the engine is told the mode it runs under next"
+        );
     }
 
     /// The approval gate's pre-prompt paths: auto mode approves, session
@@ -3967,6 +4267,26 @@ mod tests {
         .await;
         assert_eq!(state.approvals.last().unwrap().decision, "auto-mode");
         assert!(!state.awaiting_approval);
+
+        // A session denial outranks the Auto posture too.
+        state
+            .approval_session_denied
+            .insert("shell:exec_shell:auto-denied".to_string());
+        handle_approval(
+            &mut state,
+            &engine,
+            &mut view,
+            &mut keys,
+            "call-auto-denied".to_string(),
+            "exec_shell".to_string(),
+            "Run a shell command.".to_string(),
+            serde_json::json!({ "command": "cargo build" }),
+            "shell:exec_shell:auto-denied".to_string(),
+            "shell:cargo build".to_string(),
+            None,
+        )
+        .await;
+        assert_eq!(state.approvals.last().unwrap().decision, "session-deny");
 
         // A session denial vetoes before the prompt.
         state.approval_mode = ApprovalMode::Suggest;
@@ -4009,7 +4329,7 @@ mod tests {
         .await;
         assert_eq!(state.approvals.last().unwrap().decision, "session-grant");
 
-        // Two approvals and one denial crossed the engine's channel.
+        // Two approvals and two denials crossed the engine's channel.
         let mut mock = mock;
         let mut approved = 0;
         let mut denied = 0;
@@ -4022,7 +4342,7 @@ mod tests {
                 _ => {}
             }
         }
-        assert_eq!((approved, denied), (2, 1));
+        assert_eq!((approved, denied), (2, 2));
     }
 
     #[tokio::test]

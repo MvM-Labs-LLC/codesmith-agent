@@ -3,11 +3,9 @@
 //! # `unsafe` rationale
 //!
 //! `std::env::set_var`/`remove_var` are `unsafe` since the 2024 edition because
-//! they mutate process-global state. This module calls them only on the single
-//! controller thread before spawning child processes — the documented pre-spawn
-//! pattern — matching the upstream `codesmith-tui` usage this was extracted
-//! from.
-#![allow(unsafe_code)]
+//! they mutate process-global state. Only this module's tests call them,
+//! serialised by `env_lock()`; the production code reads the environment and
+//! builds the child's environment without mutating it.
 
 use std::collections::HashMap;
 use std::ffi::{OsStr, OsString};
@@ -249,7 +247,10 @@ fn is_allowed_mcp_env_key(key: &OsStr) -> bool {
     if normalized.starts_with("NPM_CONFIG_") || normalized.starts_with("UV_") {
         // Index-URL keys frequently carry `user:token@host` in the value
         // even though the key name carries no credential marker.
-        if matches!(normalized.as_str(), "UV_INDEX_URL" | "UV_EXTRA_INDEX_URL") {
+        if matches!(
+            normalized.as_str(),
+            "UV_INDEX_URL" | "UV_EXTRA_INDEX_URL" | "UV_DEFAULT_INDEX" | "UV_FIND_LINKS"
+        ) {
             return false;
         }
         const SECRET_MARKERS: [&str; 6] = ["AUTH", "TOKEN", "SECRET", "PASSWORD", "PASSWD", "_KEY"];
@@ -276,12 +277,25 @@ fn normalize_key(key: &OsStr) -> String {
 
 #[cfg(test)]
 mod tests {
+    #![allow(unsafe_code)]
     use super::*;
-    use std::sync::{Mutex, OnceLock};
 
-    fn env_lock() -> &'static Mutex<()> {
-        static LOCK: OnceLock<Mutex<()>> = OnceLock::new();
-        LOCK.get_or_init(|| Mutex::new(()))
+    /// Held across every `set_var` / `remove_var` below. The seatbelt tests
+    /// mutate the environment under `crate::test_support`'s lock, so on macOS
+    /// this must be that lock, not a second one; the other hosts compile no
+    /// seatbelt tests and keep a module-private lock.
+    fn env_lock() -> std::sync::MutexGuard<'static, ()> {
+        #[cfg(target_os = "macos")]
+        {
+            crate::test_support::lock_test_env()
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            static LOCK: std::sync::OnceLock<std::sync::Mutex<()>> = std::sync::OnceLock::new();
+            LOCK.get_or_init(|| std::sync::Mutex::new(()))
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+        }
     }
 
     #[test]
@@ -349,6 +363,8 @@ mod tests {
             "NPM_CONFIG_//REGISTRY.EXAMPLE.COM/:_AUTHTOKEN",
             "UV_INDEX_URL",
             "UV_EXTRA_INDEX_URL",
+            "UV_DEFAULT_INDEX",
+            "UV_FIND_LINKS",
             "NPM_CONFIG_REGISTRY_TOKEN",
             "UV_API_KEY",
         ] {
@@ -465,7 +481,7 @@ mod tests {
 
     #[test]
     fn sanitized_mcp_env_passes_through_node_bootstrap() {
-        let _guard = env_lock().lock().expect("env lock");
+        let _guard = env_lock();
         let prev = std::env::var_os("NVM_DIR");
         unsafe {
             std::env::set_var("NVM_DIR", "/tmp/test-nvm");
@@ -487,7 +503,7 @@ mod tests {
 
     #[test]
     fn sanitized_mcp_env_drops_unrelated_secret_like_values() {
-        let _guard = env_lock().lock().expect("env lock");
+        let _guard = env_lock();
         let prev = std::env::var_os("DEEPSEEK_MCP_TEST_SECRET");
         unsafe {
             std::env::set_var("DEEPSEEK_MCP_TEST_SECRET", "should-not-leak");
@@ -512,7 +528,7 @@ mod tests {
 
     #[test]
     fn sanitized_child_env_drops_parent_secret_like_values() {
-        let _guard = env_lock().lock().expect("env lock");
+        let _guard = env_lock();
         let previous = std::env::var_os("DEEPSEEK_CHILD_ENV_TEST_SECRET");
         unsafe {
             std::env::set_var("DEEPSEEK_CHILD_ENV_TEST_SECRET", "parent-secret");
@@ -537,7 +553,7 @@ mod tests {
 
     #[test]
     fn explicit_child_env_values_win_over_parent_allowlist() {
-        let _guard = env_lock().lock().expect("env lock");
+        let _guard = env_lock();
         let previous = std::env::var_os("PATH");
         unsafe {
             std::env::set_var("PATH", "/parent/bin");
@@ -563,7 +579,7 @@ mod tests {
 
     #[test]
     fn sanitized_child_env_preserves_windows_toolchain_vars() {
-        let _guard = env_lock().lock().expect("env lock");
+        let _guard = env_lock();
         let prev_lib = std::env::var_os("LIB");
         let prev_include = std::env::var_os("INCLUDE");
         let prev_sdk = std::env::var_os("WINDOWSSDKDIR");
@@ -610,5 +626,26 @@ mod tests {
                 .any(|(key, value)| key == "WINDOWSSDKDIR" && value == r"C:\sdk"),
             "child env should preserve WINDOWSSDKDIR"
         );
+    }
+
+    /// The `unsafe` blocks above are sound only while every other test in
+    /// this binary that mutates the environment waits on the same lock.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn env_lock_is_the_lock_the_seatbelt_tests_take() {
+        let guard = env_lock();
+        let (tx, rx) = std::sync::mpsc::channel::<()>();
+        std::thread::spawn(move || {
+            let _held = crate::test_support::lock_test_env();
+            let _ = tx.send(());
+        });
+        assert!(
+            rx.recv_timeout(std::time::Duration::from_millis(500))
+                .is_err(),
+            "the seatbelt tests' lock was free while this module held its own: two locks"
+        );
+        drop(guard);
+        rx.recv_timeout(std::time::Duration::from_secs(30))
+            .expect("the lock is released with the guard");
     }
 }

@@ -38,7 +38,7 @@ use self::registry::Command;
 use super::state::ReplState;
 use crate::app_state::AppMode;
 use crate::presets;
-use codesmith_agent_runtime::ops::Op;
+use codesmith_agent_runtime::ops::{Op, TurnPosture};
 
 /// Dispatch one `/command args…` line. Returns `true` when the REPL
 /// should exit.
@@ -139,6 +139,9 @@ pub async fn dispatch(state: &mut ReplState, line: &str) -> bool {
             cmd_model(state, &arg_str).await;
             false
         }
+        // /mode, /plan, /agent, /permission and /yolo move the posture through
+        // `ReplState::set_mode` / `set_approval_mode`, which state it to the
+        // engine themselves (`sync_engine_posture`).
         Command::Mode => {
             cmd_mode(state, &arg_str);
             false
@@ -163,8 +166,11 @@ pub async fn dispatch(state: &mut ReplState, line: &str) -> bool {
             println!("{}", "YOLO mode: shell + trust + auto-approve ON".yellow());
             false
         }
+        // The commands below set posture fields without going through the
+        // setters, so each re-states the posture itself.
         Command::Preset => {
             cmd_preset(state, &arg_str);
+            sync_engine_posture(state);
             false
         }
         Command::Provider => {
@@ -179,7 +185,8 @@ pub async fn dispatch(state: &mut ReplState, line: &str) -> bool {
                 } else {
                     Some(&arg_str)
                 },
-            );
+            )
+            .await;
             false
         }
         Command::Resume => {
@@ -230,7 +237,13 @@ pub async fn dispatch(state: &mut ReplState, line: &str) -> bool {
             false
         }
         Command::SkillDoctor => {
-            skills_cmds::skill_doctor(state);
+            // Usage counts come from up to SESSION_LIMIT session files, each
+            // read and parsed — the same off-runtime scan `/fewer-prompts`
+            // runs. Inline, it parked the runtime for the whole scan.
+            let usage = tokio::task::spawn_blocking(skills_cmds::scan_skill_usage)
+                .await
+                .unwrap_or_default();
+            skills_cmds::skill_doctor(state, &usage);
             false
         }
         Command::RunSkillGenerator => {
@@ -360,7 +373,7 @@ pub async fn dispatch(state: &mut ReplState, line: &str) -> bool {
             false
         }
         Command::Diff => {
-            debug_cmds::diff(state);
+            debug_cmds::diff(state).await;
             false
         }
         Command::Edit => {
@@ -377,6 +390,8 @@ pub async fn dispatch(state: &mut ReplState, line: &str) -> bool {
         }
         Command::Config => {
             config_cmds::config_command(state, &arg_str);
+            // `/config approval_mode …` is an approval-posture switch.
+            sync_engine_posture(state);
             false
         }
         Command::Settings => {
@@ -403,6 +418,7 @@ pub async fn dispatch(state: &mut ReplState, line: &str) -> bool {
                     Some(&arg_str)
                 },
             );
+            sync_engine_posture(state);
             false
         }
         Command::Slop => {
@@ -438,14 +454,14 @@ pub async fn dispatch(state: &mut ReplState, line: &str) -> bool {
             false
         }
         Command::Copy => {
-            crate::interactive::copy_command(state, &arg_str);
+            crate::interactive::copy_command(state, &arg_str).await;
             false
         }
         Command::Import => {
             let yes = arg_str
                 .split_whitespace()
                 .any(|word| word == "--yes" || word == "-y");
-            import_cmds::run(state, &arg_str, yes);
+            import_cmds::run(state, &arg_str, yes).await;
             false
         }
         Command::Cd => {
@@ -455,7 +471,7 @@ pub async fn dispatch(state: &mut ReplState, line: &str) -> bool {
             false
         }
         Command::AddDir => {
-            if let Err(err) = dir_cmds::add_dir(state, &arg_str) {
+            if let Err(err) = dir_cmds::add_dir(state, &arg_str).await {
                 println!("{} /add-dir failed: {err}", "✗".red());
             }
             false
@@ -540,7 +556,7 @@ pub async fn dispatch(state: &mut ReplState, line: &str) -> bool {
             false
         }
         Command::ReloadSkills => {
-            misc_cmds::reload_skills(state);
+            misc_cmds::reload_skills(state).await;
             false
         }
         Command::ReloadPlugins => {
@@ -555,7 +571,7 @@ pub async fn dispatch(state: &mut ReplState, line: &str) -> bool {
             false
         }
         Command::Init => {
-            misc_cmds::init(state);
+            misc_cmds::init(state).await;
             false
         }
         Command::Hooks => {
@@ -574,11 +590,15 @@ pub async fn dispatch(state: &mut ReplState, line: &str) -> bool {
             false
         }
         Command::Network => {
-            misc_cmds::network(if arg_str.is_empty() {
-                None
-            } else {
-                Some(&arg_str)
-            });
+            misc_cmds::network(
+                state,
+                if arg_str.is_empty() {
+                    None
+                } else {
+                    Some(&arg_str)
+                },
+            )
+            .await;
             false
         }
         Command::Goal => {
@@ -619,7 +639,8 @@ pub async fn dispatch(state: &mut ReplState, line: &str) -> bool {
                 None
             } else {
                 Some(&arg_str)
-            });
+            })
+            .await;
             false
         }
         Command::CodeReview => {
@@ -702,7 +723,7 @@ pub async fn dispatch(state: &mut ReplState, line: &str) -> bool {
             false
         }
         Command::Feedback => {
-            feedback_cmds::feedback(state, &arg_str);
+            feedback_cmds::feedback(state, &arg_str).await;
             false
         }
         Command::Share => {
@@ -807,7 +828,8 @@ pub async fn dispatch(state: &mut ReplState, line: &str) -> bool {
                 } else {
                     Some(&arg_str)
                 },
-            );
+            )
+            .await;
             false
         }
         Command::Set => {
@@ -1203,24 +1225,25 @@ async fn cmd_model(state: &mut ReplState, arg: &str) {
     }
     // Persist the selection (mirrors the retired /model command): pinned
     // per provider in settings.toml so restarts keep it.
-    match crate::settings::Settings::load() {
-        Ok(mut settings) => {
-            let provider = state.api_provider.as_str().to_string();
-            settings
-                .provider_models
-                .get_or_insert_with(Default::default)
-                .insert(provider, state.model_selection_for_persistence());
-            if let Err(err) = settings.save() {
-                println!(
-                    "{}",
-                    format!("warning: could not persist model selection: {err}").yellow()
-                );
-            }
-        }
-        Err(err) => println!(
+    // The load and the save (which polls the file lock with a sleep) are
+    // blocking: the whole update runs on the blocking pool.
+    let provider = state.api_provider.as_str().to_string();
+    let selection = state.model_selection_for_persistence();
+    let persisted = tokio::task::spawn_blocking(move || {
+        let mut settings = crate::settings::Settings::load()?;
+        settings
+            .provider_models
+            .get_or_insert_with(Default::default)
+            .insert(provider, selection);
+        settings.save()
+    })
+    .await
+    .unwrap_or_else(|err| Err(anyhow::anyhow!("settings update task failed: {err}")));
+    if let Err(err) = persisted {
+        println!(
             "{}",
-            format!("warning: could not load settings to persist model: {err}").yellow()
-        ),
+            format!("warning: could not persist model selection: {err}").yellow()
+        );
     }
     println!("model set to {}", state.model_display_label());
 }
@@ -1269,6 +1292,56 @@ fn cmd_plan(state: &mut ReplState, arg: &str) {
             println!("plan mode off; back to {} mode", state.mode.label());
         }
         _ => println!("{} usage: /plan [off]", "✗".red()),
+    }
+}
+
+/// Re-state the host's posture to the engine after the host moved it, so a
+/// turn the engine synthesizes while idle (idle wake, goal round) runs under
+/// the switch instead of the last real turn's. `ReplState` is the REPL's
+/// source of truth and `submit` states it on every real `Op::SendMessage`;
+/// this is the same statement for the turns no user message precedes.
+/// Fire-and-forget: the op is queued ahead of any synthesized turn (the op
+/// loop claims queued ops before its idle wake) and starts no turn itself.
+///
+/// `ReplState::set_mode` and `set_approval_mode` call this, so key bindings
+/// (`Shift+Tab`, the approval gate's `[o]`) are covered; commands that set
+/// posture fields without the setters (`/preset`, `/config`, `/trust`) call
+/// it themselves.
+///
+/// Known limitation: settings outside `TurnPosture` (reasoning effort,
+/// `show_thinking`, `is_simple`, translation) reach the engine with the next
+/// real turn.
+pub(crate) fn sync_engine_posture(state: &ReplState) {
+    let Some(engine) = state.engine.as_ref() else {
+        return;
+    };
+    // No runtime, no engine loop to tell: plain unit tests build a
+    // `ReplState` and switch modes without one.
+    let Ok(runtime) = tokio::runtime::Handle::try_current() else {
+        return;
+    };
+    let op = engine_posture_op(state);
+    let tx = engine.tx_op.clone();
+    runtime.spawn(async move {
+        if let Err(err) = tx.send(op).await {
+            crate::logging::warn(format!("engine posture sync failed: {err}"));
+        }
+    });
+}
+
+/// The [`Op::ChangeMode`] stating the host's current posture — the fields
+/// `submit` puts on every `Op::SendMessage`.
+fn engine_posture_op(state: &ReplState) -> Op {
+    Op::ChangeMode {
+        posture: TurnPosture {
+            mode: state.mode,
+            allow_shell: state.allow_shell,
+            trust_mode: state.trust_mode,
+            auto_approve: state.approval_mode == codesmith_agent_runtime::mode::ApprovalMode::Auto,
+            approval_mode: state.approval_mode,
+            allowed_tools: state.active_allowed_tools.clone(),
+            blocked_tools: state.active_blocked_tools.clone().unwrap_or_default(),
+        },
     }
 }
 
@@ -1322,8 +1395,13 @@ fn cmd_permission(state: &mut ReplState, arg: &str) {
 
 fn cmd_preset(state: &mut ReplState, arg: &str) {
     let arg = arg.trim();
-    if let Some(name) = arg.strip_prefix("export").map(str::trim) {
-        export_preset(state, name);
+    // `export` as a whole word. Stripped as a bare prefix, `/preset
+    // exporter` read as `/preset export er`, and `/preset exportmy-preset`
+    // (a dropped space) overwrote `my-preset.toml` with the session's dials.
+    if let Some((word, rest)) = arg.split_once(char::is_whitespace)
+        && word == "export"
+    {
+        export_preset(state, rest.trim());
         return;
     }
     if arg == "off" {
@@ -1340,15 +1418,18 @@ fn cmd_preset(state: &mut ReplState, arg: &str) {
     }
     let name = arg.to_string();
     state.apply_preset_at_startup(&name);
+    // Compare case-insensitively — the catalog resolves `/preset Simple`
+    // like `/preset simple` — and persist the canonical name. Compared to
+    // the typed one, the command reported "not found" and never saved.
     match state.active_preset.as_deref() {
-        Some(applied) if applied == name => {
+        Some(applied) if applied.eq_ignore_ascii_case(&name) => {
             println!("preset: {applied} (live dials applied)");
             // Persist the selection so the next start picks it up (mirrors
             // the retired /preset command, which wrote
             // `settings.active_preset`).
             match crate::settings::Settings::load() {
                 Ok(mut settings) => {
-                    settings.active_preset = Some(name);
+                    settings.active_preset = Some(applied.to_string());
                     if let Err(err) = settings.save() {
                         println!(
                             "{}",
@@ -1555,13 +1636,17 @@ fn cmd_agents(state: &ReplState) {
     }
 }
 
-fn cmd_logout(_state: &mut ReplState) {
-    // Wipe the stored key and the onboarding marker so the next start is a
-    // clean first run: the next bare `codesmith` re-asks the setup
-    // questions. Signing back in is explicit — `codesmith auth set` or
-    // `codesmith login` skips the flow.
-    match crate::config::clear_api_key() {
-        Ok(()) => {
+fn cmd_logout(state: &mut ReplState) {
+    // Wipe the stored keys — the config file AND the credential store, for
+    // every provider, the same way `codesmith logout` does — from the config
+    // file the session was started with, plus the onboarding marker so the
+    // next start is a clean first run. The config-only wipe left a key that
+    // `login` / `auth set` had saved to the credential store, and the user
+    // stayed authenticated after "API key removed". Signing back in is
+    // explicit — `codesmith auth set` or `codesmith login` skips the flow.
+    let logout = codesmith_config::ConfigStore::load(state.config_path.clone())
+        .and_then(|mut store| crate::run_logout_command(&mut store))
+        .map(|()| {
             if let Some(marker) = codesmith_agent_runtime::onboarding::default_marker_path()
                 && let Err(err) = std::fs::remove_file(&marker)
                 && err.kind() != std::io::ErrorKind::NotFound
@@ -1575,8 +1660,9 @@ fn cmd_logout(_state: &mut ReplState) {
                 "{}",
                 "logged out: API key removed; sign back in with `codesmith auth set` or `codesmith login`".green()
             );
-        }
-        Err(err) => println!("{} logout failed: {err}", "✗".red()),
+        });
+    if let Err(err) = logout {
+        println!("{} logout failed: {err:#}", "✗".red());
     }
 }
 
@@ -1603,10 +1689,44 @@ mod tests {
         assert!(err.contains("nope"), "{err}");
     }
 
+    /// `/logout` removes the key from the credential store as well as from
+    /// the config file the session was started with: `login` / `auth set`
+    /// save it to both, and the config-only wipe left the user authenticated.
+    #[test]
+    fn logout_clears_the_credential_store_and_the_session_config() {
+        use codesmith_agent_runtime::test_support::EnvVarGuard;
+        let _lock = codesmith_agent_runtime::test_support::lock_test_env();
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let _home = EnvVarGuard::set("HOME", tmp.path());
+        let _smith_home = EnvVarGuard::set("CODESMITH_HOME", tmp.path().join(".codesmith"));
+        let _backend = EnvVarGuard::set("CODESMITH_SECRET_BACKEND", "file");
+        let config_path = tmp.path().join("session-config.toml");
+        let mut store =
+            codesmith_config::ConfigStore::load(Some(config_path.clone())).expect("store");
+        store.config.api_key = Some("sk-config".to_string());
+        store.save().expect("save");
+        let secrets = codesmith_secrets::Secrets::auto_detect();
+        secrets
+            .set("deepseek", "sk-keyring")
+            .expect("seed the store");
+
+        let mut state = ReplState::new(test_options(), &crate::config::Config::default());
+        state.config_path = Some(config_path.clone());
+        cmd_logout(&mut state);
+
+        assert!(
+            secrets.get("deepseek").expect("read").is_none(),
+            "the credential-store key survives /logout"
+        );
+        let store = codesmith_config::ConfigStore::load(Some(config_path)).expect("reload");
+        assert!(store.config.api_key.is_none(), "the session's config file");
+    }
+
     /// A minimal `ReplState` for dispatch tests; the effects asserted on are
     /// mode state, so every path points at the temp directory.
     fn test_options() -> crate::app_state::InteractiveOptions {
         crate::app_state::InteractiveOptions {
+            load_project_presets: false,
             model: "test-model".to_string(),
             workspace: std::env::temp_dir(),
             config_path: None,
@@ -1622,6 +1742,144 @@ mod tests {
             resume_session_id: None,
             initial_input: None,
         }
+    }
+
+    /// Found in the review: leaving Yolo hardcoded `Suggest`, so a user with
+    /// `approval_policy = "auto"` prompted on every gated call after one hop
+    /// through `/yolo` — the coordinator branch had been fixed for exactly
+    /// this, the Yolo branch not.
+    #[test]
+    fn leaving_yolo_restores_the_configured_approval_posture() {
+        let config = crate::config::Config {
+            approval_policy: Some("auto".to_string()),
+            ..Default::default()
+        };
+        let mut state = ReplState::new(test_options(), &config);
+        assert_eq!(
+            state.approval_mode,
+            codesmith_agent_runtime::mode::ApprovalMode::Auto,
+            "startup derives the posture from config"
+        );
+        state.set_mode(AppMode::Yolo);
+        state.set_mode(AppMode::Agent);
+        assert_eq!(
+            state.approval_mode,
+            codesmith_agent_runtime::mode::ApprovalMode::Auto,
+            "the configured posture returns with the mode"
+        );
+        // Unset in config: the default posture, as at startup.
+        let mut plain = ReplState::new(test_options(), &crate::config::Config::default());
+        plain.set_mode(AppMode::Yolo);
+        plain.set_mode(AppMode::Agent);
+        assert_eq!(
+            plain.approval_mode,
+            codesmith_agent_runtime::mode::ApprovalMode::default()
+        );
+    }
+
+    /// The op a posture sync sends is the posture `submit` would put on the
+    /// next real turn. A Yolo switch turns shell, trust and auto-approve on
+    /// together, and the active tool lists ride along.
+    #[test]
+    fn engine_posture_op_states_the_host_posture() {
+        let mut state = ReplState::new(test_options(), &crate::config::Config::default());
+        let Op::ChangeMode { posture } = engine_posture_op(&state) else {
+            panic!("the posture op is a ChangeMode");
+        };
+        assert_eq!(posture.mode, AppMode::Agent);
+        assert!(
+            !posture.trust_mode && !posture.auto_approve,
+            "startup posture is untrusted: {posture:?}"
+        );
+        assert!(posture.allowed_tools.is_none() && posture.blocked_tools.is_empty());
+
+        state.set_mode(AppMode::Yolo);
+        state.active_allowed_tools = Some(vec!["read_file".to_string()]);
+        state.active_blocked_tools = Some(vec!["exec_shell".to_string()]);
+        let Op::ChangeMode { posture } = engine_posture_op(&state) else {
+            panic!("the posture op is a ChangeMode");
+        };
+        assert_eq!(posture.mode, AppMode::Yolo);
+        assert!(posture.allow_shell && posture.trust_mode && posture.auto_approve);
+        assert_eq!(
+            posture.approval_mode,
+            codesmith_agent_runtime::mode::ApprovalMode::Auto
+        );
+        assert_eq!(
+            posture.allowed_tools.as_deref(),
+            Some(&["read_file".to_string()][..])
+        );
+        assert_eq!(posture.blocked_tools, ["exec_shell"]);
+    }
+
+    struct PresetScratch {
+        _dir: tempfile::TempDir,
+        _home: codesmith_agent_runtime::test_support::EnvVarGuard,
+        _smith_home: codesmith_agent_runtime::test_support::EnvVarGuard,
+        state: ReplState,
+    }
+
+    impl PresetScratch {
+        /// A scratch home with one exported user preset, `exporter`. The
+        /// caller holds the env lock.
+        fn with_exported_preset() -> Self {
+            use codesmith_agent_runtime::test_support::EnvVarGuard;
+            let dir = tempfile::TempDir::new().expect("tempdir");
+            let home = EnvVarGuard::set("HOME", dir.path());
+            let smith_home = EnvVarGuard::set("CODESMITH_HOME", dir.path().join(".codesmith"));
+            let mut state = ReplState::new(test_options(), &crate::config::Config::default());
+            export_preset(&mut state, "exporter");
+            Self {
+                _dir: dir,
+                _home: home,
+                _smith_home: smith_home,
+                state,
+            }
+        }
+    }
+
+    /// Found in the review: `/preset Middle` applies the preset (the
+    /// catalog resolves names case-insensitively) but the typed name was
+    /// compared to the canonical one case-sensitively — the command
+    /// reported "not found" and never persisted the selection.
+    #[test]
+    fn preset_compares_case_insensitively_and_persists_the_canonical_name() {
+        let _lock = codesmith_agent_runtime::test_support::lock_test_env();
+        let mut scratch = PresetScratch::with_exported_preset();
+
+        cmd_preset(&mut scratch.state, "EXPORTER");
+
+        assert_eq!(scratch.state.active_preset.as_deref(), Some("exporter"));
+        assert_eq!(
+            crate::settings::Settings::load()
+                .expect("settings")
+                .active_preset
+                .as_deref(),
+            Some("exporter"),
+            "the canonical name is what gets persisted"
+        );
+    }
+
+    /// Found in the review: `strip_prefix("export")` had no word boundary —
+    /// `/preset exporter` exported a preset named `er` instead of applying
+    /// `exporter`, and `/preset exportmy-preset` overwrote an existing file.
+    #[test]
+    fn preset_export_needs_the_keyword_as_a_whole_word() {
+        let _lock = codesmith_agent_runtime::test_support::lock_test_env();
+        let mut scratch = PresetScratch::with_exported_preset();
+        let home = scratch._dir.path().join(".codesmith");
+
+        cmd_preset(&mut scratch.state, "exporter");
+
+        assert_eq!(
+            scratch.state.active_preset.as_deref(),
+            Some("exporter"),
+            "/preset exporter applies the preset"
+        );
+        assert!(
+            !home.join("presets").join("er.toml").exists(),
+            "nothing named `er` was exported"
+        );
     }
 
     /// Dispatch-level integration for the builtin-disable seam: a disabled
@@ -1692,6 +1950,9 @@ mod tests {
     /// so the handful that persist (settings/trust) never touch the
     /// developer's real state. Handlers print; the assertions cover the
     /// observable state changes (`/exit`'s bool, `/yolo`'s mode, `/translate`).
+    /// `/logout` and `/export` are not in the list: the first reaches the real
+    /// home (`~/.codesmith/.onboarded` follows `$HOME`, not `CODESMITH_HOME`)
+    /// and the second writes into the process CWD — both have their own tests.
     #[tokio::test]
     async fn dispatch_routes_the_read_only_command_surface() {
         let _lock = codesmith_agent_runtime::test_support::lock_test_env();
@@ -1774,11 +2035,9 @@ mod tests {
             // Session lifecycle (all under the isolated home above).
             "/save",
             "/new",
-            "/export",
             "/load",
             "/purge",
             "/compact",
-            "/logout",
             // Permission and navigation surfaces.
             "/permissions",
             "/fewer-permission-prompts",
@@ -1813,23 +2072,6 @@ mod tests {
         ] {
             let should_exit = dispatch(&mut state, line).await;
             assert!(!should_exit, "/{line} must not read as an exit");
-        }
-
-        // `/export` (in the list above) writes a timestamped markdown file
-        // into the process CWD — the crate dir during `cargo test`. Clean up
-        // this run's exports so the test leaves no repository artifacts.
-        for export in std::fs::read_dir(".")
-            .into_iter()
-            .flatten()
-            .flatten()
-            .map(|entry| entry.path())
-            .filter(|path| {
-                path.file_name()
-                    .and_then(|n| n.to_str())
-                    .is_some_and(|n| n.starts_with("chat_export_") && n.ends_with(".md"))
-            })
-        {
-            let _ = std::fs::remove_file(export);
         }
 
         // Observable state effects.

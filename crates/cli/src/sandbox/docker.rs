@@ -27,11 +27,11 @@
 //! - interactive use (tty allocation, stdin writes) is not supported —
 //!   `docker run -d` cannot accept stdin after detach;
 //! - containers have no parent-death signal: a SIGKILLed CLI leaves them
-//!   behind. `stop()` sweeps this engine's own label at engine shutdown and
-//!   the manager's drop path kills each live task individually; `prepare()`
-//!   reaps *exited* product-labelled corpses left by crashed instances
+//!   behind. The manager's drop path kills each live task; `prepare()`
+//!   reaps *exited* product-labelled corpses left by earlier instances
 //!   (still-running leftovers of a dead CLI finish their command first and
-//!   are reaped by the next startup).
+//!   are reaped by the next startup). `stop()`, which would also remove this
+//!   engine's running containers, has no production caller;
 //! - denial classification recognizes only `Read-only file system`; a bare
 //!   `Permission denied` inside a container may be a real permission error
 //!   (image user/ownership) and is deliberately not classified.
@@ -40,6 +40,13 @@
 //!   runtimes — `prepare()` fails loud there).
 //! - `bash` must exist in the image (`bash -lc` runs the command); the
 //!   default image is chosen for it.
+//! - a read-only re-mount of a protected control-plane file protects one
+//!   exact spelling of its name. On a case-folding host filesystem (APFS,
+//!   NTFS and exFAT defaults) a variant such as `agents.md` reaches the same
+//!   host file through the writable workspace mount, so a `WorkspaceWrite`
+//!   run with a protected file is REFUSED there
+//!   ([`refuse_case_variant_escape`], shared with the gondolin backend)
+//!   rather than reported as enforced.
 
 use std::collections::HashMap;
 use std::io::Read;
@@ -51,7 +58,7 @@ use async_trait::async_trait;
 
 use super::backend::{
     FsIsolation, NetworkControl, SandboxBackend, SandboxBackendCapabilities, SandboxExecRequest,
-    SandboxOutput,
+    SandboxOutput, refuse_case_variant_escape,
 };
 use codesmith_sandbox::runtime::{
     SandboxPolicy, SandboxTaskPlane, SandboxTaskSpawn, SandboxTaskStatus,
@@ -71,6 +78,22 @@ const ENGINE_LABEL_KEY: &str = "codesmith.engine";
 /// each build, so it can only ever match this instance's own containers,
 /// never a crashed predecessor's leftovers.
 const PRODUCT_LABEL: &str = "codesmith.sandbox=container";
+
+/// `docker ps` accepts a closed set of filter keys; a label goes through
+/// the `label=` key. A bare `codesmith.sandbox=container` is rejected by
+/// the daemon, and the sweep that sent it silently removed nothing.
+fn label_filter(label: &str) -> String {
+    format!("label={label}")
+}
+
+/// Whether a failed `docker inspect` / `kill` / `rm` says the container
+/// is not there. Both dialects, either case: the CLI prints
+/// `error: no such object: <name>` (client 29), older builds
+/// `Error: No such object`, and `kill` says `No such container`.
+fn container_missing(stderr: &str) -> bool {
+    let lower = stderr.to_ascii_lowercase();
+    lower.contains("no such object") || lower.contains("no such container")
+}
 
 /// Exit code docker reports for a SIGKILLed container (`docker kill`).
 const DOCKER_KILL_EXIT_CODE: i32 = 137;
@@ -188,7 +211,10 @@ impl ContainerEngine {
     /// engine-shutdown teardown (`stop`): this instance's own tasks,
     /// running ones included.
     fn sweep_labelled_containers(&self) {
-        self.rm_matching_containers(&[format!("{ENGINE_LABEL_KEY}={}", self.engine_label)]);
+        self.rm_matching_containers(&[label_filter(&format!(
+            "{ENGINE_LABEL_KEY}={}",
+            self.engine_label
+        ))]);
     }
 
     /// Reap *exited* containers carrying the stable product label — crash
@@ -199,7 +225,7 @@ impl ContainerEngine {
     /// leftovers finish their command, become exited, and are reaped by
     /// the next startup.
     fn sweep_exited_corpses(&self) {
-        self.rm_matching_containers(&[PRODUCT_LABEL.to_string(), "status=exited".to_string()]);
+        self.rm_matching_containers(&[label_filter(PRODUCT_LABEL), "status=exited".to_string()]);
     }
 
     /// Full task output (no follow) — used by the one-shot `exec` combo.
@@ -353,7 +379,13 @@ fn build_run_args(
                 let root_display = root.root.to_string_lossy().into_owned();
                 args.push("-v".into());
                 args.push(format!("{root_display}:{root_display}:rw"));
-                for subpath in root.read_only_subpaths {
+                // Protected entries are listed whether or not they
+                // exist; a mount needs a source.
+                for subpath in root
+                    .read_only_subpaths
+                    .iter()
+                    .filter(|subpath| subpath.exists())
+                {
                     let sub_display = subpath.to_string_lossy().into_owned();
                     args.push("-v".into());
                     args.push(format!("{sub_display}:{sub_display}:ro"));
@@ -518,6 +550,7 @@ impl SandboxTaskPlane for ContainerEngine {
                 "the container backend cannot feed stdin to a detached task; pipe input inside the command instead"
             );
         }
+        refuse_case_variant_escape("container", &request.policy, &request.cwd)?;
         let name = format!("codesmith-shell-{}", &uuid::Uuid::new_v4().to_string()[..8]);
         let args = build_run_args(
             self.runtime,
@@ -574,7 +607,7 @@ impl SandboxTaskPlane for ContainerEngine {
         ])?;
         if !out.status.success() {
             let body = String::from_utf8_lossy(&out.stderr);
-            if body.contains("No such object") {
+            if container_missing(&body) {
                 return Ok(SandboxTaskStatus::Gone);
             }
             bail!("docker inspect failed for {task}: {}", body.trim());
@@ -597,7 +630,7 @@ impl SandboxTaskPlane for ContainerEngine {
         if !out.status.success() {
             let body = String::from_utf8_lossy(&out.stderr);
             // Idempotent: killing a finished task succeeds by contract.
-            if body.contains("is not running") || body.contains("No such object") {
+            if body.contains("is not running") || container_missing(&body) {
                 return Ok(());
             }
             bail!("docker kill failed for {task}: {}", body.trim());
@@ -620,7 +653,7 @@ impl SandboxTaskPlane for ContainerEngine {
         let out = self.docker_output(&["rm".to_string(), "-f".into(), task.to_string()])?;
         if !out.status.success() {
             let body = String::from_utf8_lossy(&out.stderr);
-            if body.contains("No such object") {
+            if container_missing(&body) {
                 return Ok(());
             }
             bail!("docker rm failed for {task}: {}", body.trim());
@@ -652,6 +685,43 @@ mod tests {
             exclude_tmpdir: true,
             exclude_slash_tmp: true,
         }
+    }
+
+    /// `docker ps --filter` knows a closed set of keys: the sweeps sent
+    /// the bare `key=value` form, the daemon rejected the listing, and
+    /// nothing was ever removed.
+    #[test]
+    fn sweeps_name_labels_in_docker_filter_syntax() {
+        assert_eq!(
+            label_filter("codesmith.sandbox=container"),
+            "label=codesmith.sandbox=container"
+        );
+        assert_eq!(
+            label_filter("codesmith.engine=abc"),
+            "label=codesmith.engine=abc"
+        );
+    }
+
+    /// A container that vanished used to read as a probe error, so the
+    /// task stayed `Running` forever and its kill failed.
+    #[test]
+    fn a_missing_container_is_recognized_in_both_dialects() {
+        // What the installed CLI prints (lower case), the older wording,
+        // and what `kill` says.
+        assert!(container_missing(
+            "error: no such object: codesmith-shell-abc"
+        ));
+        assert!(container_missing(
+            "Error: No such object: codesmith-shell-abc"
+        ));
+        assert!(container_missing(
+            "Error response from daemon: Cannot kill container: codesmith-shell-abc: \
+             No such container: codesmith-shell-abc"
+        ));
+        // A daemon that cannot be reached is not a missing container.
+        assert!(!container_missing(
+            "Cannot connect to the Docker daemon at unix:///var/run/docker.sock"
+        ));
     }
 
     fn args_contains(args: &[String], needle: &str) -> bool {
@@ -709,6 +779,45 @@ mod tests {
         );
     }
 
+    /// The protected-subpath loop on a real directory (the other mount
+    /// tests use a cwd that does not exist, so they compile none): an
+    /// existing protected file inside the writable root is re-mounted `:ro`
+    /// AFTER its root — docker applies binds in order, a later deeper mount
+    /// shadows — and a missing one gets no mount at all.
+    #[test]
+    fn workspace_write_remounts_existing_protected_subpaths_read_only() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        std::fs::write(tmp.path().join("AGENTS.md"), "guidance").expect("write");
+        let root = tmp.path().canonicalize().expect("canonical root");
+        let req = request(
+            workspace_write(),
+            "true",
+            root.to_str().expect("utf-8 root"),
+        );
+        let args = build_run_args(None, "ubuntu:24.04", "e", Some("t"), &req);
+        let root_display = root.display();
+        let writable_root = format!("{root_display}:{root_display}:rw");
+        let protected = format!("{root_display}/AGENTS.md:{root_display}/AGENTS.md:ro");
+        let list = mounts(&args);
+        let root_at = list
+            .iter()
+            .position(|mount| *mount == writable_root)
+            .expect("the workspace is the writable root");
+        let protected_at = list
+            .iter()
+            .position(|mount| *mount == protected)
+            .unwrap_or_else(|| panic!("protected file re-mounted read-only: {list:?}"));
+        assert!(
+            protected_at > root_at,
+            "the read-only mount must shadow the writable root: {list:?}"
+        );
+        assert_eq!(
+            list.len(),
+            2,
+            "exactly the root and the one existing protected file: {list:?}"
+        );
+    }
+
     #[test]
     fn read_only_mounts_workspace_ro_without_network_flag_duplication() {
         let req = request(SandboxPolicy::ReadOnly, "ls", "/work/proj");
@@ -762,12 +871,23 @@ mod tests {
         );
     }
 
+    /// `--rm` belongs to the unnamed arm alone. No production caller
+    /// passes `None` today: every run, the one-shot `exec` included, is a
+    /// named `-d` task that `cleanup()` removes — so the named form must
+    /// never carry `--rm` (the logs stay readable until cleanup).
     #[test]
-    fn one_shot_run_uses_rm_instead_of_name() {
+    fn only_unnamed_runs_compile_to_rm() {
         let req = request(workspace_write(), "true", "/w");
-        let args = build_run_args(None, "ubuntu:24.04", "e", None, &req);
-        assert!(args_contains(&args, "--rm"));
-        assert!(find_flag_value(&args, "--name").is_none());
+        let unnamed = build_run_args(None, "ubuntu:24.04", "e", None, &req);
+        assert!(args_contains(&unnamed, "--rm"));
+        assert!(find_flag_value(&unnamed, "--name").is_none());
+
+        let named = build_run_args(None, "ubuntu:24.04", "e", Some("t"), &req);
+        assert!(
+            !args_contains(&named, "--rm"),
+            "a named task is removed by cleanup(), not by --rm: {named:?}"
+        );
+        assert_eq!(find_flag_value(&named, "--name"), Some("t"));
     }
 
     #[test]
@@ -814,16 +934,38 @@ mod tests {
         assert!(backend.classify_denial(1, "Permission denied").is_none());
     }
 
-    /// End-to-end through the real docker daemon, gated on the daemon
-    /// being reachable AND the image being present locally — a missing
-    /// image must not auto-pull (and the test says so when it skips).
+    /// A backend whose prerequisite is missing fails `prepare()` loud with
+    /// the remedy — never `Ok`, which would hand the engine a backend that
+    /// cannot run anything. Deterministic on every host: without the docker
+    /// CLI the probe itself fails; with it, an image nobody has locally is
+    /// refused, and nothing is pulled to make the test pass.
+    #[test]
+    fn prepare_fails_loud_when_a_prerequisite_is_missing() {
+        let backend = ContainerCliBackend::docker("codesmith-no-such-image:absent".to_string());
+        let err = backend
+            .prepare()
+            .expect_err("a missing prerequisite must not prepare");
+        let msg = format!("{err:#}");
+        assert!(
+            msg.contains("not found on PATH")
+                || msg.contains("daemon")
+                || msg.contains("is not present locally"),
+            "one of the three known diagnostics, each naming its remedy: {msg}"
+        );
+    }
+
+    /// End-to-end through the real docker daemon. Opt-in: needs the daemon
+    /// and `ubuntu:24.04` pulled locally (images are never pulled
+    /// implicitly), so it is `#[ignore]`d rather than skipped silently — the
+    /// old `eprintln!` was captured on a passing test, visible nowhere.
+    /// Under `--ignored` a missing prerequisite FAILS.
+    #[ignore = "needs a local docker daemon with ubuntu:24.04 pulled; run with --ignored"]
     #[test]
     fn docker_exec_roundtrip_when_daemon_available() {
         let backend = ContainerCliBackend::docker(DEFAULT_IMAGE.to_string());
-        if backend.prepare().is_err() {
-            eprintln!("skipping: docker daemon or image {DEFAULT_IMAGE} not available locally");
-            return;
-        }
+        backend
+            .prepare()
+            .expect("opt-in test: start Docker and `docker pull ubuntu:24.04` first");
         let out = futures_lite_block(backend.exec(request(
             workspace_write(),
             "printf container-hello",
@@ -862,7 +1004,10 @@ mod tests {
                 "ps".to_string(),
                 "-aq".into(),
                 "--filter".into(),
-                format!("{ENGINE_LABEL_KEY}={}", backend.engine.engine_label),
+                label_filter(&format!(
+                    "{ENGINE_LABEL_KEY}={}",
+                    backend.engine.engine_label
+                )),
             ])
             .expect("docker ps");
         String::from_utf8_lossy(&out.stdout)
@@ -881,19 +1026,20 @@ mod tests {
 
     /// Full wiring E2E through the real `ShellManager`: backend-routed
     /// background jobs, settled results, denial classification, and the
-    /// kill path — the same path the engine wires per turn.
+    /// kill path — the same path the engine wires per turn. Opt-in like
+    /// the round trip above, for the same reason.
+    #[ignore = "needs a local docker daemon with ubuntu:24.04 pulled; run with --ignored"]
     #[test]
     fn docker_backend_joins_shell_manager_jobs_end_to_end() {
         use codesmith_agent_runtime::shell_manager::ShellManager;
         use codesmith_agent_runtime::tools::shell_types::ShellStatus;
 
         let backend = Arc::new(ContainerCliBackend::docker(DEFAULT_IMAGE.to_string()));
-        if backend.prepare().is_err() {
-            eprintln!("skipping: docker daemon or image {DEFAULT_IMAGE} not available locally");
-            return;
-        }
+        backend
+            .prepare()
+            .expect("opt-in test: start Docker and `docker pull ubuntu:24.04` first");
         let mut manager = ShellManager::new(std::env::temp_dir());
-        manager.set_sandbox_backend(Some(backend));
+        manager.set_sandbox_backend(Some(backend.clone()));
 
         // Background job settles with output and the backend id stamped.
         let spawned = manager
@@ -909,6 +1055,13 @@ mod tests {
             )
             .expect("spawn");
         let task_id = spawned.task_id.expect("task id");
+        // The sweep's own filter: it must list the live task (it used to
+        // be a bare `key=value`, which docker rejects with an empty list).
+        assert_eq!(
+            labelled_containers(&backend).len(),
+            1,
+            "the label filter finds the running task"
+        );
         assert_eq!(spawned.status, ShellStatus::Running);
         assert_eq!(spawned.sandbox_backend.as_deref(), Some("docker"));
         let mut settled = None;

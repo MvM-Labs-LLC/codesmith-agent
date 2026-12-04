@@ -106,8 +106,11 @@ pub type MigrationFn = fn(&mut serde_json::Value) -> Result<(), MigrationError>;
 ///
 /// `MIGRATIONS[i]` migrates from version `i + 1` to version `i + 2`. So
 /// `MIGRATIONS[0]` is the v1 → v2 step, `MIGRATIONS[1]` is v2 → v3, etc.
-/// `CURRENT_VERSION` must equal `MIGRATIONS.len() + 1` (i.e. the version
-/// produced by running every step in sequence starting from version 1).
+/// `CURRENT_VERSION` must be greater than `MIGRATIONS.len()`. A domain
+/// whose writers stamp a version directly, with no step for the gap
+/// (runtime/task at v2 today), rejects records older than that stamped
+/// version instead of migrating them; once a step covers every version
+/// from 1, `len() + 1` is the contract.
 #[allow(dead_code)] // Public surface; first concrete domain lands when v2 ships.
 pub trait SchemaMigration {
     /// The current schema version for this domain.
@@ -505,28 +508,57 @@ mod tests {
 
     #[test]
     fn migration_lists_and_versions_are_consistent() {
-        // With NO migration steps shipped, CURRENT_VERSION must equal the
-        // version the on-disk writers stamp directly (2): lowering it to
-        // satisfy the textbook `len + 1` invariant would make every
-        // existing v2 record fail `migrate()` as "newer than supported".
-        // Once a real v1→v2 step lands, `len + 1` becomes the contract —
-        // this test fails either way it drifts.
-        fn check<M: SchemaMigration>() {
-            // With no steps shipped, CURRENT_VERSION equals whatever the
-            // domain's writers stamp (session=1, runtime/task=2) — lowering
-            // it to satisfy the textbook invariant would fail every
-            // existing record as "newer than supported". The guard that
-            // holds in BOTH regimes: a domain can never claim fewer
-            // versions than its step count plus one.
-            assert!(
-                M::CURRENT_VERSION as usize > M::MIGRATIONS.len(),
-                "{} violates CURRENT_VERSION > MIGRATIONS.len()",
-                M::DOMAIN
-            );
+        // Two regimes, one guard each. With NO migration steps shipped,
+        // CURRENT_VERSION is whatever the on-disk writers stamp directly
+        // (session=1, runtime/task=2): lowering it to satisfy the textbook
+        // `len + 1` invariant would make every existing record fail
+        // `migrate()` as "newer than supported". Once a step covers every
+        // version from 1, `len + 1` is the contract EXACTLY — a version
+        // that outruns its steps dead-ends every stored record of the
+        // domain at "migrated to vN but expected vN+1". The old assertion
+        // (`> len`) saw only the first drift.
+        fn check<M: SchemaMigration>() -> Result<(), String> {
+            if M::MIGRATIONS.is_empty() {
+                return (M::CURRENT_VERSION >= 1)
+                    .then_some(())
+                    .ok_or_else(|| format!("{}: CURRENT_VERSION is 0 with no steps", M::DOMAIN));
+            }
+            (M::CURRENT_VERSION as usize == M::MIGRATIONS.len() + 1)
+                .then_some(())
+                .ok_or_else(|| {
+                    format!(
+                        "{}: CURRENT_VERSION {} does not match {} migration step(s) + 1",
+                        M::DOMAIN,
+                        M::CURRENT_VERSION,
+                        M::MIGRATIONS.len()
+                    )
+                })
         }
-        check::<registry::SessionMigration>();
-        check::<registry::RuntimeMigration>();
-        check::<registry::TaskMigration>();
-        check::<registry::AutomationMigration>();
+        let checked = [
+            check::<registry::SessionMigration>(),
+            check::<registry::OfflineQueueMigration>(),
+            check::<registry::RuntimeMigration>(),
+            check::<registry::TaskMigration>(),
+            check::<registry::AutomationMigration>(),
+            check::<registry::AutomationRunMigration>(),
+            check::<TestThreadMigration>(),
+        ];
+        assert!(
+            checked.iter().all(Result::is_ok),
+            "inconsistent domain registrations: {checked:?}"
+        );
+        // Positive control for the steps regime, which no shipped domain
+        // exercises yet: one step registered, CURRENT_VERSION one past it.
+        struct Drifted;
+        impl SchemaMigration for Drifted {
+            const CURRENT_VERSION: u32 = 3;
+            const DOMAIN: &'static str = "drifted";
+            const MIGRATIONS: &'static [MigrationFn] = &[add_archived_field];
+        }
+        let drift = check::<Drifted>().expect_err("an outrun step list is caught");
+        assert!(
+            drift.contains("drifted") && drift.contains("1 migration step"),
+            "{drift}"
+        );
     }
 }

@@ -77,7 +77,9 @@ use codesmith_app_server::{
     AppServerOptions, run as run_app_server, run_stdio as run_app_server_stdio,
 };
 use codesmith_config::{ConfigStore, ProviderKind};
-use codesmith_execpolicy::{AskForApproval, ExecPolicyContext, ExecPolicyEngine};
+use codesmith_execpolicy::{
+    AskForApproval, ExecPolicyContext, ExecPolicyDecision, ExecPolicyEngine,
+};
 use codesmith_mcp::{McpServerDefinition, run_stdio_server};
 use codesmith_secrets::Secrets;
 use codesmith_state::{StateStore, ThreadListFilters};
@@ -333,7 +335,7 @@ pub(crate) struct AppServerArgs {
     stdio: bool,
 }
 
-const MCP_SERVER_DEFINITIONS_KEY: &str = "mcp.server_definitions";
+use codesmith_config::MCP_SERVER_DEFINITIONS_KEY;
 
 /// Static snapshot of the container quick start. `docs/DOCKER.md` is the
 /// canonical copy: changing the image tag, volume layout, or env var there
@@ -421,17 +423,26 @@ pub fn run_cli() -> std::process::ExitCode {
             // users hit "failed to parse config at <path>" with no
             // hint that the real error was a stray BOM or unbalanced
             // quote a few lines down.
-            eprintln!("error: {err}");
-            for cause in err.chain().skip(1) {
-                eprintln!("  caused by: {cause}");
-            }
+            eprint!("{}", format_error_chain(&err));
             std::process::ExitCode::FAILURE
         }
     }
 }
 
+/// What `run_cli` prints for a failed run: `error: <err>`, then one
+/// `  caused by: <cause>` line per link of the chain below the top.
+fn format_error_chain(err: &anyhow::Error) -> String {
+    let mut out = format!("error: {err}\n");
+    for cause in err.chain().skip(1) {
+        out.push_str(&format!("  caused by: {cause}\n"));
+    }
+    out
+}
+
 pub(crate) fn run_login_command(store: &mut ConfigStore, args: LoginArgs) -> Result<()> {
-    run_login_command_with_secrets(store, args, &Secrets::auto_detect())
+    let secrets = Secrets::auto_detect();
+    report_secret_backend_notice(&secrets);
+    run_login_command_with_secrets(store, args, &secrets)
 }
 
 fn run_login_command_with_secrets(
@@ -471,6 +482,7 @@ pub(crate) fn run_logout_command(store: &mut ConfigStore) -> Result<()> {
 
 fn run_logout_command_with_secrets(store: &mut ConfigStore, secrets: &Secrets) -> Result<()> {
     store.config.api_key = None;
+    let mut keyring_failure = None;
     for provider in PROVIDER_LIST {
         clear_provider_api_key_from_config(store, provider);
         // The keyring entry must go for every provider whose config slot is
@@ -478,10 +490,39 @@ fn run_logout_command_with_secrets(store: &mut ConfigStore, secrets: &Secrets) -
         // platform keyring, and clearing only the active provider's slot
         // left those authenticated while `logout` printed an unqualified
         // "logged out".
-        clear_provider_api_key_from_keyring(secrets, provider);
+        if let Err(err) = clear_provider_api_key_from_keyring(secrets, provider)
+            && keyring_failure.is_none()
+        {
+            keyring_failure = Some(err);
+        }
+    }
+    // A `[[providers.custom]]` entry carries its own key, and the
+    // credential store keeps it under the entry id: left alone,
+    // `custom_provider = "acme"` kept authenticating after "logged out",
+    // and `auth status` / `auth list` never showed it.
+    for entry in &mut store.config.providers.custom {
+        entry.api_key = None;
+        let deleted = secrets.delete(&entry.id).with_context(|| {
+            format!(
+                "could not delete the custom provider '{}' key from {}",
+                entry.id,
+                secrets.backend_name()
+            )
+        });
+        if let Err(err) = deleted
+            && keyring_failure.is_none()
+        {
+            keyring_failure = Some(err);
+        }
     }
     store.config.auth_mode = None;
+    // The config is saved before any keyring failure is returned: the file
+    // IS cleared, and keys that are still live in the store must not be
+    // reported as "logged out".
     store.save()?;
+    if let Some(err) = keyring_failure {
+        return Err(err.context("config.toml is cleared, but a key is still in the secret store"));
+    }
     println!("logged out");
     Ok(())
 }
@@ -555,11 +596,37 @@ fn write_provider_api_key_to_keyring(
         }
     }
 }
+/// Whether the runtime reads the secret store for `provider` as it is
+/// configured in this file (no CLI or environment override in play).
+fn config_reads_secret_store(store: &ConfigStore, provider: ProviderKind) -> bool {
+    let provider_cfg = store.config.providers.for_provider(provider);
+    let base_url = provider_cfg
+        .base_url
+        .clone()
+        .filter(|value| !value.trim().is_empty())
+        .or_else(|| {
+            (provider == ProviderKind::Deepseek)
+                .then(|| store.config.base_url.clone())
+                .flatten()
+        })
+        .unwrap_or_default();
+    let auth_mode = provider_cfg
+        .auth_mode
+        .clone()
+        .or_else(|| store.config.auth_mode.clone());
+    !codesmith_config::should_skip_secret_store_for_provider(
+        provider,
+        &base_url,
+        auth_mode.as_deref(),
+    )
+}
+
 /// Move plaintext keys from config.toml into the configured secret store.
 /// Hidden in v0.8.8 because the normal setup path is config/env only.
 fn run_auth_migrate(store: &mut ConfigStore, secrets: &Secrets, dry_run: bool) -> Result<()> {
     let mut migrated: Vec<(ProviderKind, &'static str)> = Vec::new();
     let mut warnings: Vec<String> = Vec::new();
+    let mut kept: Vec<&'static str> = Vec::new();
 
     for provider in PROVIDER_LIST {
         let slot = provider_slot(provider);
@@ -576,6 +643,14 @@ fn run_auth_migrate(store: &mut ConfigStore, secrets: &Secrets, dry_run: bool) -
             .filter(|v| !v.trim().is_empty());
         let value = from_provider_block.or(from_root);
         let Some(value) = value else { continue };
+
+        // The runtime reads some providers' keys from config or the
+        // environment only; a key moved into the store for one of those
+        // was moved out of its only readable source.
+        if !config_reads_secret_store(store, provider) {
+            kept.push(slot);
+            continue;
+        }
 
         if let Ok(Some(existing)) = secrets.get(slot)
             && existing == value
@@ -606,7 +681,7 @@ fn run_auth_migrate(store: &mut ConfigStore, secrets: &Secrets, dry_run: bool) -
     }
 
     println!("secret store backend: {}", secrets.backend_name());
-    if migrated.is_empty() {
+    if migrated.is_empty() && kept.is_empty() {
         println!("nothing to migrate (config.toml has no plaintext api_key entries)");
     } else {
         println!(
@@ -622,6 +697,14 @@ fn run_auth_migrate(store: &mut ConfigStore, secrets: &Secrets, dry_run: bool) -
                 "config.toml at {} no longer contains api_key entries for migrated providers.",
                 store.path().display()
             );
+        }
+    }
+    if !kept.is_empty() {
+        println!(
+            "kept in config.toml — the runtime reads these keys from config or the environment, never from the secret store:"
+        );
+        for slot in &kept {
+            println!("  - {slot}");
         }
     }
     for w in warnings {
@@ -666,18 +749,18 @@ fn provider_env_set(provider: ProviderKind) -> bool {
 
 fn provider_env_vars(provider: ProviderKind) -> &'static [&'static str] {
     match provider {
-        ProviderKind::Deepseek => &["DEEPSEEK_API_KEY"],
+        ProviderKind::Deepseek => &["CODESMITH_API_KEY", "DEEPSEEK_API_KEY"],
         ProviderKind::Openrouter => &["OPENROUTER_API_KEY"],
         ProviderKind::XiaomiMimo => &["XIAOMI_MIMO_API_KEY", "XIAOMI_API_KEY", "MIMO_API_KEY"],
         ProviderKind::Novita => &["NOVITA_API_KEY"],
-        ProviderKind::NvidiaNim => &["NVIDIA_API_KEY", "NVIDIA_NIM_API_KEY", "DEEPSEEK_API_KEY"],
+        ProviderKind::NvidiaNim => &["NVIDIA_API_KEY", "NVIDIA_NIM_API_KEY", "CODESMITH_API_KEY"],
         ProviderKind::Fireworks => &["FIREWORKS_API_KEY"],
         ProviderKind::Siliconflow => &["SILICONFLOW_API_KEY"],
         ProviderKind::Moonshot => &["MOONSHOT_API_KEY", "KIMI_API_KEY"],
         ProviderKind::Sglang => &["SGLANG_API_KEY"],
         ProviderKind::Vllm => &["VLLM_API_KEY"],
         ProviderKind::Ollama => &["OLLAMA_API_KEY"],
-        ProviderKind::Anthropic => &["ANTHROPIC_API_KEY"],
+        ProviderKind::Anthropic => &["ANTHROPIC_API_KEY", "CLAUDE_API_KEY"],
         ProviderKind::Openai => &["OPENAI_API_KEY"],
         ProviderKind::Atlascloud => &["ATLASCLOUD_API_KEY"],
         ProviderKind::Volcengine => &[
@@ -720,25 +803,56 @@ fn provider_config_set(store: &ConfigStore, provider: ProviderKind) -> bool {
 }
 
 fn provider_keyring_api_key(secrets: &Secrets, provider: ProviderKind) -> Option<String> {
-    secrets
-        .get(provider_slot(provider))
+    try_provider_keyring_api_key(secrets, provider)
         .ok()
         .flatten()
-        .filter(|v| !v.trim().is_empty())
+}
+
+/// The keyring key, with a store failure kept as `Err` instead of reading
+/// as "no key": a locked keyring or an insecurely-permissioned file is not
+/// the same as "nothing stored".
+fn try_provider_keyring_api_key(
+    secrets: &Secrets,
+    provider: ProviderKind,
+) -> Result<Option<String>> {
+    let slot = provider_slot(provider);
+    let key = secrets.get(slot).with_context(|| {
+        format!(
+            "could not read the {slot} key from {}",
+            secrets.backend_name()
+        )
+    })?;
+    Ok(key.filter(|v| !v.trim().is_empty()))
 }
 
 fn provider_keyring_set(secrets: &Secrets, provider: ProviderKind) -> bool {
     provider_keyring_api_key(secrets, provider).is_some()
 }
 
-fn clear_provider_api_key_from_keyring(secrets: &Secrets, provider: ProviderKind) {
-    let _ = secrets.delete(provider_slot(provider));
+/// `Err` when the secret store kept the key (it refuses to touch a file
+/// with insecure permissions, or the OS keyring is locked): a caller must
+/// not report a clean clear while the key is still live in there.
+fn clear_provider_api_key_from_keyring(secrets: &Secrets, provider: ProviderKind) -> Result<()> {
+    let slot = provider_slot(provider);
+    secrets.delete(slot).with_context(|| {
+        format!(
+            "could not delete the {slot} key from {}",
+            secrets.backend_name()
+        )
+    })
 }
 
 fn auth_status_lines(store: &ConfigStore, secrets: &Secrets) -> Vec<String> {
     let provider = store.config.provider;
     let config_key = provider_config_api_key(store, provider);
-    let keyring_key = provider_keyring_api_key(secrets, provider);
+    let (keyring_key, keyring_error) = match try_provider_keyring_api_key(secrets, provider) {
+        Ok(key) => (key, None),
+        Err(err) => (None, Some(err)),
+    };
+    // The runtime never consults the store for a provider whose key comes
+    // from config or the environment: a key sitting there is not a source.
+    let store_consulted = config_reads_secret_store(store, provider);
+    let keyring_key = keyring_key.filter(|_| store_consulted);
     let env_key = provider_env_value(provider);
 
     let active_source = if config_key.is_some() {
@@ -774,7 +888,12 @@ fn auth_status_lines(store: &ConfigStore, secrets: &Secrets) -> Vec<String> {
             store.config.auth_mode.as_deref().unwrap_or("api_key")
         ),
         format!("active source: {active_label}"),
-        "lookup order: config -> secret store -> env".to_string(),
+        if store_consulted {
+            "lookup order: config -> secret store -> env".to_string()
+        } else {
+            "lookup order: config -> env (the runtime does not read the secret store for this provider)"
+                .to_string()
+        },
         format!(
             "config file: {} ({})",
             store.path().display(),
@@ -783,7 +902,14 @@ fn auth_status_lines(store: &ConfigStore, secrets: &Secrets) -> Vec<String> {
         format!(
             "secret store: {} ({})",
             secrets.backend_name(),
-            source_status(keyring_key.as_deref(), "missing")
+            if !store_consulted {
+                "not consulted for this provider".to_string()
+            } else {
+                keyring_error
+                    .as_ref()
+                    .map(|err| format!("error: {err:#}"))
+                    .unwrap_or_else(|| source_status(keyring_key.as_deref(), "missing"))
+            }
         ),
         format!("env var: {env_var_label} ({env_status})"),
     ]
@@ -805,8 +931,20 @@ fn last4_label(value: &str) -> String {
     format!("...{last4}")
 }
 
+/// The secret store only warns through `tracing` when it refuses the
+/// configured backend and falls back to the file store. That event lands in
+/// the file log, which nobody is reading while a key lands in plaintext — the
+/// notice is repeated on stderr, where the user is looking.
+fn report_secret_backend_notice(secrets: &Secrets) {
+    if let Some(notice) = secrets.backend_notice() {
+        eprintln!("warning: {notice}");
+    }
+}
+
 pub(crate) fn run_auth_command(store: &mut ConfigStore, command: AuthCommand) -> Result<()> {
-    run_auth_command_with_secrets(store, command, &Secrets::auto_detect())
+    let secrets = Secrets::auto_detect();
+    report_secret_backend_notice(&secrets);
+    run_auth_command_with_secrets(store, command, &secrets)
 }
 
 fn run_auth_command_with_secrets(
@@ -887,8 +1025,9 @@ fn run_auth_command_with_secrets(
             let provider: ProviderKind = provider.into();
             let slot = provider_slot(provider);
             clear_provider_api_key_from_config(store, provider);
-            clear_provider_api_key_from_keyring(secrets, provider);
+            let keyring = clear_provider_api_key_from_keyring(secrets, provider);
             store.save()?;
+            keyring?;
             println!("cleared API key for {slot} from config and secret store");
             Ok(())
         }
@@ -992,25 +1131,37 @@ pub(crate) fn run_config_command(store: &mut ConfigStore, command: ConfigCommand
 }
 
 pub(crate) fn run_model_command(command: ModelCommand) -> Result<()> {
+    for line in model_command_lines(command) {
+        println!("{line}");
+    }
+    Ok(())
+}
+
+/// The lines a `model` sub-command prints — the listed models, or the
+/// resolution — so a test can read what the command reports.
+fn model_command_lines(command: ModelCommand) -> Vec<String> {
     let registry = ModelRegistry::default();
     match command {
         ModelCommand::List { provider } => {
             let filter = provider.map(ProviderKind::from);
-            for model in registry.list().into_iter().filter(|m| match filter {
-                Some(p) => m.provider == p,
-                None => true,
-            }) {
-                println!("{} ({})", model.id, model.provider.as_str());
-            }
-            Ok(())
+            registry
+                .list()
+                .into_iter()
+                .filter(|model| match filter {
+                    Some(provider) => model.provider == provider,
+                    None => true,
+                })
+                .map(|model| format!("{} ({})", model.id, model.provider.as_str()))
+                .collect()
         }
         ModelCommand::Resolve { model, provider } => {
             let resolved = registry.resolve(model.as_deref(), provider.map(ProviderKind::from));
-            println!("requested: {}", resolved.requested.unwrap_or_default());
-            println!("resolved: {}", resolved.resolved.id);
-            println!("provider: {}", resolved.resolved.provider.as_str());
-            println!("used_fallback: {}", resolved.used_fallback);
-            Ok(())
+            vec![
+                format!("requested: {}", resolved.requested.unwrap_or_default()),
+                format!("resolved: {}", resolved.resolved.id),
+                format!("provider: {}", resolved.resolved.provider.as_str()),
+                format!("used_fallback: {}", resolved.used_fallback),
+            ]
         }
     }
 }
@@ -1084,12 +1235,23 @@ pub(crate) fn run_thread_command(command: ThreadCommand) -> Result<()> {
 }
 
 pub(crate) fn run_sandbox_check(command: String, ask: ApprovalModeArg) -> Result<()> {
+    let decision = sandbox_check_decision(&command, ask)?;
+    println!(
+        "note: decision computed with the built-in default policy (user exec rules not loaded)"
+    );
+    println!("{}", serde_json::to_string_pretty(&decision)?);
+    Ok(())
+}
+
+/// The verdict `sandbox check` reports for `command` under the built-in
+/// default policy.
+fn sandbox_check_decision(command: &str, ask: ApprovalModeArg) -> Result<ExecPolicyDecision> {
     // The same default denied-prefix set the app-server tool channel builds
     // its engine with (`default_denied_exec_prefixes` there) — the old
     // single hardcoded `rm -rf` pattern printed verdicts the real runtime
     // would deny or gate, actively misleading for a diagnostics command.
     // Known limitation: user-configured exec rules are not loaded here;
-    // the note below says so.
+    // the note in `run_sandbox_check` says so.
     let denied_prefixes = [
         "rm -rf /",
         "rm -rf /*",
@@ -1106,19 +1268,14 @@ pub(crate) fn run_sandbox_check(command: String, ask: ApprovalModeArg) -> Result
     .to_vec();
     let engine = ExecPolicyEngine::new(Vec::new(), denied_prefixes);
     let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
-    let decision = engine.check(ExecPolicyContext {
-        command: &command,
+    engine.check(ExecPolicyContext {
+        command,
         cwd: &cwd.display().to_string(),
         tool: Some("exec_shell"),
         path: None,
         ask_for_approval: ask.into(),
         sandbox_mode: Some("workspace-write"),
-    })?;
-    println!(
-        "note: decision computed with the built-in default policy (user exec rules not loaded)"
-    );
-    println!("{}", serde_json::to_string_pretty(&decision)?);
-    Ok(())
+    })
 }
 
 pub(crate) fn run_app_server_command(args: AppServerArgs) -> Result<()> {
@@ -1262,26 +1419,27 @@ mod tests {
     // Regression for #767: `run_cli` prints the full anyhow chain so users
     // see the underlying TOML parser error (line/column, expected token)
     // instead of just the top-level "failed to parse config at <path>"
-    // wrapper. anyhow's bare `Display` impl drops the chain — pin both
-    // pieces here so a future refactor of the printing path doesn't
-    // silently regress.
+    // wrapper. anyhow's bare `Display` impl drops the chain — pin what
+    // `run_cli` prints, not what anyhow iterates.
     #[test]
     fn anyhow_chain_surfaces_toml_parse_cause() {
         use anyhow::Context;
-        let inner = anyhow::anyhow!("TOML parse error at line 1, column 20");
-        let err = Err::<(), _>(inner)
+        let err = Err::<(), _>(anyhow::anyhow!("TOML parse error at line 1, column 20"))
             .context("failed to parse config at C:\\Users\\test\\.codesmith\\config.toml")
             .unwrap_err();
 
-        // What `eprintln!("error: {err}")` prints (top context only).
         assert_eq!(
-            err.to_string(),
-            "failed to parse config at C:\\Users\\test\\.codesmith\\config.toml",
+            format_error_chain(&err),
+            concat!(
+                "error: failed to parse config at C:\\Users\\test\\.codesmith\\config.toml\n",
+                "  caused by: TOML parse error at line 1, column 20\n",
+            )
         );
-
-        // What the `for cause in err.chain().skip(1)` loop iterates over.
-        let causes: Vec<String> = err.chain().skip(1).map(ToString::to_string).collect();
-        assert_eq!(causes, vec!["TOML parse error at line 1, column 20"]);
+        // No cause below the top: no `caused by` line.
+        assert_eq!(
+            format_error_chain(&anyhow::anyhow!("only a top-level message")),
+            "error: only a top-level message\n"
+        );
     }
 
     #[test]
@@ -1826,6 +1984,130 @@ mod tests {
         let _ = std::fs::remove_file(path);
     }
 
+    /// Found in the review: every secret-store delete can fail (the file
+    /// store refuses insecure permissions, the OS keyring is locked) and
+    /// the failure was discarded — `logout` and `auth clear` printed
+    /// success while the keys stayed live in the store.
+    #[test]
+    fn a_failing_secret_store_delete_is_reported() {
+        use codesmith_secrets::{KeyringStore, SecretsError};
+
+        /// A store that cannot be touched at all.
+        struct LockedStore;
+        impl KeyringStore for LockedStore {
+            fn get(&self, _key: &str) -> Result<Option<String>, SecretsError> {
+                Err(SecretsError::Keyring("locked".to_string()))
+            }
+            fn set(&self, _key: &str, _value: &str) -> Result<(), SecretsError> {
+                Err(SecretsError::Keyring("locked".to_string()))
+            }
+            fn delete(&self, _key: &str) -> Result<(), SecretsError> {
+                Err(SecretsError::Keyring("locked".to_string()))
+            }
+            fn backend_name(&self) -> &'static str {
+                "system keyring"
+            }
+        }
+
+        let secrets = Secrets::new(std::sync::Arc::new(LockedStore));
+
+        let mut store = ConfigStore::load(Some(temp_store_path("locked-logout"))).expect("store");
+        let err = run_logout_command_with_secrets(&mut store, &secrets)
+            .expect_err("logout must not report success");
+        assert!(
+            format!("{err:#}").contains("still in the secret store"),
+            "{err:#}"
+        );
+        assert!(
+            store.config.api_key.is_none(),
+            "the config is cleared regardless"
+        );
+
+        let mut store = ConfigStore::load(Some(temp_store_path("locked-clear"))).expect("store");
+        let err = run_auth_command_with_secrets(
+            &mut store,
+            AuthCommand::Clear {
+                provider: ProviderArg::Deepseek,
+            },
+            &secrets,
+        )
+        .expect_err("clear must not report success");
+        assert!(
+            format!("{err:#}").contains("could not delete the deepseek key"),
+            "{err:#}"
+        );
+
+        // `auth status` names the failure instead of reading it as "missing".
+        store.config.provider = ProviderKind::Deepseek;
+        let lines = auth_status_lines(&store, &secrets);
+        assert!(
+            lines.iter().any(|l| l
+                .contains("secret store: system keyring (error: could not read the deepseek key")),
+            "{lines:?}"
+        );
+    }
+
+    /// Found in the review: `auth migrate` moved a vLLM key into the
+    /// secret store and deleted it from config.toml — and the runtime does
+    /// not read the store for vLLM, so from then on the request went out
+    /// with no key at all.
+    #[test]
+    fn auth_migrate_keeps_a_key_the_runtime_would_not_find_in_the_store() {
+        use codesmith_secrets::{InMemoryKeyringStore, KeyringStore};
+
+        let mut store = ConfigStore::load(Some(temp_store_path("migrate-local"))).expect("store");
+        store.config.provider = ProviderKind::Vllm;
+        store
+            .config
+            .providers
+            .for_provider_mut(ProviderKind::Vllm)
+            .api_key = Some("local-gateway-key".to_string());
+        let inner = std::sync::Arc::new(InMemoryKeyringStore::new());
+        let secrets = Secrets::new(inner.clone());
+
+        run_auth_command_with_secrets(
+            &mut store,
+            AuthCommand::Migrate { dry_run: false },
+            &secrets,
+        )
+        .expect("migrate should succeed");
+
+        assert_eq!(
+            store
+                .config
+                .providers
+                .for_provider(ProviderKind::Vllm)
+                .api_key
+                .as_deref(),
+            Some("local-gateway-key"),
+            "the key stays where the runtime reads it"
+        );
+        assert_eq!(
+            inner.get("vllm").unwrap(),
+            None,
+            "nothing moved into the store"
+        );
+
+        // The status block does not name the store as a source for it.
+        store
+            .config
+            .providers
+            .for_provider_mut(ProviderKind::Vllm)
+            .api_key = None;
+        inner.set("vllm", "invisible-to-the-runtime").expect("seed");
+        let lines = auth_status_lines(&store, &secrets);
+        assert!(
+            lines.iter().any(|l| l.contains("active source: missing")),
+            "a key the runtime cannot read is not an active source: {lines:?}"
+        );
+        assert!(
+            lines
+                .iter()
+                .any(|l| l.contains("secret store") && l.contains("not consulted")),
+            "{lines:?}"
+        );
+    }
+
     #[test]
     fn logout_removes_plaintext_provider_keys() {
         let nanos = chrono::Utc::now().timestamp_nanos_opt().unwrap_or_default();
@@ -1837,6 +2119,18 @@ mod tests {
         store.config.api_key = Some("sk-stale".to_string());
         store.config.providers.deepseek.api_key = Some("sk-stale".to_string());
         store.config.providers.fireworks.api_key = Some("fw-stale".to_string());
+        // Found in the review: a custom provider's key is a credential too
+        // — `logout` used to leave it, so `custom_provider = "acme"` kept
+        // authenticating.
+        store
+            .config
+            .providers
+            .custom
+            .push(codesmith_config::CustomProviderToml {
+                id: "acme".to_string(),
+                api_key: Some("sk-acme".to_string()),
+                ..Default::default()
+            });
         store.save().unwrap();
 
         let secrets = no_keyring_secrets();
@@ -1846,8 +2140,55 @@ mod tests {
         assert!(store.config.api_key.is_none());
         assert!(store.config.providers.deepseek.api_key.is_none());
         assert!(store.config.providers.fireworks.api_key.is_none());
+        assert_eq!(
+            store.config.providers.custom[0].api_key, None,
+            "a custom provider's key goes too"
+        );
 
         let _ = std::fs::remove_file(path);
+    }
+
+    /// Found in the review: `/logout` once stripped `api_key` lines from
+    /// config.toml by text, which took the Tavily/Bocha `[search]` key and
+    /// the `[vision_model]` key with it (web search and image analysis
+    /// stopped after the user only signed out of the chat provider) and
+    /// missed a provider key written in dotted form. The clearing is
+    /// structural now; this pins what it must and must not touch.
+    #[test]
+    fn logout_clears_chat_provider_keys_only() {
+        let path = temp_store_path("logout-scope");
+        std::fs::write(
+            &path,
+            concat!(
+                "api_key = \"sk-root\"\n",
+                "providers.openai.api_key = \"sk-openai-dotted\"\n",
+                "[search]\n",
+                "api_key = \"tvly-search\"\n",
+                "[vision_model]\n",
+                "model = \"gpt-4o-mini\"\n",
+                "api_key = \"sk-vision\"\n",
+            ),
+        )
+        .unwrap();
+        let mut store = ConfigStore::load(Some(path.clone())).expect("store should load");
+
+        run_logout_command_with_secrets(&mut store, &no_keyring_secrets())
+            .expect("logout should succeed");
+
+        let after = std::fs::read_to_string(&path).unwrap();
+        assert!(!after.contains("sk-root"), "{after}");
+        assert!(
+            !after.contains("sk-openai-dotted"),
+            "a dotted provider key is cleared too: {after}"
+        );
+        assert!(
+            after.contains("tvly-search"),
+            "the search key is not the chat provider's: {after}"
+        );
+        assert!(
+            after.contains("sk-vision"),
+            "the vision key is not the chat provider's: {after}"
+        );
     }
 
     #[test]
@@ -2268,7 +2609,7 @@ mod tests {
         assert!(
             lines
                 .iter()
-                .any(|l| l.contains("env var: DEEPSEEK_API_KEY (unset)")),
+                .any(|l| l.contains("env var: CODESMITH_API_KEY/DEEPSEEK_API_KEY (unset)")),
             "{lines:?}"
         );
 
@@ -2320,6 +2661,38 @@ mod tests {
         );
 
         let _ = std::fs::remove_file(path);
+    }
+
+    /// Found in the review: three rows of the CLI's env table disagreed
+    /// with the resolver the runtime actually uses
+    /// (`codesmith_secrets::env_for`): `auth status` reported "env unset"
+    /// with `CODESMITH_API_KEY` exported, and "set" for nvidia-nim with
+    /// only `DEEPSEEK_API_KEY`. Every var the CLI reads must be one the
+    /// resolver reads.
+    #[test]
+    fn the_env_table_agrees_with_the_runtime_resolver() {
+        let _guard = codesmith_agent_runtime::test_support::lock_test_env();
+        for provider in PROVIDER_LIST {
+            let vars = provider_env_vars(provider);
+            let _removed: Vec<_> = vars
+                .iter()
+                .map(|&var| codesmith_agent_runtime::test_support::EnvVarGuard::remove(var))
+                .collect();
+            for &var in vars {
+                let value = format!("via-{var}");
+                let _set = codesmith_agent_runtime::test_support::EnvVarGuard::set(var, &value);
+                assert_eq!(
+                    provider_env_value(provider).map(|(name, _)| name),
+                    Some(var),
+                    "{provider:?}: the CLI must read {var}"
+                );
+                assert_eq!(
+                    codesmith_secrets::env_for(provider.as_str()).as_deref(),
+                    Some(value.as_str()),
+                    "{provider:?}: the runtime resolver must read {var}"
+                );
+            }
+        }
     }
 
     #[test]
@@ -2484,22 +2857,52 @@ mod tests {
     }
 
     #[test]
-    fn model_command_lists_and_resolves() {
-        run_model_command(ModelCommand::List { provider: None }).expect("list all");
-        run_model_command(ModelCommand::List {
+    fn model_list_filters_by_provider() {
+        let all = model_command_lines(ModelCommand::List { provider: None });
+        let deepseek = model_command_lines(ModelCommand::List {
             provider: Some(ProviderArg::Deepseek),
-        })
-        .expect("list filtered");
-        run_model_command(ModelCommand::Resolve {
-            model: Some("deepseek-chat".to_string()),
-            provider: None,
-        })
-        .expect("resolve explicit");
-        run_model_command(ModelCommand::Resolve {
-            model: None,
-            provider: Some(ProviderArg::Deepseek),
-        })
-        .expect("resolve fallback");
+        });
+        // Unfiltered: every registry model, as `<id> (<provider>)`.
+        assert_eq!(all.len(), ModelRegistry::default().list().len());
+        assert!(all.iter().all(|line| line.contains(" (")), "{all:?}");
+        // Filtered: that provider's models only — a strict subset.
+        assert_eq!(
+            deepseek,
+            ["deepseek-v4-pro (deepseek)", "deepseek-v4-flash (deepseek)"]
+        );
+        assert!(deepseek.len() < all.len());
+        assert!(deepseek.iter().all(|line| all.contains(line)));
+    }
+
+    #[test]
+    fn model_resolve_reports_the_request_and_whether_it_fell_back() {
+        // A known model resolves to itself, without a fallback.
+        assert_eq!(
+            model_command_lines(ModelCommand::Resolve {
+                model: Some("deepseek-v4-flash".to_string()),
+                provider: None,
+            }),
+            [
+                "requested: deepseek-v4-flash",
+                "resolved: deepseek-v4-flash",
+                "provider: deepseek",
+                "used_fallback: false",
+            ]
+        );
+        // No model named: the provider's own first model, and the line says
+        // it is a fallback.
+        assert_eq!(
+            model_command_lines(ModelCommand::Resolve {
+                model: None,
+                provider: Some(ProviderArg::Openai),
+            }),
+            [
+                "requested: ",
+                "resolved: gpt-5",
+                "provider: openai",
+                "used_fallback: true",
+            ]
+        );
     }
 
     #[test]
@@ -2542,11 +2945,30 @@ mod tests {
     }
 
     #[test]
-    fn sandbox_check_verdicts_cover_benign_and_catastrophic_commands() {
-        run_sandbox_check("echo harmless".to_string(), ApprovalModeArg::OnRequest)
-            .expect("benign command reports a decision");
-        run_sandbox_check("rm -rf /".to_string(), ApprovalModeArg::Never)
-            .expect("catastrophic command reports a denial, not a panic");
+    fn sandbox_check_denies_a_catastrophic_command_by_its_prefix() {
+        // The verdict, not just "a decision": the denied-prefix rule is what
+        // refuses it. Under `Never` every untrusted command is forbidden, so
+        // `allow` alone could not tell this path from the generic one.
+        let decision = sandbox_check_decision("rm -rf /", ApprovalModeArg::Never)
+            .expect("a verdict for a catastrophic command");
+        assert!(!decision.allow);
+        assert_eq!(decision.matched_rule.as_deref(), Some("rm -rf /"));
+        assert!(
+            decision.reason().contains("denied prefix rule"),
+            "{}",
+            decision.reason()
+        );
+    }
+
+    #[test]
+    fn sandbox_check_gates_an_untrusted_command_on_request() {
+        // Nothing trusted matches it and the policy is on-request: allowed,
+        // gated, and no rule to name.
+        let decision = sandbox_check_decision("echo harmless", ApprovalModeArg::OnRequest)
+            .expect("a verdict for a benign command");
+        assert!(decision.allow);
+        assert!(decision.requires_approval);
+        assert_eq!(decision.matched_rule, None);
     }
 
     #[test]

@@ -316,66 +316,20 @@ pub async fn install_with_registry(
         // rename. `extract_into` refuses tarball-supplied
         // `.installed-from`/`.trusted` markers, so this write is the only
         // way the marker can appear — unforgeable by the artifact — and the
-        // rename becomes the single atomic commit point. A marker-write
-        // failure here cleans up the staging dir and never touches the
-        // installed (or previous) version, instead of bricking a freshly
-        // renamed skill that update/uninstall/trust can no longer locate.
+        // rename becomes the single atomic commit point. A failure before it
+        // removes the staging directory and never touches the installed (or
+        // previous) version — see `commit_staged`.
         let marker_body = serde_json::json!({
             "spec": marker_spec,
             "url": source_url,
             "checksum": checksum,
         })
         .to_string();
-        fs::write(staged.staged_path.join(INSTALLED_FROM_MARKER), &marker_body).with_context(
-            || {
-                format!(
-                    "failed to write {} marker for skill {}",
-                    INSTALLED_FROM_MARKER, staged.skill_name
-                )
-            },
-        )?;
-
-        // Move the staged dir into its final location. If `update` is set and the
-        // destination exists, replace it; otherwise reject.
-        let final_path = skills_dir.join(&staged.skill_name);
-        if final_path.exists() {
-            if !update {
-                // Clean up the staging dir before returning the error.
-                let _ = fs::remove_dir_all(&staged.staged_path);
-                return Err(InstallError::AlreadyInstalled(staged.skill_name).into());
-            }
-            // Best-effort backup-then-replace; on failure we restore the original.
-            // Hidden name so discovery never surfaces a leftover `.bak/`.
-            let backup = skills_dir.join(format!(".{}.bak", staged.skill_name));
-            // If a previous failed update left a stale `.bak/`, drop it.
-            if backup.exists() {
-                fs::remove_dir_all(&backup).ok();
-            }
-            fs::rename(&final_path, &backup).with_context(|| {
-                format!(
-                    "failed to backup existing skill at {}",
-                    final_path.display()
-                )
-            })?;
-            if let Err(err) = fs::rename(&staged.staged_path, &final_path) {
-                // Roll back: restore the backup so the user isn't left with an
-                // empty skill directory.
-                fs::rename(&backup, &final_path).ok();
-                return Err(err).context("failed to install staged skill");
-            }
-            fs::remove_dir_all(&backup).ok();
-        } else {
-            if let Some(parent) = final_path.parent() {
-                fs::create_dir_all(parent).with_context(|| {
-                    format!("failed to create skills directory {}", parent.display())
-                })?;
-            }
-            fs::rename(&staged.staged_path, &final_path)
-                .context("failed to install staged skill")?;
-        }
+        let name = staged.skill_name.clone();
+        let final_path = commit_staged(&staged, &skills_dir, update, &marker_body)?;
 
         Ok(InstallOutcome::Installed(InstalledSkill {
-            name: staged.skill_name,
+            name,
             path: final_path,
             source_checksum: checksum,
         }))
@@ -384,6 +338,24 @@ pub async fn install_with_registry(
     .context("skill install task failed")??;
 
     Ok(outcome)
+}
+
+/// The provenance marker of an installed skill — `.installed-from` next
+/// to its `SKILL.md`. A skill without one was not installed here, and
+/// `update`, `uninstall` and `trust` all refuse it.
+fn read_install_marker(name: &str, skills_dir: &Path) -> Result<InstalledFromMarker> {
+    let target = skill_target_path(name, skills_dir)?;
+    if target.exists() {
+        ensure_target_within_skills_dir(&target, skills_dir)?;
+    }
+    let marker_path = target.join(INSTALLED_FROM_MARKER);
+    if !marker_path.exists() {
+        return Err(InstallError::NotInstalledHere(name.to_string()).into());
+    }
+    let marker_body = fs::read_to_string(&marker_path)
+        .with_context(|| format!("failed to read {}", marker_path.display()))?;
+    serde_json::from_str(&marker_body)
+        .with_context(|| format!("malformed {INSTALLED_FROM_MARKER} for {name}"))
 }
 
 /// Re-fetch a previously installed skill and replace it on disk if the
@@ -404,6 +376,86 @@ pub async fn update(
     update_with_registry(name, skills_dir, max_size, network, DEFAULT_REGISTRY_URL).await
 }
 
+/// Put a staged tree in its final place: the provenance marker first, then
+/// one rename as the single commit point. Every failure before that point
+/// removes the staging directory — hidden, it was never pruned, and each
+/// retry left another — and leaves the installed (or previous) version
+/// untouched.
+fn commit_staged(
+    staged: &StagedSkill,
+    skills_dir: &Path,
+    update: bool,
+    marker_body: &str,
+) -> Result<PathBuf> {
+    let discard_staging = |staged: &StagedSkill| {
+        let _ = fs::remove_dir_all(&staged.staged_path);
+    };
+    if let Err(err) = fs::write(staged.staged_path.join(INSTALLED_FROM_MARKER), marker_body) {
+        discard_staging(staged);
+        return Err(err).with_context(|| {
+            format!(
+                "failed to write {INSTALLED_FROM_MARKER} marker for skill {}",
+                staged.skill_name
+            )
+        });
+    }
+
+    // If `update` is set and the destination exists, replace it; otherwise
+    // reject.
+    let final_path = skills_dir.join(&staged.skill_name);
+    if final_path.exists() {
+        if !update {
+            discard_staging(staged);
+            return Err(InstallError::AlreadyInstalled(staged.skill_name.clone()).into());
+        }
+        // Only a directory this install put here is replaced. The staged tree
+        // is named after the tarball's frontmatter, so an upstream rename
+        // onto a bundled or user-authored skill's name must not win.
+        if !final_path.join(INSTALLED_FROM_MARKER).is_file() {
+            discard_staging(staged);
+            return Err(InstallError::NotInstalledHere(staged.skill_name.clone()).into());
+        }
+        // Best-effort backup-then-replace; on failure we restore the original.
+        // Hidden name so discovery never surfaces a leftover `.bak/`.
+        let backup = skills_dir.join(format!(".{}.bak", staged.skill_name));
+        // If a previous failed update left a stale `.bak/`, drop it.
+        if backup.exists() {
+            fs::remove_dir_all(&backup).ok();
+        }
+        if let Err(err) = fs::rename(&final_path, &backup) {
+            discard_staging(staged);
+            return Err(err).with_context(|| {
+                format!(
+                    "failed to backup existing skill at {}",
+                    final_path.display()
+                )
+            });
+        }
+        if let Err(err) = fs::rename(&staged.staged_path, &final_path) {
+            // Roll back: restore the backup so the user isn't left with an
+            // empty skill directory.
+            fs::rename(&backup, &final_path).ok();
+            discard_staging(staged);
+            return Err(err).context("failed to install staged skill");
+        }
+        fs::remove_dir_all(&backup).ok();
+    } else {
+        if let Some(parent) = final_path.parent()
+            && let Err(err) = fs::create_dir_all(parent)
+        {
+            discard_staging(staged);
+            return Err(err).with_context(|| {
+                format!("failed to create skills directory {}", parent.display())
+            });
+        }
+        if let Err(err) = fs::rename(&staged.staged_path, &final_path) {
+            discard_staging(staged);
+            return Err(err).context("failed to install staged skill");
+        }
+    }
+    Ok(final_path)
+}
+
 /// Same as [`update`] but lets the caller override the registry URL.
 pub async fn update_with_registry(
     name: &str,
@@ -412,18 +464,12 @@ pub async fn update_with_registry(
     network: &NetworkPolicy,
     registry_url: &str,
 ) -> Result<UpdateResult> {
-    let target = skill_target_path(name, skills_dir)?;
-    if target.exists() {
-        ensure_target_within_skills_dir(&target, skills_dir)?;
-    }
-    let marker_path = target.join(INSTALLED_FROM_MARKER);
-    if !marker_path.exists() {
-        return Err(InstallError::NotInstalledHere(name.to_string()).into());
-    }
-    let marker_body = fs::read_to_string(&marker_path)
-        .with_context(|| format!("failed to read {}", marker_path.display()))?;
-    let marker: InstalledFromMarker = serde_json::from_str(&marker_body)
-        .with_context(|| format!("malformed {INSTALLED_FROM_MARKER} for {name}"))?;
+    // Two file reads: on the blocking pool, like the install that follows.
+    let marker = {
+        let name = name.to_string();
+        let skills_dir = skills_dir.to_path_buf();
+        tokio::task::spawn_blocking(move || read_install_marker(&name, &skills_dir)).await??
+    };
 
     // Re-resolve the URL, taking the existing checksum as a short-circuit hint:
     // we still hit the network so the user gets a useful "no upstream change"
@@ -513,6 +559,14 @@ enum GatedGet {
     NeedsApproval(String),
 }
 
+/// Whether a status is a redirect [`policy_gated_get`] must follow. `304
+/// Not Modified` sits in the 3xx range but is an answer, not a hop: treated
+/// as one, every unchanged skill of an ETag-capable host came back a failed
+/// sync ("redirect without a Location").
+fn is_redirect_hop(status: reqwest::StatusCode) -> bool {
+    status.is_redirection() && status != reqwest::StatusCode::NOT_MODIFIED
+}
+
 /// Maximum redirect hops followed by [`policy_gated_get`].
 const MAX_REDIRECT_HOPS: usize = 5;
 
@@ -527,8 +581,13 @@ async fn policy_gated_get(
     network: &NetworkPolicy,
     etag: Option<&str>,
 ) -> Result<GatedGet> {
+    // Bounded like its twins in `fetch_url.rs` / `web_run.rs`: a host that
+    // accepts and then stalls must not hold the command forever. Generous,
+    // because archive hosts take a while to prepare large tarballs.
     let client = reqwest::Client::builder()
         .redirect(reqwest::redirect::Policy::none())
+        .connect_timeout(std::time::Duration::from_secs(30))
+        .timeout(std::time::Duration::from_secs(300))
         .build()
         .context("failed to build HTTP client")?;
     let mut current = url.to_string();
@@ -549,7 +608,7 @@ async fn policy_gated_get(
             .send()
             .await
             .with_context(|| format!("failed to GET {current}"))?;
-        if resp.status().is_redirection() {
+        if is_redirect_hop(resp.status()) {
             let Some(location) = resp
                 .headers()
                 .get(reqwest::header::LOCATION)
@@ -581,14 +640,15 @@ pub async fn fetch_registry(
     network: &NetworkPolicy,
     registry_url: &str,
 ) -> Result<RegistryFetchResult> {
-    let host = match host_from_url(registry_url) {
-        Some(host) => host,
-        None => bail!("invalid registry url: {registry_url}"),
-    };
+    if host_from_url(registry_url).is_none() {
+        bail!("invalid registry url: {registry_url}");
+    }
     let resp = match policy_gated_get(registry_url, network, None).await? {
         GatedGet::Response(resp) => resp,
-        GatedGet::Denied(_) => return Ok(RegistryFetchResult::Denied(host)),
-        GatedGet::NeedsApproval(_) => return Ok(RegistryFetchResult::NeedsApproval(host)),
+        // The host that was gated is the one the caller must act on: a
+        // redirect hop, not the registry's own (already allowed) host.
+        GatedGet::Denied(hop) => return Ok(RegistryFetchResult::Denied(hop)),
+        GatedGet::NeedsApproval(hop) => return Ok(RegistryFetchResult::NeedsApproval(hop)),
     }
     .error_for_status()
     .with_context(|| format!("registry {registry_url} returned an error status"))?;
@@ -754,14 +814,21 @@ async fn sync_one_skill(
         // Perform a HEAD request (or conditional GET) for freshness. We use a
         // simple GET with If-None-Match when we have an ETag, falling back to
         // an unconditional GET for servers that don't support ETags.
-        let existing_meta: Option<CacheMeta> = meta_path
-            .exists()
-            .then(|| {
+        // Once per registry entry, a file read: on the blocking pool.
+        let existing_meta: Option<CacheMeta> = {
+            let meta_path = meta_path.clone();
+            tokio::task::spawn_blocking(move || {
+                if !meta_path.exists() {
+                    return None;
+                }
                 fs::read_to_string(&meta_path)
                     .ok()
                     .and_then(|s| serde_json::from_str(&s).ok())
             })
-            .flatten();
+            .await
+            .ok()
+            .flatten()
+        };
 
         // Conditional GET with manual redirect handling: every hop is
         // re-checked against the network policy.
@@ -1259,15 +1326,17 @@ fn scan_tarball(bytes: &[u8], max_size: u64) -> Result<TarballScan> {
             return Err(InstallError::PathTraversal(path_str).into());
         }
 
-        // Track total size against `max_size` (uncompressed). We honor `header
-        // .size` rather than streaming-read every file; tar archives are
-        // self-describing so this is reliable for non-malicious inputs and
-        // catches the gzip-bomb case.
-        if let Ok(size) = header.size() {
-            total_size = total_size.saturating_add(size);
-            if total_size > max_size {
-                return Err(InstallError::OversizedTarball { limit: max_size }.into());
-            }
+        // Track total size against `max_size` (uncompressed). We honor the
+        // entry's declared size rather than streaming-read every file: tar
+        // archives are self-describing, which catches the gzip-bomb case.
+        // The entry's size, not the raw header field: a PAX `size` record
+        // overrides it, and the header alone let a tiny field account for a
+        // many-MiB payload. (`Entry::size` is the PAX-aware value and
+        // cannot fail.)
+        let size = entry.size();
+        total_size = total_size.saturating_add(size);
+        if total_size > max_size {
+            return Err(InstallError::OversizedTarball { limit: max_size }.into());
         }
 
         // Detect prefix from the first entry. GitHub archives wrap everything
@@ -1304,10 +1373,16 @@ fn scan_tarball(bytes: &[u8], max_size: u64) -> Result<TarballScan> {
         if entry_type.is_file() {
             let stripped = strip_prefix(&path_str, prefix.as_deref().unwrap_or(""));
             if let Some(candidate) = skill_md_candidate(&stripped) {
+                // Bounded as well as accounted: never buffer more than the
+                // cap, whatever a header says.
                 let mut buf = Vec::new();
-                entry
+                (&mut entry)
+                    .take(max_size.saturating_add(1))
                     .read_to_end(&mut buf)
                     .context("failed to read SKILL.md from archive")?;
+                if buf.len() as u64 > max_size {
+                    return Err(InstallError::OversizedTarball { limit: max_size }.into());
+                }
                 // Prefer the most explicit match: repo-root SKILL.md first,
                 // then known skill-directory layouts, then a single nested
                 // `<name>/SKILL.md` repository.
@@ -1473,7 +1548,17 @@ fn extract_into(scan: &TarballScan, bytes: &[u8], dest: &Path, max_size: u64) ->
             continue;
         }
 
-        let target = dest.join(stripped_path);
+        // Discovery looks for exactly `SKILL.md`: a repo naming its file
+        // `skill.md` would install invisibly on a case-sensitive disk.
+        let target = if stripped_path
+            .file_name()
+            .is_some_and(|name| name.to_string_lossy().eq_ignore_ascii_case("SKILL.md"))
+        {
+            dest.join(stripped_path.parent().unwrap_or_else(|| Path::new("")))
+                .join("SKILL.md")
+        } else {
+            dest.join(stripped_path)
+        };
         // Final paranoia check: ensure the resolved target stays under dest.
         // We can't canonicalize (target doesn't exist yet), so we walk
         // components one more time after composing.
@@ -1496,7 +1581,10 @@ fn extract_into(scan: &TarballScan, bytes: &[u8], dest: &Path, max_size: u64) ->
             // Read into a buffer so we can enforce `max_size`. Files inside
             // a SKILL bundle are small; copying through a buffer is fine.
             let mut buf = Vec::new();
-            entry
+            // Bounded: the cap is enforced on the bytes read, not only once
+            // the whole entry is in memory.
+            (&mut entry)
+                .take(max_size.saturating_add(1))
                 .read_to_end(&mut buf)
                 .with_context(|| format!("failed to read {}", path.display()))?;
             total_size = total_size.saturating_add(buf.len() as u64);
@@ -1620,7 +1708,10 @@ fn parse_frontmatter_name(bytes: &[u8]) -> Result<String> {
         }
         if let Some((key, value)) = line.split_once(':') {
             let key = key.trim().to_ascii_lowercase();
-            let value = value.trim().to_string();
+            // Discovery strips one pair of quotes around the value; the
+            // install directory must be the name discovery reports, or
+            // uninstall/update/trust cannot find it by that name.
+            let value = super::strip_yaml_quotes(value).to_string();
             match key.as_str() {
                 "name" if !value.is_empty() => name = Some(value),
                 "description" if !value.is_empty() => has_description = true,
@@ -1829,9 +1920,196 @@ mod tests {
             "evil\\name",
             "two words",
         ] {
-            assert!(uninstall(bad, &skills_dir).is_err());
-            assert!(trust(bad, &skills_dir).is_err());
+            // The validator's own message: every target is missing here,
+            // so a "not installed" refusal means the name reached the join.
+            let err = uninstall(bad, &skills_dir).unwrap_err();
+            assert!(
+                err.to_string().contains("path-safe"),
+                "uninstall({bad:?}): {err:#}"
+            );
+            let err = trust(bad, &skills_dir).unwrap_err();
+            assert!(
+                err.to_string().contains("path-safe"),
+                "trust({bad:?}): {err:#}"
+            );
         }
+    }
+
+    /// A raw 512-byte tar header block for `name` — hand-built so the
+    /// declared size can disagree with a PAX record, which no
+    /// `tar::Builder` would produce.
+    fn raw_tar_header(name: &str, size: u64, typeflag: u8) -> [u8; 512] {
+        let mut header = [0u8; 512];
+        header[..name.len()].copy_from_slice(name.as_bytes());
+        header[100..108].copy_from_slice(b"0000644\0");
+        header[108..116].copy_from_slice(b"0000000\0");
+        header[116..124].copy_from_slice(b"0000000\0");
+        header[124..136].copy_from_slice(format!("{size:011o}\0").as_bytes());
+        header[136..148].copy_from_slice(b"00000000000\0");
+        header[148..156].copy_from_slice(b"        ");
+        header[156] = typeflag;
+        header[257..263].copy_from_slice(b"ustar\0");
+        header[263..265].copy_from_slice(b"00");
+        let sum: u32 = header.iter().map(|byte| u32::from(*byte)).sum();
+        header[148..156].copy_from_slice(format!("{sum:06o}\0 ").as_bytes());
+        header
+    }
+
+    /// A PAX `size` record overrides the header's size field. Accounting the
+    /// raw field let a tiny one cover a multi-MiB payload that was then
+    /// buffered whole; the cap holds on the entry's real size.
+    #[test]
+    fn pax_size_record_cannot_bypass_the_size_cap() {
+        const PAYLOAD: usize = 4 * 1024 * 1024;
+        let record = "16 size=4194304\n";
+        let mut tar = Vec::new();
+        tar.extend_from_slice(&raw_tar_header(
+            "PaxHeaders/SKILL.md",
+            record.len() as u64,
+            b'x',
+        ));
+        tar.extend_from_slice(record.as_bytes());
+        tar.resize(tar.len() + (512 - tar.len() % 512) % 512, 0);
+        tar.extend_from_slice(&raw_tar_header("SKILL.md", 10, b'0'));
+        tar.resize(tar.len() + PAYLOAD, 0);
+        tar.extend_from_slice(&[0u8; 1024]);
+        let mut encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+        std::io::Write::write_all(&mut encoder, &tar).expect("gzip");
+        let bytes = encoder.finish().expect("finish gz");
+        assert!(
+            bytes.len() < 64 * 1024,
+            "the bomb compresses small: {}",
+            bytes.len()
+        );
+
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let err = match stage_tarball(&bytes, tmp.path(), 64 * 1024) {
+            Err(err) => err,
+            Ok(_) => panic!("a payload over the cap must be refused"),
+        };
+        assert!(
+            matches!(
+                err.downcast_ref::<InstallError>(),
+                Some(InstallError::OversizedTarball { limit }) if *limit == 64 * 1024
+            ),
+            "{err:#}"
+        );
+    }
+
+    #[test]
+    fn not_modified_is_an_answer_not_a_redirect_hop() {
+        assert!(!is_redirect_hop(reqwest::StatusCode::NOT_MODIFIED));
+        assert!(is_redirect_hop(reqwest::StatusCode::FOUND));
+        assert!(is_redirect_hop(reqwest::StatusCode::TEMPORARY_REDIRECT));
+        assert!(!is_redirect_hop(reqwest::StatusCode::OK));
+    }
+
+    /// A gzipped tarball holding one `file` whose frontmatter names `name`.
+    fn gz_tarball(file: &str, name: &str) -> Vec<u8> {
+        let skill_md = format!("---\nname: {name}\ndescription: d\n---\nbody\n");
+        let mut encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+        let mut builder = tar::Builder::new(&mut encoder);
+        let mut header = tar::Header::new_gnu();
+        header.set_size(skill_md.len() as u64);
+        header.set_mode(0o644);
+        header.set_cksum();
+        builder
+            .append_data(&mut header, file, std::io::Cursor::new(skill_md))
+            .expect("append SKILL.md");
+        builder.into_inner().expect("finalize tar");
+        encoder.finish().expect("finalize gz")
+    }
+
+    /// A tarball naming its file `skill.md` installs as `SKILL.md`: discovery
+    /// looks the exact name up, so the original casing was invisible on a
+    /// case-sensitive filesystem.
+    #[test]
+    fn lowercase_skill_md_is_extracted_as_skill_md() {
+        let bytes = gz_tarball("skill.md", "lower");
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let staged = stage_tarball(&bytes, tmp.path(), 1024 * 1024).expect("stage");
+        let names: Vec<String> = std::fs::read_dir(&staged.staged_path)
+            .expect("read staged dir")
+            .map(|entry| {
+                entry
+                    .expect("entry")
+                    .file_name()
+                    .to_string_lossy()
+                    .into_owned()
+            })
+            .collect();
+        assert!(names.iter().any(|name| name == "SKILL.md"), "{names:?}");
+        assert!(names.iter().all(|name| name != "skill.md"), "{names:?}");
+    }
+
+    /// `name: "quoted"` is legal YAML: the skill installs under `quoted`,
+    /// the name discovery reports — not a directory with the quotes.
+    #[test]
+    fn quoted_frontmatter_name_installs_unquoted() {
+        assert_eq!(
+            parse_frontmatter_name(b"---\nname: \"quoted\"\ndescription: d\n---\n").unwrap(),
+            "quoted"
+        );
+        assert_eq!(
+            parse_frontmatter_name(b"---\nname: 'single'\ndescription: d\n---\n").unwrap(),
+            "single"
+        );
+    }
+
+    /// A marker write that fails (a full disk, a read-only tree) removes
+    /// the staging directory: hidden, it was never pruned, and each retry
+    /// left another.
+    #[test]
+    fn failed_marker_write_removes_the_staging_directory() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let staged_path = tmp.path().join(".staged");
+        // A directory where the marker must be written: the write fails.
+        std::fs::create_dir_all(staged_path.join(INSTALLED_FROM_MARKER))
+            .expect("marker-shaped directory");
+        let staged = StagedSkill {
+            skill_name: "s".to_string(),
+            staged_path: staged_path.clone(),
+        };
+        assert!(commit_staged(&staged, tmp.path(), false, "{}").is_err());
+        assert!(!staged_path.exists(), "the staging directory stayed behind");
+    }
+
+    /// An update installs under the tarball's frontmatter name. When that
+    /// names a directory this install did not put here — a bundled or a
+    /// user-authored skill — it is never replaced.
+    #[test]
+    fn update_never_replaces_a_skill_it_did_not_install() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let skills_dir = tmp.path();
+        let victim = skills_dir.join("victim");
+        std::fs::create_dir_all(&victim).expect("victim dir");
+        std::fs::write(victim.join("SKILL.md"), b"user-authored").expect("victim file");
+
+        let bytes = gz_tarball("SKILL.md", "victim");
+        let staged = stage_tarball(&bytes, skills_dir, 1024 * 1024).expect("stage");
+        let err = commit_staged(&staged, skills_dir, true, "{}")
+            .expect_err("a directory without our marker is not replaced");
+        assert!(
+            matches!(
+                err.downcast_ref::<InstallError>(),
+                Some(InstallError::NotInstalledHere(name)) if name == "victim"
+            ),
+            "{err:#}"
+        );
+        assert_eq!(
+            std::fs::read(victim.join("SKILL.md")).unwrap(),
+            b"user-authored"
+        );
+        assert!(
+            !staged.staged_path.exists(),
+            "the staging directory is removed too"
+        );
+
+        // A directory carrying our marker is replaced.
+        std::fs::write(victim.join(INSTALLED_FROM_MARKER), "{}").expect("marker");
+        let staged = stage_tarball(&bytes, skills_dir, 1024 * 1024).expect("stage again");
+        commit_staged(&staged, skills_dir, true, "{}").expect("ours is replaced");
+        assert!(victim.join(INSTALLED_FROM_MARKER).is_file());
     }
 
     #[test]

@@ -176,9 +176,10 @@ pub struct EngineConfig {
     /// `SubAgentRuntime::max_spawn_depth`. Override via
     /// `[runtime] max_spawn_depth = N` in `~/.codesmith/config.toml`.
     pub max_spawn_depth: u32,
-    /// Per-domain network policy decider (#135). Shared across the session so
-    /// session-scoped approvals (`/network allow <host>`) persist for the
-    /// remainder of the run.
+    /// Per-domain network policy decider (#135). Built once from the config
+    /// loaded at engine start and shared across the session; a running
+    /// session keeps that snapshot, so `/network allow <host>` — which
+    /// rewrites config.toml — applies at the next session start.
     pub network_policy: Option<NetworkPolicyDecider>,
     /// Whether to take side-git workspace snapshots before/after each turn.
     pub snapshots_enabled: bool,

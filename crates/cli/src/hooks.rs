@@ -393,6 +393,7 @@ impl HookExecutor {
                     target: "hooks",
                     hook = label,
                     event = "message_submit",
+                    continue_on_error = hook.continue_on_error,
                     exit_code = ?result.exit_code,
                     duration_ms = result.duration.as_millis() as u64,
                     error = result.error.as_deref().unwrap_or(""),
@@ -539,7 +540,9 @@ impl HookExecutor {
                     hook = result.name.as_deref().unwrap_or("(unnamed)"),
                     event = "shell_env",
                     exit_code = ?result.exit_code,
+                    duration_ms = result.duration.as_millis() as u64,
                     error = result.error.as_deref().unwrap_or(""),
+                    stderr_head = %result.stderr.lines().next().unwrap_or(""),
                     "shell_env hook failed; contributing no env vars"
                 );
                 continue;
@@ -607,16 +610,17 @@ impl HookExecutor {
                 self.execute_sync(hook, &env_vars)
             };
 
-            // Log failures via tracing so operators tailing
-            // `deepseek` with `RUST_LOG=warn` can see hook errors
-            // without instrumenting each call site. Successful runs
-            // log nothing (would be too noisy on per-tool events).
+            // Log failures so a hook that fails on every run stays
+            // diagnosable: one structured event, which the file log records
+            // (`logging::file_log`). Successful runs log nothing (too noisy
+            // on per-tool events).
             if !result.success {
                 let label = result.name.as_deref().unwrap_or("(unnamed)");
                 tracing::warn!(
                     target: "hooks",
                     hook = label,
                     event = event.as_str(),
+                    continue_on_error = hook.continue_on_error,
                     exit_code = ?result.exit_code,
                     duration_ms = result.duration.as_millis() as u64,
                     error = result.error.as_deref().unwrap_or(""),
@@ -844,7 +848,7 @@ impl HookExecutor {
                 // not fail silently.
                 Err(err) => {
                     tracing::warn!(
-                        target: "codesmith::hooks",
+                        target: "hooks",
                         "background hook '{cmd}' failed to spawn: {err}"
                     );
                     return;
@@ -866,7 +870,7 @@ impl HookExecutor {
                     // a trace — a hook dying this way must stay diagnosable.
                     Err(err) => {
                         tracing::warn!(
-                            target: "codesmith::hooks",
+                            target: "hooks",
                             "background hook '{cmd}' wait failed: {err}"
                         );
                         kill_hook_child(&mut child);
@@ -2049,5 +2053,89 @@ cat > '{capture_arg}'
         assert_eq!(payload["total_tokens"], 1234);
         assert_eq!(payload["duration_secs"], 14.5);
         assert_eq!(payload["stop_hook_active"], false);
+    }
+
+    /// The `WARN`+ `tracing` events `run` emits, as text. A scoped
+    /// subscriber (`with_default`): no global one is replaced. Compiled only
+    /// where its one caller is, so a Windows build sees no dead helper.
+    #[cfg(not(windows))]
+    fn captured_warnings(run: impl FnOnce() -> Vec<HookResult>) -> (Vec<HookResult>, String) {
+        #[derive(Clone, Default)]
+        struct Buffer(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+
+        impl std::io::Write for Buffer {
+            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                self.0
+                    .lock()
+                    .expect("warning buffer")
+                    .extend_from_slice(buf);
+                Ok(buf.len())
+            }
+
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+
+        impl tracing_subscriber::fmt::MakeWriter<'_> for Buffer {
+            type Writer = Self;
+
+            fn make_writer(&self) -> Self::Writer {
+                self.clone()
+            }
+        }
+
+        let buffer = Buffer::default();
+        let subscriber = tracing_subscriber::fmt()
+            .with_ansi(false)
+            .with_max_level(tracing::Level::WARN)
+            .with_writer(buffer.clone())
+            .finish();
+        let results = tracing::subscriber::with_default(subscriber, run);
+        let bytes = buffer.0.lock().expect("warning buffer").clone();
+        (results, String::from_utf8_lossy(&bytes).into_owned())
+    }
+
+    /// A failed hook is reported exactly once — the structured event the
+    /// file log records — and that event carries every fact `docs/HOOKS.md`
+    /// promises: event, name, exit code, duration, error, the first line of
+    /// stderr, and whether later hooks still run. With the verbose stderr
+    /// twin gone, this event is the only report: a hook failing on every run
+    /// goes silent again the day it stops landing.
+    #[cfg(not(windows))]
+    #[test]
+    fn a_failed_hook_is_reported_once_as_a_structured_event() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let command = write_hook_script(&dir, "fail.sh", "echo 'boom' >&2; exit 3");
+        let config = HooksConfig {
+            enabled: true,
+            hooks: vec![Hook::new(HookEvent::ToolCallBefore, &command).with_name("lint")],
+            working_dir: Some(dir.path().to_path_buf()),
+            ..HooksConfig::default()
+        };
+        let executor = HookExecutor::new(config, dir.path().to_path_buf());
+
+        let (results, reported) = captured_warnings(|| {
+            executor.execute(HookEvent::ToolCallBefore, &submit_context(&dir))
+        });
+
+        assert_eq!(results.len(), 1, "the failed hook is still in the results");
+        assert!(!results[0].success);
+        assert_eq!(
+            reported.lines().count(),
+            1,
+            "one report, not two: {reported}"
+        );
+        for fact in [
+            "WARN hooks: hook failed",
+            "hook=\"lint\"",
+            "event=\"tool_call_before\"",
+            "continue_on_error=true",
+            "exit_code=Some(3)",
+            "duration_ms=",
+            "stderr_head=boom",
+        ] {
+            assert!(reported.contains(fact), "missing {fact:?}: {reported}");
+        }
     }
 }

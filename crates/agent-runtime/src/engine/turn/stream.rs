@@ -91,6 +91,18 @@
 //!   does not carry. A speculatively-started call whose per-input *validation*
 //!   rejects the args remains wasted work, not a correctness bug: the rejected
 //!   result is discarded at execute time.
+//! - **the extension chain is not consulted at spawn time** — the gate above
+//!   (static capabilities plus the dispatcher's per-input approval and
+//!   interactive answers) is everything that runs before the `tokio::spawn`.
+//!   The around-tool chain and the `ToolCall` hook first see the call in the
+//!   batch loop, at execute time, so a read-only call an extension would veto,
+//!   `Ask` about, or `Block` has already run once for real. When the outcome
+//!   is a denial, the tool loop discards that speculative result and feeds
+//!   back the denial instead — the model never sees the output, but the call
+//!   itself happened. Accepted as-is by founder decision: the alternative,
+//!   spawning only after the chain answers, is an extra round trip on every
+//!   read-only call. The dispatch-side tests carry the same note
+//!   (`around_veto_denies_without_execution` in `host_executor.rs`).
 //! - **cancel-token short-circuit** — by design (N/A): production's
 //!   `early_tool_start_safe` doesn't check cancel at spawn time either; a
 //!   cancelled turn still spawns speculative tasks for tool blocks that close
@@ -226,8 +238,9 @@ enum BlockBuild {
 /// NOTE (CORE parity): once any fragment was buffered, an unparseable
 /// buffer yields `Value::Null` — the `start_input` / empty-object
 /// fallbacks do NOT apply (the partial-tool-input test relies on this
-/// shape). `Null` input is non-executable; the turn loop routes it to
-/// feedback rather than executing a zero-arg call.
+/// shape). A `Null` input is executed the legacy way (the tool runs with
+/// no fields) unless the turn was output-limit truncated — then the
+/// truncation gate refuses it before dispatch (P0-2).
 /// Extracted so both [`finalize_blocks`] (at stream end) and the early-start
 /// spawn (at `ContentBlockStop`, mid-stream) finalize identically.
 fn finalize_tool_input(input_buf: &str, start_input: &serde_json::Value) -> serde_json::Value {
@@ -2454,6 +2467,11 @@ mod tests {
         handler: std::sync::Arc<dyn Handler>,
     ) -> std::sync::Arc<ExtensionRunner> {
         let runner = ExtensionRunner::new();
+        // A private policy sink: `bind_core` flushes the runner's (empty)
+        // policy set into its sink, and the default sink is the process
+        // store — a concurrent policy test's publish→assert window must not
+        // be wiped by this flush.
+        runner.bind_policy_store(codesmith_agent::policy::PolicyStore::new());
         runner.load(&RetryPlanExt { handler }).await.unwrap();
         runner.bind_core(std::sync::Arc::new(HostExtensionContext::new(
             std::path::PathBuf::from("/tmp/codesmith-test"),

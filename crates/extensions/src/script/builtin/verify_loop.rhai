@@ -1,9 +1,19 @@
-// Opt-in builtin loop — write-time verification (omp-style
-// diagnostics-on-write as a loop shape). Ported from a comparative study
-// of popular coding agents: after any batch that edited
-// files (edit_file / write_file / apply_patch), the loop immediately
-// runs the workspace `diagnostics` tool so millisecond-level feedback
-// rides the same turn instead of waiting for the next model round.
+// Opt-in builtin loop — the diagnostics-on-write loop shape (omp's
+// diagnosticsOnWrite), as a plain llm → tools cycle. The write-time
+// feedback is the host's LSP flush, the same seam the builtin loop rides:
+// `run_tools` collects diagnostics after a successful edit_file /
+// write_file, and the next `llm_request()` flushes them into the
+// transcript ahead of its request, so the model reads them on the round
+// right after the edit.
+// The script authors no `diagnostics` call of its own: a script-authored
+// `run_tools` call has no `tool_use` before it, so its result is an orphan
+// the wire sanitizer drops (the first version polled `diagnostics` after
+// every edit batch — the model never saw it, and the identical call was
+// blocked by the loop guard from the third batch).
+// Not covered, as under the builtin loop: LSP disabled (nothing is
+// collected), apply_patch edits (the executor's flush probes edit_file /
+// write_file only), and edits made by spawn_child children (a child turn
+// carries no LSP probe).
 // Enable (all three keys): [mods] builtin = ["verify-loop"],
 // turn_executor = "rhai", [rhai_loop] mod = "verify-loop".
 
@@ -23,29 +33,9 @@ fn main() {
         if round.tool_uses.len() == 0 {
             return;
         }
-        const EDIT_TOOLS = ["edit_file", "write_file", "apply_patch"];
-        let edited = false;
-        for c in round.tool_uses {
-            if EDIT_TOOLS.contains(c.name) {
-                edited = true;
-            }
-        }
         let out = run_tools(round.tool_uses);
         if out.halt != () {
             return;
-        }
-        if edited {
-            // Write-time feedback: one diagnostics batch right after the
-            // edit batch, before the next model round.
-            let verify_call = #{
-                id: "verify-after-edit",
-                name: "diagnostics",
-                input: #{},
-            };
-            let verify = run_tools([verify_call]);
-            if verify.halt != () {
-                return;
-            }
         }
         step += 1;
     }

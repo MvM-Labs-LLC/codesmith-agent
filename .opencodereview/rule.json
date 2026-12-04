@@ -1,0 +1,26 @@
+{
+  "include": [
+    "**/tests.rs",
+    "**/tests/**/*.rs",
+    "**/*_tests.rs",
+    "**/test_support.rs",
+    "**/test_support/**/*.rs",
+    "**/*.{test,spec}.{js,jsx,ts,tsx,mjs,cjs,mts,cts}",
+    "**/test/**/*.{js,jsx,ts,tsx,mjs,cjs,mts,cts}",
+    "**/test_*.py",
+    "**/test-*.py",
+    "**/conftest.py"
+  ],
+  "rules": [
+    { "path": "**/tests.rs", "rule": ".opencodereview/rules-tests.md" },
+    { "path": "**/tests/**/*.rs", "rule": ".opencodereview/rules-tests.md" },
+    { "path": "**/*_tests.rs", "rule": ".opencodereview/rules-tests.md" },
+    { "path": "**/test_support.rs", "rule": ".opencodereview/rules-tests.md" },
+    { "path": "**/test_support/**/*.rs", "rule": ".opencodereview/rules-tests.md" },
+    { "path": "**/*.{test,spec}.{js,jsx,ts,tsx,mjs,cjs,mts,cts}", "rule": ".opencodereview/rules-tests.md" },
+    { "path": "**/test/**/*.{js,jsx,ts,tsx,mjs,cjs,mts,cts}", "rule": ".opencodereview/rules-tests.md" },
+    { "path": "**/test_*.py", "rule": ".opencodereview/rules-tests.md" },
+    { "path": "**/test-*.py", "rule": ".opencodereview/rules-tests.md" },
+    { "path": "**/conftest.py", "rule": ".opencodereview/rules-tests.md" }
+  ]
+}

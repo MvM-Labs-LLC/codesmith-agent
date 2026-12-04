@@ -3,9 +3,8 @@
 //! Any tool result whose estimated token count exceeds the configured threshold
 //! is intercepted here before it reaches the parent context. A lightweight
 //! V4-Flash synthesis sub-agent condenses the raw output; only the synthesis
-//! is returned to the parent. The raw content is stored in the workshop
-//! variable `last_tool_result` so the parent agent can call
-//! `promote_to_context` later if it needs the full text.
+//! is returned to the parent. The raw content is not kept: a caller that
+//! needs the full text re-runs the call with `raw=true`.
 //!
 //! Per-tool thresholds can override the global default. Individual tool calls
 //! may pass `raw=true` to bypass routing entirely.
@@ -13,15 +12,10 @@
 #[cfg(test)]
 use std::collections::HashMap;
 
-use serde::{Deserialize, Serialize};
-
 pub use crate::config_types::{DEFAULT_LARGE_OUTPUT_THRESHOLD_TOKENS, WorkshopConfig};
 use codesmith_tools::ToolResult;
 
 // ── Constants ──────────────────────────────────────────────────────────────────
-
-/// Workshop variable name where the raw tool output is stored.
-pub const WORKSHOP_LAST_TOOL_RESULT_VAR: &str = "last_tool_result";
 
 // ── Configuration ─────────────────────────────────────────────────────────────
 
@@ -258,8 +252,7 @@ impl LargeOutputRouter {
             .await
     }
 
-    /// Wrap a synthesis result with a workshop provenance header and a hint
-    /// about the stored raw output.
+    /// Wrap a synthesis result with a workshop provenance header.
     #[must_use]
     pub fn wrap_synthesis(
         tool_name: &str,
@@ -270,9 +263,11 @@ impl LargeOutputRouter {
         // The header enters the transcript like the synthesis prompt does:
         // a server-controlled MCP tool name must not inject through it.
         let safe_name = Self::safe_tool_ident(tool_name);
+        // No `raw_stored_in=…`: nothing keeps the raw output, so a stored-in
+        // handle would send the model after something that does not exist.
         format!(
             "[workshop-synthesis: tool={safe_name}, raw_tokens≈{estimated_tokens}, \
-             threshold={threshold}, raw_stored_in={WORKSHOP_LAST_TOOL_RESULT_VAR}]\n\n{synthesis}"
+             threshold={threshold}]\n\n{synthesis}"
         )
     }
 
@@ -292,54 +287,6 @@ impl LargeOutputRouter {
             })
             .take(64)
             .collect()
-    }
-}
-
-// ── Workshop variable store ───────────────────────────────────────────────────
-
-/// In-process store for workshop variables that persist across tool calls
-/// within a session. The only variable exposed today is `last_tool_result`
-/// which holds the most recent raw large-tool output for `promote_to_context`.
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
-pub struct WorkshopVariables {
-    /// Raw content of the most recent large tool output that was routed
-    /// through the workshop. Empty string when no routing has occurred.
-    #[serde(default)]
-    pub last_tool_result: String,
-
-    /// Name of the tool that produced `last_tool_result`.
-    #[serde(default)]
-    pub last_tool_name: String,
-}
-
-impl WorkshopVariables {
-    /// Store the raw output from a large-tool routing event.
-    pub fn store_raw(&mut self, tool_name: &str, raw: &str) {
-        self.last_tool_result = raw.to_string();
-        self.last_tool_name = tool_name.to_string();
-    }
-
-    /// Peek at the stored raw output without consuming it, so a failed
-    /// promotion can be retried.
-    ///
-    /// Called by the `promote_to_context` tool (not yet wired in this PR).
-    #[must_use]
-    #[allow(dead_code)] // consumed by promote_to_context tool in follow-up
-    pub fn peek_raw(&self) -> Option<(&str, &str)> {
-        if self.last_tool_result.is_empty() {
-            return None;
-        }
-        Some((&self.last_tool_name, &self.last_tool_result))
-    }
-
-    /// Clear the stored raw output; callers should only invoke this once
-    /// promotion has succeeded, so a failed promotion is never left
-    /// unrecoverable and a second store cannot silently overwrite a value
-    /// the caller has not yet consumed.
-    #[allow(dead_code)] // consumed by promote_to_context tool in follow-up
-    pub fn clear_raw(&mut self) {
-        self.last_tool_result.clear();
-        self.last_tool_name.clear();
     }
 }
 
@@ -385,9 +332,14 @@ mod tests {
     #[test]
     fn raw_bypass_skips_routing() {
         let router = LargeOutputRouter::default();
-        let big = "a".repeat(13_000);
+        // Over the routing threshold (17_000 chars ⇒ ~4250 tokens > 4096),
+        // so an ordinary call synthesises: only the raw bypass passes through.
+        let big = "a".repeat(17_000);
         let result = make_result(&big);
-        // raw=true → always pass through regardless of size
+        assert!(matches!(
+            router.route("exec_shell", &result, false),
+            RouteDecision::Synthesise { .. }
+        ));
         assert_eq!(
             router.route("exec_shell", &result, true),
             RouteDecision::PassThrough
@@ -441,32 +393,16 @@ mod tests {
     }
 
     #[test]
-    fn workshop_variables_store_peek_clear() {
-        let mut vars = WorkshopVariables::default();
-        assert!(vars.peek_raw().is_none());
-
-        vars.store_raw("read_file", "raw content here");
-        let (name, content) = vars.peek_raw().expect("should have content");
-        assert_eq!(name, "read_file");
-        assert_eq!(content, "raw content here");
-
-        // Peek is non-consuming: repeated peeks see the same value until
-        // the caller clears after a successful promotion.
-        let (name, content) = vars.peek_raw().expect("peek does not consume");
-        assert_eq!(name, "read_file");
-        assert_eq!(content, "raw content here");
-
-        vars.clear_raw();
-        assert!(vars.peek_raw().is_none());
-    }
-
-    #[test]
     fn wrap_synthesis_includes_provenance_header() {
         let wrapped = LargeOutputRouter::wrap_synthesis("web_search", "key facts here", 5000, 4096);
         assert!(wrapped.contains("workshop-synthesis"));
         assert!(wrapped.contains("web_search"));
         assert!(wrapped.contains("5000"));
         assert!(wrapped.contains("key facts here"));
+        assert!(
+            !wrapped.contains("raw_stored_in"),
+            "the header names no store the model can read: {wrapped}"
+        );
     }
 
     #[test]

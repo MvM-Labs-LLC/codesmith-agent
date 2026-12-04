@@ -29,6 +29,8 @@ interface SlotsService {
 interface LocaleService {
   register: (ns: string, locale: string, dict: Record<string, string>) => unknown
   bind?: (ns: string) => (key: string, params?: Record<string, string | number>) => string
+  /** The active locale — the same source the bound translate function reads. */
+  getSnapshot: () => { active: string }
 }
 
 interface PluginContext {
@@ -126,6 +128,7 @@ const EN: Record<string, string> = {
   secretClear: 'Clear',
   listHint: 'one entry per line',
   mapHint: 'one key = value per line',
+  mapInvalid: 'Invalid line — use key = value',
   fileTreeTitle: 'config.toml (read-only)',
   fileTreeHint: 'Everything else in the file, including keys this page does not catalog. Secrets are masked.',
   refused: 'Change refused',
@@ -165,6 +168,7 @@ const ZH: Record<string, string> = {
   secretClear: '清除',
   listHint: '每行一项',
   mapHint: '每行一个 key = value',
+  mapInvalid: '格式无效——每行一个 key = value',
   fileTreeTitle: 'config.toml（只读）',
   fileTreeHint: '文件中的其余内容，包括本页未收录的键。密钥已脱敏。',
   refused: '更改被拒绝',
@@ -227,13 +231,6 @@ function installStyles(): void {
   document.head.appendChild(style)
 }
 
-function isZh(): boolean {
-  const language = String(
-    (globalThis as { navigator?: { language?: string } }).navigator?.language ?? 'en',
-  )
-  return language.toLowerCase().startsWith('zh')
-}
-
 /** Render `key = value` lines for the string-map editor. */
 function mapToText(value: unknown): string {
   if (value === null || typeof value !== 'object') return ''
@@ -290,21 +287,31 @@ export function create(load: Load): { inject: string[]; apply: (ctx: PluginConte
     inject: ['slots', 'locale'],
     apply(ctx) {
       const React = load('react') as any
-      const { useState, useEffect, useCallback, useMemo } = React
+      const { useState, useEffect, useCallback } = React
       installStyles()
 
       const transport = (
         globalThis as { __CODESMITH_TRANSPORT__?: { rpc?: RpcLike } }
       ).__CODESMITH_TRANSPORT__
       const rpc = transport?.rpc
-      const describe = async (): Promise<RpcResult> =>
-        rpc === undefined
-          ? { ok: false, error: { code: 'offline', message: 'bridge transport unavailable' } }
-          : rpc.call('unary', 'agentPresets/describe', { args: {} })
-      const applyOps = async (ops: Op[]): Promise<RpcResult> =>
-        rpc === undefined
-          ? { ok: false, error: { code: 'offline', message: 'bridge transport unavailable' } }
-          : rpc.call('unary', 'agentPresets/apply', { args: { ops } })
+      // The bridge carrier REJECTS on a transport failure (the loopback
+      // bridge unreachable, an undecodable body) and resolves `{ ok: false }`
+      // for HTTP-level errors. Both callers run these under `void` with no
+      // catch: a rejection left the section on "Loading…" with no retry and
+      // an optimistic edit on screen, never rolled back. Every outcome
+      // resolves here, so the existing error/rollback branches always run.
+      const call = async (endpoint: string, args: unknown): Promise<RpcResult> => {
+        if (rpc === undefined) {
+          return { ok: false, error: { code: 'offline', message: 'bridge transport unavailable' } }
+        }
+        try {
+          return await rpc.call('unary', endpoint, { args })
+        } catch (error) {
+          return { ok: false, error: { code: 'gateway/unreachable', message: String(error) } }
+        }
+      }
+      const describe = (): Promise<RpcResult> => call('agentPresets/describe', {})
+      const applyOps = (ops: Op[]): Promise<RpcResult> => call('agentPresets/apply', { ops })
 
       const effect = (ctx as { effect?: PluginContext['effect'] }).effect
       const registerLocale = (locale: string, dict: Record<string, string>): void => {
@@ -324,6 +331,10 @@ export function create(load: Load): { inject: string[]; apply: (ctx: PluginConte
         const text = bound(key, params)
         return text === key ? EN[key] ?? key : text
       }
+      // The label language follows the app locale — the same source `t()`
+      // reads. It is the Settings → General → Language choice, which need
+      // not match the OS language `navigator.language` reports.
+      const isZh = (): boolean => ctx.locale.getSnapshot().active.toLowerCase().startsWith('zh')
 
       function Switch(props: { on: boolean; disabled?: boolean; onChange: (next: boolean) => void; label: string }) {
         return React.createElement('button', {
@@ -502,7 +513,7 @@ export function create(load: Load): { inject: string[]; apply: (ctx: PluginConte
               return React.createElement(LinesControl, {
                 value: entry.value,
                 hint: t('mapHint'),
-                invalid: t('mapHint'),
+                invalid: t('mapInvalid'),
                 parse: (text: string) => textToMap(text),
                 commit: (value: unknown) => {
                   if (Object.keys(value as Record<string, string>).length === 0) props.onUnset(entry.path)
@@ -638,7 +649,6 @@ export function create(load: Load): { inject: string[]; apply: (ctx: PluginConte
           return React.createElement('div', { className: 'cds-pc-section' }, React.createElement('p', { className: 'cds-pc-notice' }, t('loading')))
         }
 
-        const zh = isZh()
         const deviatedPaths = new Set(snap.selection.deviated)
         const groups: { id: string; title: string }[] = [
           { id: 'session', title: t('groupSession') },

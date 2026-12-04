@@ -283,19 +283,13 @@ fn apply_patch_target_paths(input: &Value) -> Vec<String> {
     }
     if let Some(patch) = input.get("patch").and_then(Value::as_str) {
         for line in patch.lines() {
-            let target = if let Some(rest) = line.strip_prefix("diff --git ") {
-                // `diff --git a/foo.rs b/foo.rs` — the destination side.
-                rest.split_whitespace().nth(1)
-            } else if let Some(rest) = line.strip_prefix("+++ ") {
-                Some(rest.trim())
-            } else {
-                line.strip_prefix("--- ").map(str::trim)
-            };
+            // `diff --git a/foo.rs b/foo.rs` — the destination side.
+            let target = line
+                .strip_prefix("diff --git ")
+                .and_then(|rest| rest.split_whitespace().nth(1))
+                .map(strip_diff_prefix)
+                .or_else(|| patch_header_target(line));
             if let Some(target) = target {
-                let target = target
-                    .strip_prefix("b/")
-                    .or_else(|| target.strip_prefix("a/"))
-                    .unwrap_or(target);
                 paths.push(target.to_owned());
             }
         }
@@ -303,6 +297,29 @@ fn apply_patch_target_paths(input: &Value) -> Vec<String> {
     let mut seen = std::collections::HashSet::new();
     paths.retain(|p| !p.is_empty() && seen.insert(p.clone()));
     paths
+}
+
+/// The file a `---` / `+++` header names, the way `apply_patch` reads it:
+/// an optional `a/`/`b/` prefix, then the text up to a tab (`diff -u` writes
+/// a timestamp there). `/dev/null` names no file — a deletion is named by
+/// its `---` line.
+fn patch_header_target(line: &str) -> Option<&str> {
+    let rest = line
+        .strip_prefix("+++ ")
+        .or_else(|| line.strip_prefix("--- "))?;
+    let target = rest.split('\t').next()?.trim().trim_matches('"');
+    if target == "/dev/null" {
+        return None;
+    }
+    Some(strip_diff_prefix(target))
+}
+
+/// Drop the `a/` / `b/` prefix a diff header puts before a path.
+fn strip_diff_prefix(target: &str) -> &str {
+    target
+        .strip_prefix("b/")
+        .or_else(|| target.strip_prefix("a/"))
+        .unwrap_or(target)
 }
 
 /// Workspace paths named by `tool_name`'s input, as written by the model.
@@ -378,27 +395,43 @@ impl ToolSpec for FreshnessWrappedTool {
         // Shell inputs carry no tracked `path` — extracting (and resolving)
         // one would let a hallucinated field steer the wrapper, so the
         // probe role skips the work entirely.
-        let resolved: Vec<PathBuf> = if self.role == FreshnessRole::ShellProbe {
+        let declared = if self.role == FreshnessRole::ShellProbe {
             Vec::new()
         } else {
             target_paths(self.inner.name(), &input)
-                .iter()
-                .filter_map(|p| context.resolve_path(p).ok())
-                .collect()
         };
-
-        if self.role == FreshnessRole::Write {
-            for path in &resolved {
-                if let Err(message) = self.tracker.validate(path) {
-                    tracing::warn!(
-                        tool = self.inner.name(),
-                        path = %path.display(),
-                        "file freshness validation rejected the edit"
-                    );
-                    return Err(ToolError::rejected(message));
+        let resolved: Vec<PathBuf> = if declared.is_empty() {
+            Vec::new()
+        } else {
+            // Resolving and stat-ing block on a slow or hung mount
+            // (disconnected SMB/NFS, FUSE): off the async worker, like the
+            // drift scan below.
+            let (blocking_context, tracker, role) =
+                (context.clone(), self.tracker.clone(), self.role);
+            let (tool, declared) = (self.inner.name().to_owned(), declared);
+            tokio::task::spawn_blocking(move || {
+                let resolved: Vec<PathBuf> = declared
+                    .iter()
+                    .filter_map(|p| blocking_context.resolve_path(p).ok())
+                    .collect();
+                if role == FreshnessRole::Write {
+                    for path in &resolved {
+                        if let Err(message) = tracker.validate(path) {
+                            tracing::warn!(
+                                tool = tool.as_str(),
+                                path = %path.display(),
+                                "file freshness validation rejected the edit"
+                            );
+                            return Err(message);
+                        }
+                    }
                 }
-            }
-        }
+                Ok(resolved)
+            })
+            .await
+            .map_err(|_| ToolError::execution_failed("file freshness check did not complete"))?
+            .map_err(ToolError::rejected)?
+        };
 
         let result = self.inner.execute(input, context).await?;
         if !result.success {
@@ -407,12 +440,21 @@ impl ToolSpec for FreshnessWrappedTool {
         // Only Read/Write roles record: a hallucinated `path` in a shell
         // input must never mark a file known-fresh — that would defeat the
         // read-before-edit gate this module exists to enforce.
-        for path in &resolved {
-            match self.role {
-                FreshnessRole::Read => self.tracker.record_read(path),
-                FreshnessRole::Write => self.tracker.record_write(path),
-                FreshnessRole::ShellProbe => {}
-            }
+        if !resolved.is_empty() {
+            let (tracker, role) = (self.tracker.clone(), self.role);
+            // One stat per path, off the worker for the same reason. A
+            // dropped hop only leaves the paths unrecorded: the next edit
+            // then asks for a read.
+            let _ = tokio::task::spawn_blocking(move || {
+                for path in &resolved {
+                    match role {
+                        FreshnessRole::Read => tracker.record_read(path),
+                        FreshnessRole::Write => tracker.record_write(path),
+                        FreshnessRole::ShellProbe => {}
+                    }
+                }
+            })
+            .await;
         }
         // P2-5 staleReadFileStateHint: a successful shell call may have
         // rewritten tracked files (sed -i, generators, formatters). Naming
@@ -533,6 +575,15 @@ mod tests {
 
         let tracker = FileFreshnessTracker::new();
         tracker.record_read(&path);
+        // The write changes the file after the read: until it is recorded the
+        // stored fingerprint is stale and the next edit is refused. With
+        // `record_write` a no-op it would stay refused — the forced re-read
+        // this test says chained edits do not need.
+        std::fs::write(&path, "edited by the write\n").expect("the write changes the file");
+        assert!(
+            tracker.validate(&path).is_err(),
+            "stale until the write is recorded"
+        );
         tracker.record_write(&path);
         assert!(tracker.validate(&path).is_ok());
     }
@@ -566,6 +617,22 @@ mod tests {
                 "src/lib.rs".to_owned()
             ]
         );
+    }
+
+    /// A `diff -u` header carries a timestamp after a tab. The target kept
+    /// it, resolved to a path that does not exist, and the gate passed a
+    /// file that was never read.
+    #[test]
+    fn apply_patch_paths_read_timestamped_headers_like_the_tool() {
+        let input = json!({
+            "patch": "--- a/x.rs\t2026-10-22 10:00:00.000000000 +0200\n+++ b/x.rs\t2026-10-22 10:00:00.000000000 +0200\n@@ -1 +1 @@\n-a\n+b\n"
+        });
+        assert_eq!(apply_patch_target_paths(&input), vec!["x.rs".to_owned()]);
+        // A deletion is named by its `---` line; `/dev/null` is no file.
+        let deleted = json!({
+            "patch": "--- a/y.rs\n+++ /dev/null\n@@ -1 +0 @@\n-a\n"
+        });
+        assert_eq!(apply_patch_target_paths(&deleted), vec!["y.rs".to_owned()]);
     }
 
     #[test]

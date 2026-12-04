@@ -24,6 +24,7 @@ use crate::mod_ops::{self, ModReloadCtx};
 
 use super::spec::{
     ApprovalRequirement, ToolCapability, ToolContext, ToolError, ToolResult, ToolSpec,
+    optional_bool,
 };
 
 pub struct ManageModsTool {
@@ -198,10 +199,9 @@ impl ToolSpec for ManageModsTool {
             }
             "write" => {
                 require_id()?;
-                let global = input
-                    .get("global")
-                    .and_then(Value::as_bool)
-                    .unwrap_or(false);
+                // `"global": "true"` used to read as false and install the
+                // mod under the project root.
+                let global = optional_bool(&input, "global", false)?;
                 let files = parse_files(input.get("files"))?;
                 let ws = workspace.clone();
                 let id_in = id.clone();
@@ -340,7 +340,13 @@ impl ToolSpec for ManageModsTool {
                 })
                 .await
                 .map_err(|e| ToolError::execution_failed(format!("join: {e}")))?;
-                Ok(ToolResult::success(note))
+                // A refused id, a failed compile or a failed bind comes back
+                // in-band: the model still reads the reason, but the call is
+                // recorded as failed, like every other action.
+                Ok(match note {
+                    Ok(note) => ToolResult::success(note),
+                    Err(note) => ToolResult::error(note),
+                })
             }
             "session_remove" => {
                 require_id()?;
@@ -355,7 +361,10 @@ impl ToolSpec for ManageModsTool {
                     tokio::task::spawn_blocking(move || mod_ops::session_remove_mod(&ctx, &id_in))
                         .await
                         .map_err(|e| ToolError::execution_failed(format!("join: {e}")))?;
-                Ok(ToolResult::success(note))
+                Ok(match note {
+                    Ok(note) => ToolResult::success(note),
+                    Err(note) => ToolResult::error(note),
+                })
             }
             "reload" => Ok(ToolResult::success(self.reload_note().await)),
             other => Err(ToolError::invalid_input(format!(
@@ -542,7 +551,14 @@ mod tests {
             .execute(json!({"action": "write", "files": []}), &ctx_in(&tmp))
             .await
             .unwrap_err();
-        assert!(err.to_string().contains("id"), "{err}");
+        // The guard's exact words. "id" alone sits inside "val**id**ate",
+        // the wrapper every `InvalidInput` renders with — so the old
+        // assertion also held for the `files` error this input falls
+        // through to once the id guard is gone.
+        assert!(
+            err.to_string().contains("requires a non-empty `id`"),
+            "{err}"
+        );
     }
 
     #[tokio::test]
@@ -557,7 +573,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn write_creates_project_mod_files() {
+    async fn write_in_an_untrusted_workspace_is_refused() {
         let tool = ManageModsTool { reload: None };
         let tmp = tempfile::tempdir().unwrap();
         // The project mods root sits under the temp workspace; write_mod

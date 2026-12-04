@@ -2,18 +2,16 @@
 
 use std::collections::HashMap;
 use std::fs;
-#[cfg(unix)]
-use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
+#[cfg(test)]
 use serde_json::json;
 #[cfg(unix)]
-use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+use std::os::unix::fs::PermissionsExt;
 
-use crate::audit::log_sensitive_event;
 use crate::hooks::HooksConfig;
 use crate::sandbox::{
     SandboxBackendKind, SandboxFilesystemConfig, SandboxKind, SandboxNetworkConfig,
@@ -104,10 +102,10 @@ pub const DEFAULT_OLLAMA_MODEL: &str = "deepseek-coder:1.3b";
 pub const DEFAULT_OLLAMA_BASE_URL: &str = "http://localhost:11434/v1";
 pub const DEFAULT_ANTHROPIC_MODEL: &str = "claude-sonnet-4-5";
 pub const DEFAULT_ANTHROPIC_BASE_URL: &str = "https://api.anthropic.com/v1";
-/// Legacy `deepseek-cn` provider alias.
-///
-/// DeepSeek's official API host is the same worldwide. Keep this alias for
-/// old configs, but route it through the normal beta-enabled DeepSeek default.
+/// What a hand-edited `api_key` carries when the real key lives in the
+/// credential store: never a bearer, so every reader skips it. (The legacy
+/// `deepseek-cn` alias this comment used to describe lives in
+/// `codesmith_agent_runtime::config_types`.)
 const API_KEYRING_SENTINEL: &str = "__KEYRING__";
 
 // Provider-capability cluster (`ApiProvider`, `ProviderCapability`,
@@ -305,6 +303,9 @@ pub struct RetryConfig {
     pub initial_delay: Option<f64>,
     pub max_delay: Option<f64>,
     pub exponential_base: Option<f64>,
+    /// Wall-clock cap on one call's whole retry process (seconds). `0` or
+    /// unset means no cap; a negative or NaN value is rejected at load.
+    pub total_timeout: Option<f64>,
 }
 
 fn default_snapshot_max_age_days() -> u64 {
@@ -467,7 +468,7 @@ pub struct SearchConfig {
     #[serde(default)]
     pub provider: Option<SearchProvider>,
     /// API key for Tavily, Bocha, Metaso, Baidu, or Volcengine. Not required for Bing or DuckDuckGo.
-    /// Metaso also falls back to `METASO_API_KEY` env var, then a built-in default.
+    /// Metaso also falls back to `METASO_API_KEY` env var (no built-in default key exists).
     /// Baidu also falls back to `BAIDU_SEARCH_API_KEY` env var.
     /// Volcengine also falls back to `VOLCENGINE_API_KEY` / `VOLCENGINE_ARK_API_KEY` / `ARK_API_KEY` env vars.
     #[serde(default)]
@@ -899,7 +900,8 @@ pub struct Config {
     /// [`AutomationsConfig`].
     #[serde(default)]
     pub automations: Option<AutomationsConfig>,
-    /// External sandbox backend: `"none"` or `"opensandbox"`.
+    /// External sandbox backend: `"none"`, `"docker"`, `"gvisor"`,
+    /// `"firecracker"` (alias `"kata-fc"`), `"gondolin"` or `"opensandbox"`.
     /// When set, exec_shell routes commands through the backend's HTTP API
     /// instead of spawning a local process.
     pub sandbox_backend: Option<String>,
@@ -983,8 +985,9 @@ pub struct Config {
     pub edit: Option<EditConfig>,
 
     /// Web search provider configuration. When absent, defaults to DuckDuckGo.
-    /// Set `provider` to `bing`, `tavily`, or `bocha` to use those services
-    /// instead; Tavily and Bocha also require an `api_key`.
+    /// `provider` is one of `bing`, `duckduckgo`, `tavily`, `bocha`, `metaso`,
+    /// `baidu`, `volcengine`, `provider_native` (see `SearchConfig`); every
+    /// one but Bing and DuckDuckGo requires an `api_key`.
     #[serde(default)]
     pub search: Option<SearchConfig>,
 
@@ -994,9 +997,11 @@ pub struct Config {
     #[serde(default)]
     pub index: Option<codesmith_index::IndexConfig>,
 
-    /// User-level memory file (#489). Default behaviour is **opt-in**:
-    /// loading + injection happens only when `[memory] enabled = true` or
-    /// `CODESMITH_MEMORY=on` is set.
+    /// User-level memory file (#489). On by default: the cascade in
+    /// `Config::memory_enabled` turns it off for bare/simple sessions and
+    /// for sessions without a persistent memory directory, and
+    /// `[memory] enabled = false` / `CODESMITH_MEMORY=off` disable it
+    /// explicitly.
     #[serde(default)]
     pub memory: Option<MemoryConfig>,
 
@@ -1309,6 +1314,17 @@ impl Config {
     pub fn automation_max_steps(&self) -> Option<u32> {
         self.automations.as_ref().and_then(|a| a.max_steps)
     }
+
+    /// Ceiling in bytes on the run records kept per automation: the
+    /// `[automations] max_run_record_bytes` value, else
+    /// [`AUTOMATION_DEFAULT_MAX_RUN_RECORD_BYTES`].
+    #[must_use]
+    pub fn automation_max_run_record_bytes(&self) -> u64 {
+        self.automations
+            .as_ref()
+            .and_then(|automations| automations.max_run_record_bytes)
+            .unwrap_or(AUTOMATION_DEFAULT_MAX_RUN_RECORD_BYTES)
+    }
 }
 
 /// `[mods]` table (§F script mod layer).
@@ -1365,6 +1381,10 @@ pub struct CommandsConfig {
 /// bound is what protects unattended spend.
 pub const AUTOMATION_DEFAULT_MAX_STEPS: u32 = 100;
 
+/// Default ceiling on the run records kept per automation, in bytes (see
+/// [`AutomationsConfig::max_run_record_bytes`]).
+pub const AUTOMATION_DEFAULT_MAX_RUN_RECORD_BYTES: u64 = 10 * 1024 * 1024 * 1024;
+
 /// `[automations]` table — bounds for scheduled automation runs.
 /// Documented in `config.example.toml` + `docs/CLI.md`.
 #[derive(Debug, Clone, Default, serde::Deserialize, serde::Serialize, schemars::JsonSchema)]
@@ -1372,6 +1392,12 @@ pub struct AutomationsConfig {
     /// Step cap per turn for scheduled (unattended) runs. Defaults to
     /// [`AUTOMATION_DEFAULT_MAX_STEPS`].
     pub max_steps: Option<u32>,
+    /// Ceiling in bytes on the run records kept per automation (the summed
+    /// size of its run-record files). After a record is written past the
+    /// ceiling, the automation's oldest finished records are deleted until
+    /// it fits. Defaults to [`AUTOMATION_DEFAULT_MAX_RUN_RECORD_BYTES`];
+    /// `0` keeps every record.
+    pub max_run_record_bytes: Option<u64>,
 }
 
 /// `[lsp]` table — mirrors [`crate::lsp::LspConfig`]. Documented in
@@ -1796,7 +1822,7 @@ impl Config {
         };
         config.unknown_keys = unknown_keys;
 
-        apply_env_overrides(&mut config);
+        apply_env_overrides(&mut config)?;
         apply_managed_overrides(&mut config)?;
         apply_requirements(&mut config)?;
         normalize_model_config(&mut config);
@@ -1869,6 +1895,26 @@ impl Config {
 
     /// Validate that critical config fields are present.
     pub fn validate(&self) -> Result<()> {
+        // A misspelled platform (`mac`, `darwin`) matched nothing, the
+        // sandbox was silently disabled for the current platform, and every
+        // command ran unconfined.
+        if let Some(platforms) = self
+            .sandbox
+            .as_ref()
+            .and_then(|sandbox| sandbox.enabled_platforms.as_ref())
+        {
+            for platform in platforms {
+                if !SANDBOX_PLATFORMS
+                    .iter()
+                    .any(|known| known.eq_ignore_ascii_case(platform.trim()))
+                {
+                    anyhow::bail!(
+                        "[sandbox] enabled_platforms: unknown platform {platform:?}; \
+                         use macos, linux or windows"
+                    );
+                }
+            }
+        }
         // Kernel composition — turn-executor selection is NOT validated
         // here: an id contributed by a dylib extension resolves only at
         // turn assembly (its contribution queues at load, the engine
@@ -1907,6 +1953,17 @@ impl Config {
             && key.trim().is_empty()
         {
             anyhow::bail!("api_key cannot be empty string");
+        }
+        // `with_retry` arms the budget only for a finite value above zero,
+        // so a negative or NaN `[retry] total_timeout` would silently read
+        // as "no cap".
+        if let Some(total_timeout) = self.retry.as_ref().and_then(|retry| retry.total_timeout)
+            && (total_timeout.is_nan() || total_timeout < 0.0)
+        {
+            anyhow::bail!(
+                "[retry] total_timeout: must be a non-negative number of seconds \
+                 (0 = no cap), got {total_timeout}"
+            );
         }
         if let Some(name) = self.subagent_external_provider()
             && !crate::tools::subagent::headless::is_known_external_provider(name)
@@ -2078,6 +2135,21 @@ impl Config {
     /// #1714). Used by the `CODESMITH_MODEL` env handoff and the top-level
     /// `--model` flag.
     pub(crate) fn set_explicit_model_override(&mut self, value: String) {
+        // A selected `[[providers.custom]]` entry is the slot: folded into
+        // the fallback table's slot instead, the override was accepted and
+        // dropped — `default_model()` reads the entry first, so the session
+        // kept requesting the entry's own model.
+        if let Some(id) = self.custom_provider() {
+            let id = id.to_string();
+            let entry = self
+                .providers
+                .as_mut()
+                .and_then(|providers| providers.custom.iter_mut().find(|entry| entry.id == id));
+            if let Some(entry) = entry {
+                entry.model = Some(value);
+                return;
+            }
+        }
         let provider = self.api_provider();
         if matches!(provider, ApiProvider::Deepseek) {
             self.default_text_model = Some(value);
@@ -2183,8 +2255,9 @@ impl Config {
 
     /// Selected main-turn executor id (kernel composition,
     /// `engine::executor_composition`); defaults to the builtin production
-    /// loop. Validated against the process-shared registry at startup by
-    /// [`validate`](Self::validate).
+    /// loop. An unknown id fails loud at the first turn's assembly, not in
+    /// `validate` — which deliberately lets it through (the registry is
+    /// process-shared and may grow after the config loads).
     pub fn turn_executor_id(&self) -> String {
         self.turn_executor
             .as_deref()
@@ -2195,9 +2268,9 @@ impl Config {
     }
 
     /// The `[[providers.custom]]` entry matching [`custom_provider`](Self::custom_provider),
-    /// if any. Resolution is by exact `id` match; a duplicate id resolves to the
-    /// first declared entry (matches the registry's last-wins behavior only at
-    /// build time — here we pick deterministically).
+    /// if any. Resolution is by exact `id` match; a duplicate id resolves to
+    /// the first declared entry — deterministic, and unlike the registry's
+    /// last-wins build, which keeps the last one.
     #[must_use]
     pub fn custom_provider_entry(&self) -> Option<&CustomProviderConfig> {
         let id = self.custom_provider()?;
@@ -2319,14 +2392,23 @@ impl Config {
     }
 
     /// Auto-compaction trigger for `model`, honouring
-    /// [`Self::effective_context_window`]. The window→threshold formula stays
-    /// in the agent crate; this only picks the window.
+    /// [`Self::effective_context_window`] and the active provider's request
+    /// output cap — the two inputs of the preflight input budget the trigger
+    /// is bounded by. The window→threshold formula stays in the agent crate;
+    /// this only picks the window and the cap.
     #[must_use]
     pub fn compaction_threshold(&self, model: &str) -> usize {
-        match self.effective_context_window(model) {
-            Some(window) => crate::models::compaction_threshold_for_window(window, model),
-            None => crate::models::compaction_threshold_for_model(model),
-        }
+        let Some(window) = self.effective_context_window(model) else {
+            return crate::models::compaction_threshold_for_model(model);
+        };
+        let provider = self.api_provider();
+        crate::models::compaction_threshold_for_window(
+            window,
+            model,
+            codesmith_agent_runtime::engine::effective_max_output_tokens_for_window(
+                provider, model, window,
+            ),
+        )
     }
 
     /// §B3 slice 52 — read-side fallback for hand-edited `[providers.deepseek_cn]`
@@ -2348,10 +2430,15 @@ impl Config {
             && let Some(provider_headers) = entry.http_headers.as_ref()
         {
             headers.extend(provider_headers.clone());
-        } else if let Some(provider_headers) = self
-            .provider_config()
-            .and_then(|provider| provider.http_headers.as_ref())
+        } else if self.custom_provider().is_none()
+            && let Some(provider_headers) = self
+                .provider_config()
+                .and_then(|provider| provider.http_headers.as_ref())
         {
+            // Builtin routes only: the fallback table (`[providers.deepseek]`
+            // or whichever `api_provider()` falls back to) is scoped to that
+            // provider, and its headers — an `Authorization` entry included
+            // — must not travel to a custom gateway.
             headers.extend(provider_headers.clone());
         }
         headers.retain(|name, value| !name.trim().is_empty() && !value.trim().is_empty());
@@ -2679,6 +2766,19 @@ impl Config {
             return Ok(configured);
         }
 
+        // 1b. The legacy `[providers.deepseek_cn]` table a config from
+        // before the alias was folded onto `deepseek` still carries — the
+        // same fallback `has_api_key_for` applies, so a key the probes
+        // report is one this resolver returns (it did not: onboarding
+        // skipped the key prompt, the first request failed).
+        if matches!(provider, ApiProvider::Deepseek)
+            && let Some(configured) = self.legacy_deepseek_cn_api_key()
+            && !configured.trim().is_empty()
+            && configured != API_KEYRING_SENTINEL
+        {
+            return Ok(configured.to_string());
+        }
+
         // 2. Environment variables.
         if let Some(value) = codesmith_secrets::env_for(slot)
             && !value.trim().is_empty()
@@ -2912,13 +3012,22 @@ impl Config {
     /// take effect without reloading config.
     #[must_use]
     pub fn memory_enabled(&self) -> bool {
+        self.memory_decision().enabled()
+    }
+
+    /// The step of that cascade that decides — one derivation for the switch
+    /// and for the readout that names it.
+    #[must_use]
+    pub fn memory_decision(&self) -> MemoryDecider {
         // 1. Explicit disable env (truthy -> off; defined-falsy -> on).
         if let Ok(value) = app_env("DISABLE_AUTO_MEMORY") {
-            return !parse_env_bool(&value);
+            return MemoryDecider::DisableEnv {
+                disabled: parse_env_bool(&value),
+            };
         }
         // 2. bare/simple mode -> off.
         if env_flag_truthy_any(&["CODESMITH_SIMPLE"]) {
-            return false;
+            return MemoryDecider::Simple;
         }
         // 3. remote mode without a persistent memory dir -> off.
         if env_flag_truthy_any(&["CODESMITH_REMOTE"])
@@ -2926,15 +3035,15 @@ impl Config {
                 .map(|v| v.trim().is_empty())
                 .unwrap_or(true)
         {
-            return false;
+            return MemoryDecider::RemoteWithoutDir;
         }
         // 4. Explicit user setting (config.toml or CODESMITH_MEMORY, the latter
         //    folded into `memory.enabled` by `apply_env_overrides`).
         if let Some(enabled) = self.memory.as_ref().and_then(|m| m.enabled) {
-            return enabled;
+            return MemoryDecider::Setting(enabled);
         }
         // 5. default on.
-        true
+        MemoryDecider::Default
     }
 
     /// Whether Knowledge On Demand is enabled. Requires both `memory.enabled = true`
@@ -2989,12 +3098,26 @@ impl Config {
         )
     }
 
-    /// Return the configured vision model config, inheriting api_key from main config.
+    /// Return the configured vision model config. A table without its own
+    /// `api_key` inherits the active provider's resolved key when it targets
+    /// the same endpoint — the root `api_key` is DeepSeek's legacy slot, and
+    /// with any other main provider every image request went out with an
+    /// empty bearer.
     #[must_use]
     pub fn vision_model_config(&self) -> Option<VisionModelConfig> {
         let mut config = self.vision_model.clone()?;
         if config.api_key.is_none() {
-            config.api_key = self.api_key.clone();
+            let same_endpoint = config
+                .base_url
+                .as_deref()
+                .map(str::trim)
+                .filter(|base| !base.is_empty())
+                .is_none_or(|base| normalize_base_url(base) == self.provider_base_url());
+            config.api_key = self.api_key.clone().or_else(|| {
+                same_endpoint
+                    .then(|| self.provider_api_key().ok())
+                    .flatten()
+            });
         }
         Some(config)
     }
@@ -3413,6 +3536,7 @@ impl Config {
             initial_delay: 1.0,
             max_delay: 60.0,
             exponential_base: 2.0,
+            total_timeout: 0.0,
         };
 
         let Some(cfg) = &self.retry else {
@@ -3425,6 +3549,7 @@ impl Config {
             initial_delay: cfg.initial_delay.unwrap_or(defaults.initial_delay),
             max_delay: cfg.max_delay.unwrap_or(defaults.max_delay),
             exponential_base: cfg.exponential_base.unwrap_or(defaults.exponential_base),
+            total_timeout: cfg.total_timeout.unwrap_or(defaults.total_timeout),
         }
     }
 }
@@ -3562,7 +3687,7 @@ fn is_secret_key(key: &str) -> bool {
             .any(|needle| key.contains(needle))
 }
 
-fn resolve_load_config_path(path: Option<PathBuf>) -> Option<PathBuf> {
+pub(crate) fn resolve_load_config_path(path: Option<PathBuf>) -> Option<PathBuf> {
     if let Some(path) = path {
         return Some(expand_pathbuf(path));
     }
@@ -3653,9 +3778,6 @@ fn default_memory_path() -> Option<PathBuf> {
 
 // === Environment Overrides ===
 
-/// Read an app-level env var by name suffix: `app_env("SANDBOX_MODE")` reads
-/// `CODESMITH_SANDBOX_MODE`. Empty values are skipped so a blank shell export
-/// does not erase configured settings.
 fn index_parse_bool(raw: &str) -> std::result::Result<bool, ()> {
     match raw.trim().to_ascii_lowercase().as_str() {
         "1" | "true" | "yes" | "on" | "enabled" => Ok(true),
@@ -3664,6 +3786,8 @@ fn index_parse_bool(raw: &str) -> std::result::Result<bool, ()> {
     }
 }
 
+/// Read an app-level env var by name suffix: `app_env("SANDBOX_MODE")` reads
+/// `CODESMITH_SANDBOX_MODE`.
 fn app_env(suffix: &str) -> Result<String, std::env::VarError> {
     codesmith_config::codesmith_env(suffix).ok_or(std::env::VarError::NotPresent)
 }
@@ -3695,6 +3819,39 @@ fn env_flag_truthy_any(names: &[&str]) -> bool {
     })
 }
 
+/// The step of the [`Config::memory_enabled`] cascade that decides. One
+/// derivation for the switch and for the readout that names it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MemoryDecider {
+    /// `CODESMITH_DISABLE_AUTO_MEMORY` is set; `disabled` is what it means.
+    DisableEnv { disabled: bool },
+    /// Simple mode.
+    Simple,
+    /// Remote mode without a persistent memory dir.
+    RemoteWithoutDir,
+    /// `[memory] enabled` in config.toml, or `CODESMITH_MEMORY`.
+    Setting(bool),
+    /// Nothing overrides the default (on).
+    Default,
+}
+
+impl MemoryDecider {
+    /// What this step makes [`Config::memory_enabled`] answer.
+    #[must_use]
+    pub fn enabled(self) -> bool {
+        match self {
+            Self::DisableEnv { disabled } => !disabled,
+            Self::Simple | Self::RemoteWithoutDir => false,
+            Self::Setting(enabled) => enabled,
+            Self::Default => true,
+        }
+    }
+}
+
+/// The platforms `[sandbox] enabled_platforms` accepts — the vocabulary of
+/// `codesmith_sandbox::runtime::current_platform`.
+const SANDBOX_PLATFORMS: [&str; 3] = ["macos", "linux", "windows"];
+
 fn parse_env_list(value: &str) -> Vec<String> {
     value
         .split(',')
@@ -3704,7 +3861,30 @@ fn parse_env_list(value: &str) -> Vec<String> {
         .collect()
 }
 
-fn apply_env_overrides(config: &mut Config) {
+/// `true` when the config file names no `base_url` for `provider`, so its
+/// `<PROVIDER>_BASE_URL` may fill the slot. The variable is a fallback after
+/// the file, like the API key: both are read from the same place, so a stale
+/// exported address cannot receive a key that was corrected in config.toml.
+/// `CODESMITH_BASE_URL` does not go through here — it is the launcher's
+/// `--base-url` handoff, i.e. CLI level.
+fn provider_base_url_is_unset(config: &Config, provider: ApiProvider) -> bool {
+    let in_table = config
+        .provider_config_for(provider)
+        .and_then(|entry| entry.base_url.as_deref());
+    // `provider_base_url` reads one more file value for NIM: the legacy root
+    // `base_url` when it names the NVIDIA host.
+    let legacy_root = config
+        .base_url
+        .as_deref()
+        .filter(|_| provider == ApiProvider::NvidiaNim)
+        .filter(|base| base.contains("integrate.api.nvidia.com"));
+    in_table
+        .into_iter()
+        .chain(legacy_root)
+        .all(|value| value.trim().is_empty())
+}
+
+fn apply_env_overrides(config: &mut Config) -> Result<()> {
     if let Ok(value) = codesmith_env_var("CODESMITH_PROVIDER") {
         config.provider = Some(value);
     }
@@ -3832,6 +4012,7 @@ fn apply_env_overrides(config: &mut Config) {
         }
     }
     if matches!(config.api_provider(), ApiProvider::NvidiaNim)
+        && provider_base_url_is_unset(config, ApiProvider::NvidiaNim)
         && let Ok(value) = std::env::var("NVIDIA_NIM_BASE_URL")
             .or_else(|_| std::env::var("NIM_BASE_URL"))
             .or_else(|_| std::env::var("NVIDIA_BASE_URL"))
@@ -3846,6 +4027,7 @@ fn apply_env_overrides(config: &mut Config) {
     // their own provider entry — the legacy root `base_url` keeps DeepSeek-only
     // semantics.
     if matches!(config.api_provider(), ApiProvider::Openai)
+        && provider_base_url_is_unset(config, ApiProvider::Openai)
         && let Ok(value) = std::env::var("OPENAI_BASE_URL")
         && !value.trim().is_empty()
     {
@@ -3856,6 +4038,7 @@ fn apply_env_overrides(config: &mut Config) {
             .base_url = Some(value);
     }
     if matches!(config.api_provider(), ApiProvider::Atlascloud)
+        && provider_base_url_is_unset(config, ApiProvider::Atlascloud)
         && let Ok(value) = std::env::var("ATLASCLOUD_BASE_URL")
         && !value.trim().is_empty()
     {
@@ -3866,6 +4049,7 @@ fn apply_env_overrides(config: &mut Config) {
             .base_url = Some(value);
     }
     if matches!(config.api_provider(), ApiProvider::Openrouter)
+        && provider_base_url_is_unset(config, ApiProvider::Openrouter)
         && let Ok(value) = std::env::var("OPENROUTER_BASE_URL")
         && !value.trim().is_empty()
     {
@@ -3876,6 +4060,7 @@ fn apply_env_overrides(config: &mut Config) {
             .base_url = Some(value);
     }
     if matches!(config.api_provider(), ApiProvider::XiaomiMimo)
+        && provider_base_url_is_unset(config, ApiProvider::XiaomiMimo)
         && let Ok(value) =
             std::env::var("XIAOMI_MIMO_BASE_URL").or_else(|_| std::env::var("MIMO_BASE_URL"))
         && !value.trim().is_empty()
@@ -3887,6 +4072,7 @@ fn apply_env_overrides(config: &mut Config) {
             .base_url = Some(value);
     }
     if matches!(config.api_provider(), ApiProvider::WanjieArk)
+        && provider_base_url_is_unset(config, ApiProvider::WanjieArk)
         && let Ok(value) = std::env::var("WANJIE_ARK_BASE_URL")
             .or_else(|_| std::env::var("WANJIE_BASE_URL"))
             .or_else(|_| std::env::var("WANJIE_MAAS_BASE_URL"))
@@ -3899,6 +4085,7 @@ fn apply_env_overrides(config: &mut Config) {
             .base_url = Some(value);
     }
     if matches!(config.api_provider(), ApiProvider::Novita)
+        && provider_base_url_is_unset(config, ApiProvider::Novita)
         && let Ok(value) = std::env::var("NOVITA_BASE_URL")
         && !value.trim().is_empty()
     {
@@ -3909,6 +4096,7 @@ fn apply_env_overrides(config: &mut Config) {
             .base_url = Some(value);
     }
     if matches!(config.api_provider(), ApiProvider::Fireworks)
+        && provider_base_url_is_unset(config, ApiProvider::Fireworks)
         && let Ok(value) = std::env::var("FIREWORKS_BASE_URL")
         && !value.trim().is_empty()
     {
@@ -3919,6 +4107,7 @@ fn apply_env_overrides(config: &mut Config) {
             .base_url = Some(value);
     }
     if matches!(config.api_provider(), ApiProvider::Siliconflow)
+        && provider_base_url_is_unset(config, ApiProvider::Siliconflow)
         && let Ok(value) = std::env::var("SILICONFLOW_BASE_URL")
         && !value.trim().is_empty()
     {
@@ -3929,6 +4118,7 @@ fn apply_env_overrides(config: &mut Config) {
             .base_url = Some(value);
     }
     if matches!(config.api_provider(), ApiProvider::Moonshot)
+        && provider_base_url_is_unset(config, ApiProvider::Moonshot)
         && let Ok(value) =
             std::env::var("MOONSHOT_BASE_URL").or_else(|_| std::env::var("KIMI_BASE_URL"))
         && !value.trim().is_empty()
@@ -3940,6 +4130,7 @@ fn apply_env_overrides(config: &mut Config) {
             .base_url = Some(value);
     }
     if matches!(config.api_provider(), ApiProvider::Sglang)
+        && provider_base_url_is_unset(config, ApiProvider::Sglang)
         && let Ok(value) = std::env::var("SGLANG_BASE_URL")
         && !value.trim().is_empty()
     {
@@ -3950,6 +4141,7 @@ fn apply_env_overrides(config: &mut Config) {
             .base_url = Some(value);
     }
     if matches!(config.api_provider(), ApiProvider::Vllm)
+        && provider_base_url_is_unset(config, ApiProvider::Vllm)
         && let Ok(value) = std::env::var("VLLM_BASE_URL")
         && !value.trim().is_empty()
     {
@@ -3958,6 +4150,15 @@ fn apply_env_overrides(config: &mut Config) {
             .get_or_insert_with(ProvidersConfig::default)
             .vllm
             .base_url = Some(value);
+    }
+    // A malformed value is refused, not skipped: dropped silently, no
+    // header applied and the gateway's 401 pointed nowhere.
+    if let Ok(value) = app_env("HTTP_HEADERS")
+        && let Err(err) = parse_http_headers(&value)
+    {
+        return Err(err.context(format!(
+            "CODESMITH_HTTP_HEADERS is not in `Name=Value` form: {value:?}"
+        )));
     }
     if let Ok(value) = app_env("HTTP_HEADERS")
         && let Ok(headers) = parse_http_headers(&value)
@@ -3994,6 +4195,7 @@ fn apply_env_overrides(config: &mut Config) {
         entry.http_headers = Some(provider_headers);
     }
     if matches!(config.api_provider(), ApiProvider::Anthropic)
+        && provider_base_url_is_unset(config, ApiProvider::Anthropic)
         && let Ok(value) = std::env::var("ANTHROPIC_BASE_URL")
         && !value.trim().is_empty()
     {
@@ -4004,6 +4206,7 @@ fn apply_env_overrides(config: &mut Config) {
             .base_url = Some(value);
     }
     if matches!(config.api_provider(), ApiProvider::Ollama)
+        && provider_base_url_is_unset(config, ApiProvider::Ollama)
         && let Ok(value) = std::env::var("OLLAMA_BASE_URL")
         && !value.trim().is_empty()
     {
@@ -4013,23 +4216,43 @@ fn apply_env_overrides(config: &mut Config) {
             .ollama
             .base_url = Some(value);
     }
+    // The provider-specific `*_MODEL` vars write their own provider's
+    // slot. They used to write the legacy root slot, which `default_model()`
+    // reads for these providers only when theirs is empty — with a model in
+    // config.toml the var had no effect and nothing said so.
     if matches!(config.api_provider(), ApiProvider::Sglang)
         && let Ok(value) = std::env::var("SGLANG_MODEL")
+        && !value.trim().is_empty()
     {
-        config.default_text_model = Some(value);
+        config
+            .providers
+            .get_or_insert_with(ProvidersConfig::default)
+            .sglang
+            .model = Some(value);
     }
     if matches!(config.api_provider(), ApiProvider::Vllm)
         && let Ok(value) = std::env::var("VLLM_MODEL")
+        && !value.trim().is_empty()
     {
-        config.default_text_model = Some(value);
+        config
+            .providers
+            .get_or_insert_with(ProvidersConfig::default)
+            .vllm
+            .model = Some(value);
     }
     if matches!(config.api_provider(), ApiProvider::Ollama)
         && let Ok(value) = std::env::var("OLLAMA_MODEL")
+        && !value.trim().is_empty()
     {
-        config.default_text_model = Some(value);
+        config
+            .providers
+            .get_or_insert_with(ProvidersConfig::default)
+            .ollama
+            .model = Some(value);
     }
     if matches!(config.api_provider(), ApiProvider::Openai)
         && let Ok(value) = std::env::var("OPENAI_MODEL")
+        && !value.trim().is_empty()
     {
         config
             .providers
@@ -4049,8 +4272,13 @@ fn apply_env_overrides(config: &mut Config) {
     }
     if matches!(config.api_provider(), ApiProvider::Atlascloud)
         && let Ok(value) = std::env::var("ATLASCLOUD_MODEL")
+        && !value.trim().is_empty()
     {
-        config.default_text_model = Some(value);
+        config
+            .providers
+            .get_or_insert_with(ProvidersConfig::default)
+            .atlascloud
+            .model = Some(value);
     }
     if matches!(config.api_provider(), ApiProvider::WanjieArk)
         && let Ok(value) = std::env::var("WANJIE_ARK_MODEL")
@@ -4095,16 +4323,23 @@ fn apply_env_overrides(config: &mut Config) {
             });
         utility.model = value;
     }
+    // Before the `CODESMITH_MODEL` handoff: both write the same slot
+    // now, and an explicit `--model` wins over the provider-specific var.
+    if matches!(config.api_provider(), ApiProvider::NvidiaNim)
+        && let Ok(value) = std::env::var("NVIDIA_NIM_MODEL")
+        && !value.trim().is_empty()
+    {
+        config
+            .providers
+            .get_or_insert_with(ProvidersConfig::default)
+            .nvidia_nim
+            .model = Some(value);
+    }
     if let Ok(value) = codesmith_env_var("CODESMITH_MODEL") {
         // The CLI `--model` handoff always sets CODESMITH_MODEL, never the
         // provider-specific *_MODEL var. Slot selection lives in
         // [`Config::set_explicit_model_override`].
         config.set_explicit_model_override(value);
-    }
-    if matches!(config.api_provider(), ApiProvider::NvidiaNim)
-        && let Ok(value) = std::env::var("NVIDIA_NIM_MODEL")
-    {
-        config.default_text_model = Some(value);
     }
     if let Ok(value) = app_env("SKILLS_DIR") {
         config.skills_dir = Some(value);
@@ -4326,6 +4561,7 @@ fn apply_env_overrides(config: &mut Config) {
     }) {
         config.capacity = None;
     }
+    Ok(())
 }
 
 fn normalize_model_config(config: &mut Config) {
@@ -4798,15 +5034,17 @@ fn load_single_config_file(path: &Path) -> Result<Config> {
 }
 
 fn apply_managed_overrides(config: &mut Config) -> Result<()> {
-    let path = config
-        .managed_config_path
-        .as_deref()
-        .map(expand_path)
-        .or_else(default_managed_config_path);
+    let explicit = config.managed_config_path.as_deref().map(expand_path);
+    let path = explicit.clone().or_else(default_managed_config_path);
     let Some(path) = path else {
         return Ok(());
     };
     if !path.exists() {
+        // A path the operator named is a referent, not an optional default:
+        // a missing one fails loud instead of skipping the overrides.
+        if explicit.is_some() {
+            anyhow::bail!("managed config file not found: {}", path.display());
+        }
         return Ok(());
     }
     let managed = load_single_config_file(&path)?;
@@ -4814,16 +5052,25 @@ fn apply_managed_overrides(config: &mut Config) -> Result<()> {
     Ok(())
 }
 
-fn apply_requirements(config: &mut Config) -> Result<()> {
-    let path = config
-        .requirements_path
-        .as_deref()
-        .map(expand_path)
-        .or_else(default_requirements_path);
+/// The host's requirements allowlists, on the values the config holds now.
+/// `Config::load` runs them once over user + env + managed values; every
+/// later startup fold that can set the approval policy or the sandbox mode —
+/// the `--approval-policy` / `--sandbox-mode` flags, the project overlay, a
+/// preset tier — runs them again, so the allowlists always see the final
+/// result (CONFIGURATION.md: "can reject the final result at startup").
+pub(crate) fn apply_requirements(config: &mut Config) -> Result<()> {
+    let explicit = config.requirements_path.as_deref().map(expand_path);
+    let path = explicit.clone().or_else(default_requirements_path);
     let Some(path) = path else {
         return Ok(());
     };
     if !path.exists() {
+        // Same rule as the managed config: an explicit path is a referent.
+        // The built-in default being absent is the ordinary case — no
+        // requirements, nothing to enforce.
+        if explicit.is_some() {
+            anyhow::bail!("requirements file not found: {}", path.display());
+        }
         return Ok(());
     }
     let contents = fs::read_to_string(&path)
@@ -4917,44 +5164,6 @@ fn ensure_parent_dir(path: &Path) -> Result<()> {
                 }
             }
         }
-    }
-    Ok(())
-}
-
-/// Write content to a config file with restrictive permissions (owner-only read/write).
-/// On Unix this sets mode 0o600 before writing.
-fn write_config_file_secure(path: &Path, content: &str) -> Result<()> {
-    #[cfg(unix)]
-    {
-        let mut file = fs::OpenOptions::new()
-            .write(true)
-            .create(true)
-            .truncate(true)
-            .mode(0o600)
-            .open(path)?;
-        file.write_all(content.as_bytes())?;
-        // The file was already opened with mode 0o600; the explicit
-        // set_permissions re-asserts that on filesystems where mode-at-open
-        // didn't take effect (or where the file already existed with broader
-        // bits). Filesystems that don't accept Unix chmod at all (Docker
-        // bind-mounts of NTFS, network shares — #897) return EPERM. Treat
-        // that as a warning rather than failing the whole save: the file
-        // contents are written, and on Windows/macOS hosts the parent file
-        // system's native ACL model is doing the access control.
-        if let Err(err) = file.set_permissions(fs::Permissions::from_mode(0o600)) {
-            tracing::warn!(
-                target: "codesmith::config",
-                path = %path.display(),
-                error = %err,
-                "could not enforce 0o600 on config file; filesystem may \
-                 not support Unix chmod. File contents written; rely on \
-                 host ACLs for access control."
-            );
-        }
-    }
-    #[cfg(not(unix))]
-    {
-        fs::write(path, content)?;
     }
     Ok(())
 }
@@ -5077,51 +5286,27 @@ pub fn provider_is_self_hosted(provider: ApiProvider) -> bool {
 /// prompt for a key inline.
 #[must_use]
 pub fn has_api_key_for(config: &Config, provider: ApiProvider) -> bool {
-    let env_var = match provider {
-        ApiProvider::Deepseek => "DEEPSEEK_API_KEY",
-        ApiProvider::NvidiaNim => "NVIDIA_API_KEY",
-        ApiProvider::Openai => "OPENAI_API_KEY",
-        ApiProvider::Atlascloud => "ATLASCLOUD_API_KEY",
-        ApiProvider::WanjieArk => "WANJIE_ARK_API_KEY",
-        ApiProvider::Openrouter => "OPENROUTER_API_KEY",
-        ApiProvider::XiaomiMimo => "XIAOMI_MIMO_API_KEY",
-        ApiProvider::Novita => "NOVITA_API_KEY",
-        ApiProvider::Fireworks => "FIREWORKS_API_KEY",
-        ApiProvider::Siliconflow => "SILICONFLOW_API_KEY",
-        ApiProvider::Moonshot => "MOONSHOT_API_KEY",
-        ApiProvider::Sglang => "SGLANG_API_KEY",
-        ApiProvider::Vllm => "VLLM_API_KEY",
-        ApiProvider::Ollama => "OLLAMA_API_KEY",
-        ApiProvider::Volcengine => "VOLCENGINE_API_KEY",
-        ApiProvider::Anthropic => "ANTHROPIC_API_KEY",
-    };
-    if std::env::var(env_var).is_ok_and(|k| !k.trim().is_empty()) {
-        return true;
-    }
-    if matches!(provider, ApiProvider::NvidiaNim)
-        && std::env::var("NVIDIA_NIM_API_KEY").is_ok_and(|k| !k.trim().is_empty())
+    // The env table the auth commands and the runtime resolver share
+    // (`crate::provider_env_vars`, cross-checked against
+    // `codesmith_secrets::env_for` by a test in lib.rs). This probe kept a
+    // shorter list of its own: a documented alias (`ARK_API_KEY`,
+    // `CODESMITH_API_KEY`) read as "no key", and a utility model on that
+    // provider was dropped for lack of one.
+    if codesmith_config::ProviderKind::parse(provider.as_str()).is_some_and(crate::provider_env_set)
     {
         return true;
     }
-    if matches!(provider, ApiProvider::WanjieArk)
-        && (std::env::var("WANJIE_API_KEY").is_ok_and(|k| !k.trim().is_empty())
-            || std::env::var("WANJIE_MAAS_API_KEY").is_ok_and(|k| !k.trim().is_empty()))
-    {
-        return true;
-    }
-    if matches!(provider, ApiProvider::XiaomiMimo)
-        && (std::env::var("XIAOMI_API_KEY").is_ok_and(|k| !k.trim().is_empty())
-            || std::env::var("MIMO_API_KEY").is_ok_and(|k| !k.trim().is_empty()))
-    {
-        return true;
-    }
-    if matches!(provider, ApiProvider::Moonshot)
-        && std::env::var("KIMI_API_KEY").is_ok_and(|k| !k.trim().is_empty())
-    {
-        return true;
-    }
-    if matches!(provider, ApiProvider::Anthropic)
-        && std::env::var("CLAUDE_API_KEY").is_ok_and(|k| !k.trim().is_empty())
+    // A `[[providers.custom]]` entry carries its own key: it is the active
+    // route's credential when the caller asks about the provider its
+    // selector falls back to.
+    if config.custom_provider().is_some()
+        && provider == config.api_provider()
+        && config.custom_provider_entry().is_some_and(|entry| {
+            entry
+                .api_key
+                .as_deref()
+                .is_some_and(|k| !k.trim().is_empty())
+        })
     {
         return true;
     }
@@ -5171,6 +5356,25 @@ pub fn has_api_key_for(config: &Config, provider: ApiProvider) -> bool {
     }
 
     false
+}
+
+/// A provider's own configured key: the `[providers.<p>] api_key` entry,
+/// or the root `api_key` for DeepSeek (its legacy mirror). Never another
+/// provider's, and never the keyring sentinel — that names a stored secret
+/// the caller resolves through the secret store, not a key to hand over.
+pub(crate) fn configured_provider_api_key(
+    config: &Config,
+    provider: ApiProvider,
+) -> Option<String> {
+    let slot = config
+        .provider_config_for(provider)
+        .and_then(|entry| entry.api_key.as_deref());
+    let root = (provider == ApiProvider::Deepseek)
+        .then_some(config.api_key.as_deref())
+        .flatten();
+    slot.or(root)
+        .filter(|key| !key.trim().is_empty() && *key != API_KEYRING_SENTINEL)
+        .map(str::to_string)
 }
 
 const KIMI_CODE_CLIENT_ID: &str = "17e5f671-d194-4dfb-9706-5516cb48c098";
@@ -5327,60 +5531,6 @@ fn now_unix_secs() -> Option<f64> {
 #[must_use]
 pub fn kimi_cli_credentials_present() -> bool {
     kimi_cli_oauth_credentials_path().is_ok_and(|path| path.exists())
-}
-
-/// Clear the API key from config-file storage.
-///
-/// `/logout` calls this to wipe credentials so the next request can't
-/// silently use a stale config key (#343). The function strips the legacy
-/// root `api_key = ...` line *and* every `api_key` line nested in a
-/// `[providers.<name>]` table.
-///
-/// Environment variables (`DEEPSEEK_API_KEY`, etc.) are intentionally
-/// **not** unset — they are managed by the user's shell and outside the
-/// CLI's purview. `Config::provider_api_key`'s explicit-override path
-/// (Path 0) ensures a freshly-entered key still wins over a stale env
-/// var that lingers from a previous session.
-pub fn clear_api_key() -> Result<()> {
-    // Strip api_key lines from config.toml, including provider-scoped nested
-    // entries. Clearing a config file must not trigger platform credential
-    // prompts.
-    let config_path = default_config_path()
-        .context("Failed to resolve config path: home directory not found.")?;
-
-    if !config_path.exists() {
-        return Ok(());
-    }
-
-    let existing = fs::read_to_string(&config_path)?;
-    let mut result = String::new();
-
-    for line in existing.lines() {
-        // Match `api_key`, `api_key =`, `  api_key=`, etc. — anywhere it
-        // appears as the leading non-whitespace token.
-        let trimmed = line.trim_start();
-        if trimmed.strip_prefix("api_key").is_some_and(|rest| {
-            let rest = rest.trim_start();
-            rest.is_empty() || rest.starts_with('=')
-        }) {
-            continue;
-        }
-        result.push_str(line);
-        result.push('\n');
-    }
-
-    write_config_file_secure(&config_path, &result)
-        .with_context(|| format!("Failed to write config to {}", config_path.display()))?;
-    log_sensitive_event(
-        "credential.clear",
-        json!({
-            "backend": "config_file",
-            "config_path": config_path.display().to_string(),
-            "scope": "root_and_provider_keys",
-        }),
-    );
-
-    Ok(())
 }
 
 #[cfg(test)]
@@ -5940,7 +6090,7 @@ modle = "x"
         unsafe { env::set_var("CODESMITH_SEARCH_API_KEY", "search-env-key") };
         let mut config = Config::default();
 
-        apply_env_overrides(&mut config);
+        apply_env_overrides(&mut config).expect("env overrides apply");
 
         unsafe { EnvGuard::restore_var("CODESMITH_SEARCH_API_KEY", prev) };
         assert_eq!(
@@ -5962,7 +6112,7 @@ modle = "x"
             "default has no custom provider"
         );
 
-        apply_env_overrides(&mut config);
+        apply_env_overrides(&mut config).expect("env overrides apply");
 
         unsafe { EnvGuard::restore_var("CODESMITH_CUSTOM_PROVIDER", prev) };
         assert_eq!(config.custom_provider.as_deref(), Some("acme"));
@@ -5979,7 +6129,7 @@ modle = "x"
             ..Config::default()
         };
 
-        apply_env_overrides(&mut config);
+        apply_env_overrides(&mut config).expect("env overrides apply");
 
         unsafe { EnvGuard::restore_var("CODESMITH_CUSTOM_PROVIDER", prev) };
         // trimmed; env wins over the file selector.
@@ -5996,7 +6146,7 @@ modle = "x"
             ..Config::default()
         };
 
-        apply_env_overrides(&mut config);
+        apply_env_overrides(&mut config).expect("env overrides apply");
 
         unsafe { EnvGuard::restore_var("CODESMITH_CUSTOM_PROVIDER", prev) };
         // empty env value does not clobber the config-file selector.
@@ -6859,6 +7009,17 @@ modle = "x"
         // sources used by `Config::provider_api_key` (in-memory override,
         // env var, config-file slot).
         let _lock = lock_test_env();
+        let tmp = tempfile::tempdir()?;
+        let _guard = EnvGuard::new(tmp.path());
+        // A DeepSeek key source EnvGuard does not cover.
+        let _knobs = KnobGuard::new(&["CODESMITH_API_KEY"]);
+        // Control: no key anywhere reads as none, so each yes below comes
+        // from the slot it names and not from the shell.
+        assert!(
+            !has_api_key(&Config::default()),
+            "no key anywhere must read as no key"
+        );
+
         // Explicit in-memory key wins over every other source per
         // `Config::provider_api_key`'s "Path 0" override.
         let cfg = Config {
@@ -6871,17 +7032,11 @@ modle = "x"
         );
 
         // Env var path.
-        let env_cfg = Config::default();
-        unsafe {
-            std::env::set_var("DEEPSEEK_API_KEY", "sk-test-from-env");
-        }
+        let _env = EnvVarGuard::set("DEEPSEEK_API_KEY", "sk-test-from-env");
         assert!(
-            has_api_key(&env_cfg),
+            has_api_key(&Config::default()),
             "env-var key must be detected even with empty config"
         );
-        unsafe {
-            std::env::remove_var("DEEPSEEK_API_KEY");
-        }
         Ok(())
     }
 
@@ -6932,7 +7087,13 @@ modle = "x"
     }
 
     #[test]
-    fn has_api_key_uses_active_provider_scoped_config_key() {
+    fn has_api_key_uses_active_provider_scoped_config_key() -> Result<()> {
+        // The environment is consulted first. EnvGuard clears every
+        // provider key: without it an exported key answers for a config
+        // slot the test is named for and never reaches.
+        let _lock = lock_test_env();
+        let tmp = tempfile::tempdir()?;
+        let _guard = EnvGuard::new(tmp.path());
         for provider in [
             "openai",
             "wanjie-ark",
@@ -6941,6 +7102,13 @@ modle = "x"
             "fireworks",
             "siliconflow",
         ] {
+            // Control: the same provider with no key anywhere.
+            let keyless = Config {
+                provider: Some(provider.to_string()),
+                ..Config::default()
+            };
+            assert!(!has_api_key(&keyless), "{provider}: no key anywhere");
+
             let config = config_with_provider_scoped_key(provider, "provider-config-key");
 
             assert!(
@@ -6948,6 +7116,7 @@ modle = "x"
                 "active provider config key must satisfy onboarding auth check for {provider}"
             );
         }
+        Ok(())
     }
 
     #[test]
@@ -6983,8 +7152,21 @@ modle = "x"
     }
 
     #[test]
-    fn has_api_key_uses_root_config_key_for_deepseek_variants() {
+    fn has_api_key_uses_root_config_key_for_deepseek_variants() -> Result<()> {
+        // The environment is consulted first; `CODESMITH_API_KEY` is a
+        // DeepSeek key source EnvGuard does not cover.
+        let _lock = lock_test_env();
+        let tmp = tempfile::tempdir()?;
+        let _guard = EnvGuard::new(tmp.path());
+        let _knobs = KnobGuard::new(&["CODESMITH_API_KEY"]);
         for provider in ["deepseek", "deepseek-cn"] {
+            // Control: the same provider with no key anywhere.
+            let keyless = Config {
+                provider: Some(provider.to_string()),
+                ..Config::default()
+            };
+            assert!(!has_api_key(&keyless), "{provider}: no key anywhere");
+
             let config = Config {
                 provider: Some(provider.to_string()),
                 api_key: Some("root-config-key".to_string()),
@@ -6996,61 +7178,6 @@ modle = "x"
                 "root config api_key must satisfy onboarding auth check for {provider}"
             );
         }
-    }
-
-    /// Regression for #343: clear_api_key strips both the root `api_key`
-    /// and any nested `[providers.<name>].api_key` lines from config.toml
-    /// so a stale credential can't shadow a fresh login.
-    #[test]
-    fn clear_api_key_strips_root_and_provider_scoped_keys() -> Result<()> {
-        let _lock = lock_test_env();
-        let nanos = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap()
-            .as_nanos();
-        let temp_root = env::temp_dir().join(format!(
-            "codesmith-cli-clear-{}-{}",
-            std::process::id(),
-            nanos
-        ));
-        fs::create_dir_all(&temp_root)?;
-        let _guard = EnvGuard::new(&temp_root);
-
-        let config_dir = temp_root.join(".codesmith");
-        fs::create_dir_all(&config_dir)?;
-        let config_path = config_dir.join("config.toml");
-        fs::write(
-            &config_path,
-            r#"api_key = "old-root-key"
-default_text_model = "deepseek-v4-flash"
-
-[providers.deepseek]
-api_key = "old-provider-key"
-base_url = "https://api.deepseek.com"
-
-[providers.openrouter]
-api_key = "old-openrouter-key"
-"#,
-        )?;
-
-        clear_api_key()?;
-
-        let after = fs::read_to_string(&config_path)?;
-        assert!(
-            !after.contains("old-root-key"),
-            "root api_key must be stripped: {after}"
-        );
-        assert!(
-            !after.contains("old-provider-key"),
-            "provider-scoped codesmith key must be stripped: {after}"
-        );
-        assert!(
-            !after.contains("old-openrouter-key"),
-            "provider-scoped openrouter key must be stripped: {after}"
-        );
-        // Non-credential lines must survive.
-        assert!(after.contains("default_text_model"));
-        assert!(after.contains("base_url"));
         Ok(())
     }
 
@@ -7499,16 +7626,40 @@ api_key = "old-openrouter-key"
         ensure_parent_dir(&home_config)?;
         fs::write(&home_config, "api_key = \"home-key\"\n")?;
 
-        // Safety: test-only environment mutation guarded by a global mutex.
-        unsafe {
-            env::set_var(
-                "CODESMITH_CONFIG_PATH",
-                temp_root.join("missing-config.toml").as_os_str(),
-            );
+        let missing = temp_root.join("missing-config.toml");
+        let home = home_config_path().expect("EnvGuard points the home config at the temp root");
+
+        // `$CODESMITH_CONFIG_PATH` names no file and a home config exists:
+        // `Config::load` runs on the home config instead. Pinned as what
+        // the code does today — the explicit `--config` branch and the
+        // workspace-trust store (`default_config_path`) do not fall back,
+        // and whether the operator's path should fail loud instead is an
+        // open product question; this assertion changes with the answer.
+        {
+            let _env = EnvVarGuard::set("CODESMITH_CONFIG_PATH", missing.clone());
+            assert_eq!(resolve_load_config_path(None), Some(home.clone()));
+            let config = Config::load(None, None)?;
+            assert_eq!(config.api_key.as_deref(), Some("home-key"));
         }
 
-        let config = Config::load(None, None)?;
-        assert_eq!(config.api_key.as_deref(), Some("home-key"));
+        // An existing env path is the config; the home file is not read.
+        let env_config = temp_root.join("env-config.toml");
+        fs::write(&env_config, "api_key = \"env-key\"\n")?;
+        {
+            let _env = EnvVarGuard::set("CODESMITH_CONFIG_PATH", env_config.clone());
+            assert_eq!(resolve_load_config_path(None), Some(env_config.clone()));
+            let config = Config::load(None, None)?;
+            assert_eq!(config.api_key.as_deref(), Some("env-key"));
+        }
+
+        // Neither file exists: the env path is returned as given, so the
+        // load yields defaults there — where first-run creation writes.
+        fs::remove_file(&home)?;
+        {
+            let _env = EnvVarGuard::set("CODESMITH_CONFIG_PATH", missing.clone());
+            assert_eq!(resolve_load_config_path(None), Some(missing.clone()));
+            Config::load(None, None)?;
+        }
         Ok(())
     }
 
@@ -7581,10 +7732,60 @@ api_key = "old-openrouter-key"
             api_key: Some("from-config-file".to_string()),
             ..Default::default()
         };
-        apply_env_overrides(&mut config);
+        apply_env_overrides(&mut config).expect("env overrides apply");
 
         assert_eq!(config.api_key.as_deref(), Some("from-config-file"));
         config.validate()?;
+        Ok(())
+    }
+
+    /// Found in the review: an `OPENAI_MODEL=` left unfilled in a copied
+    /// `.env` became `Some("")` and every request went out with an empty
+    /// model id.
+    #[test]
+    fn an_empty_provider_model_env_keeps_the_configured_model() -> Result<()> {
+        let _lock = lock_test_env();
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let temp_root = env::temp_dir().join(format!(
+            "codesmith-cli-empty-model-env-{}-{}",
+            std::process::id(),
+            nanos
+        ));
+        fs::create_dir_all(&temp_root)?;
+        let _guard = EnvGuard::new(&temp_root);
+
+        // Safety: test-only environment mutation guarded by a global mutex.
+        unsafe {
+            env::set_var("OPENAI_MODEL", "");
+            env::set_var("VLLM_MODEL", "");
+        }
+        let mut config = Config {
+            provider: Some("openai".to_string()),
+            providers: Some(ProvidersConfig {
+                openai: ProviderConfig {
+                    model: Some("file-model".to_string()),
+                    ..Default::default()
+                },
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        apply_env_overrides(&mut config).expect("env overrides apply");
+        assert_eq!(config.default_model(), "file-model");
+
+        config.provider = Some("vllm".to_string());
+        apply_env_overrides(&mut config).expect("env overrides apply");
+        assert!(
+            config
+                .providers
+                .as_ref()
+                .and_then(|providers| providers.vllm.model.as_ref())
+                .is_none(),
+            "a blank VLLM_MODEL writes nothing"
+        );
         Ok(())
     }
 
@@ -7607,7 +7808,7 @@ api_key = "old-openrouter-key"
             env::set_var("DEEPSEEK_API_KEY", "env-key");
         }
         let mut config = Config::default();
-        apply_env_overrides(&mut config);
+        apply_env_overrides(&mut config).expect("env overrides apply");
 
         assert_eq!(config.api_key, None);
         assert_eq!(config.provider_api_key()?, "env-key");
@@ -7694,16 +7895,12 @@ api_key = "old-openrouter-key"
     fn default_context_seams_are_opt_in() {
         let config = Config::default();
         assert!(!config.context.enabled.unwrap_or(false));
-        assert_eq!(config.context.l1_threshold.unwrap_or(192_000), 192_000);
-        assert_eq!(config.context.cycle_threshold.unwrap_or(768_000), 768_000);
-        assert_eq!(
-            config
-                .context
-                .seam_model
-                .as_deref()
-                .unwrap_or("deepseek-v4-flash"),
-            "deepseek-v4-flash"
-        );
+        // The config table leaves every seam knob unset: each default is
+        // the consumer's (`seam_manager::DEFAULT_*`), applied where the
+        // value is read — so what the config holds for each is "unset".
+        assert!(config.context.l1_threshold.is_none());
+        assert!(config.context.cycle_threshold.is_none());
+        assert!(config.context.seam_model.is_none());
     }
 
     #[test]
@@ -7811,6 +8008,34 @@ api_key = "old-openrouter-key"
     }
 
     #[test]
+    fn retry_total_timeout_reaches_the_retry_config() {
+        let config: Config = toml::from_str("[retry]\ntotal_timeout = 12.5\n").expect("config");
+        let retry = codesmith_agent::llm_client::RetryConfig::from(config.retry_policy());
+        assert_eq!(retry.total_timeout, 12.5);
+
+        // Unset: no cap.
+        let retry =
+            codesmith_agent::llm_client::RetryConfig::from(Config::default().retry_policy());
+        assert_eq!(retry.total_timeout, 0.0);
+    }
+
+    #[test]
+    fn retry_total_timeout_rejects_negative_and_nan() {
+        for bad in ["-1", "nan", "-inf"] {
+            let config: Config =
+                toml::from_str(&format!("[retry]\ntotal_timeout = {bad}\n")).expect("config");
+            let err = config.validate().expect_err("must fail loud at load");
+            assert!(
+                err.to_string().contains("[retry] total_timeout"),
+                "{bad}: {err}"
+            );
+        }
+        // `inf` is the TOML spelling of "no cap".
+        let config: Config = toml::from_str("[retry]\ntotal_timeout = inf\n").expect("config");
+        config.validate().expect("+inf is no cap");
+    }
+
+    #[test]
     fn turn_executor_selects_builtin_and_defers_id_validation_to_assembly() -> Result<()> {
         // Default resolves to the builtin loop.
         assert_eq!(Config::default().turn_executor_id(), "builtin".to_string());
@@ -7869,6 +8094,10 @@ api_key = "old-openrouter-key"
     #[test]
     fn loopback_deepseek_base_url_runs_without_api_key() -> Result<()> {
         let _lock = lock_test_env();
+        // With `DEEPSEEK_API_KEY` exported the resolver below reads it
+        // before the loopback rule; the guard keeps the answer the test's.
+        let tmp = tempfile::tempdir()?;
+        let _guard = EnvGuard::new(tmp.path());
         let config = Config {
             base_url: Some("http://127.0.0.1:8000/v1".to_string()),
             ..Default::default()
@@ -7971,6 +8200,29 @@ http_headers = { "X-Model-Provider-Id" = "tongyi" }
             headers.get("X-Shared").map(String::as_str),
             Some("provider")
         );
+
+        // Found in the review: with a custom entry selected, the fallback
+        // table's headers were merged in and sent to the other endpoint.
+        let custom = Config {
+            custom_provider: Some("gw".to_string()),
+            providers: Some(ProvidersConfig {
+                deepseek: ProviderConfig {
+                    http_headers: Some(HashMap::from([("X-Dept".to_string(), "a".to_string())])),
+                    ..Default::default()
+                },
+                custom: vec![CustomProviderConfig {
+                    id: "gw".to_string(),
+                    ..Default::default()
+                }],
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        assert!(
+            !custom.http_headers().contains_key("X-Dept"),
+            "a custom gateway does not inherit the builtin table's headers: {:?}",
+            custom.http_headers()
+        );
     }
 
     #[test]
@@ -8010,6 +8262,14 @@ http_headers = { "X-Model-Provider-Id" = "from-file" }
                 .map(String::as_str),
             Some("from-env")
         );
+        // Found in the review: a malformed value was dropped silently —
+        // no header applied, nothing printed.
+        unsafe {
+            env::set_var("CODESMITH_HTTP_HEADERS", "Authorization: Bearer abc");
+        }
+        let err = Config::load(None, None).expect_err("a malformed header list fails loud");
+        let err = format!("{err:#}");
+        assert!(err.contains("Authorization: Bearer abc"), "{err}");
         unsafe {
             env::remove_var("CODESMITH_HTTP_HEADERS");
         }
@@ -8429,15 +8689,14 @@ model = "account-model-id"
         fs::create_dir_all(&temp_root)?;
         let _guard = EnvGuard::new(&temp_root);
 
-        // Safety: test-only environment mutation guarded by a global mutex.
-        unsafe {
-            env::set_var("CODESMITH_PROVIDER", "anthropic");
-            env::set_var("ANTHROPIC_API_KEY", "anthropic-env-key");
-            env::set_var(
-                "ANTHROPIC_BASE_URL",
-                "https://token-plan.cn-beijing.maas.aliyuncs.com/apps/anthropic",
-            );
-        }
+        // `EnvGuard` does not save the ANTHROPIC_* pair: each value rides an
+        // `EnvVarGuard` so it is restored when this test returns.
+        let _provider = EnvVarGuard::set("CODESMITH_PROVIDER", "anthropic");
+        let _api_key = EnvVarGuard::set("ANTHROPIC_API_KEY", "anthropic-env-key");
+        let _base_url = EnvVarGuard::set(
+            "ANTHROPIC_BASE_URL",
+            "https://token-plan.cn-beijing.maas.aliyuncs.com/apps/anthropic",
+        );
 
         let config = Config::load(None, None)?;
         assert_eq!(config.api_provider(), ApiProvider::Anthropic);
@@ -8447,6 +8706,34 @@ model = "account-model-id"
             "https://token-plan.cn-beijing.maas.aliyuncs.com/apps/anthropic"
         );
         Ok(())
+    }
+
+    /// The test above used to leave `ANTHROPIC_API_KEY` and
+    /// `ANTHROPIC_BASE_URL` exported for the rest of the process — `EnvGuard`
+    /// never saved them — so a later test reading the Anthropic key
+    /// (`utility_provider_own_key_reads_the_providers_config_and_env`) saw a
+    /// key nobody set. Run as a function, it must leave both as it found them.
+    #[test]
+    fn anthropic_env_test_leaves_the_anthropic_environment_as_it_found_it() {
+        let before = {
+            let _lock = lock_test_env();
+            (
+                env::var_os("ANTHROPIC_API_KEY"),
+                env::var_os("ANTHROPIC_BASE_URL"),
+            )
+        };
+        anthropic_provider_reads_anthropic_base_url_env().expect("the env test itself passes");
+        let _lock = lock_test_env();
+        assert_eq!(
+            env::var_os("ANTHROPIC_API_KEY"),
+            before.0,
+            "ANTHROPIC_API_KEY was left exported"
+        );
+        assert_eq!(
+            env::var_os("ANTHROPIC_BASE_URL"),
+            before.1,
+            "ANTHROPIC_BASE_URL was left exported"
+        );
     }
 
     #[test]
@@ -8572,6 +8859,37 @@ model = "glm-5"
             Some("glm-4.6")
         );
         assert_eq!(openai.default_model(), "glm-4.6");
+    }
+
+    /// Found in the review: with `custom_provider = "acme"` the override
+    /// was folded into the fallback table's slot, and `default_model()`
+    /// reads the entry first — `--model glm-4.6` was accepted and dropped.
+    #[test]
+    fn set_explicit_model_override_targets_the_custom_entry() {
+        let mut config = Config {
+            custom_provider: Some("acme".to_string()),
+            providers: Some(ProvidersConfig {
+                custom: vec![CustomProviderConfig {
+                    id: "acme".to_string(),
+                    model: Some("glm-5".to_string()),
+                    ..Default::default()
+                }],
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        config.set_explicit_model_override("glm-4.6".to_string());
+        assert_eq!(
+            config
+                .custom_provider_entry()
+                .and_then(|entry| entry.model.as_deref()),
+            Some("glm-4.6")
+        );
+        assert_eq!(config.default_model(), "glm-4.6");
+        assert_eq!(
+            config.default_text_model, None,
+            "the root slot is untouched"
+        );
     }
 
     #[test]
@@ -8957,6 +9275,55 @@ model = "qwen2.5-coder:7b"
         Ok(())
     }
 
+    /// Found in the review: `VLLM_MODEL` wrote the legacy root slot, which
+    /// `default_model()` reads only when the provider's own slot is empty
+    /// — with `[providers.vllm] model` set the var had no effect.
+    #[test]
+    fn provider_model_env_reaches_the_provider_slot() -> Result<()> {
+        let _lock = lock_test_env();
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let temp_root = env::temp_dir().join(format!(
+            "codesmith-cli-provider-model-env-{}-{}",
+            std::process::id(),
+            nanos
+        ));
+        fs::create_dir_all(&temp_root)?;
+        let _guard = EnvGuard::new(&temp_root);
+
+        // Safety: test-only environment mutation guarded by a global mutex.
+        unsafe {
+            env::set_var("VLLM_MODEL", "env-model");
+            env::set_var("NVIDIA_NIM_MODEL", "nim-env-model");
+        }
+        let mut config = Config {
+            providers: Some(ProvidersConfig {
+                vllm: ProviderConfig {
+                    model: Some("file-model".to_string()),
+                    ..Default::default()
+                },
+                nvidia_nim: ProviderConfig {
+                    model: Some("nim-file-model".to_string()),
+                    ..Default::default()
+                },
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+
+        config.provider = Some("vllm".to_string());
+        apply_env_overrides(&mut config).expect("env overrides apply");
+        assert_eq!(config.default_model(), "env-model");
+
+        config.provider = Some("nvidia-nim".to_string());
+        config.providers.as_mut().unwrap().vllm.model = None;
+        apply_env_overrides(&mut config).expect("env overrides apply");
+        assert_eq!(config.default_model(), "nim-env-model");
+        Ok(())
+    }
+
     #[test]
     fn vllm_env_resolves_reported_lan_http_endpoint_and_model() -> Result<()> {
         let _lock = lock_test_env();
@@ -9189,6 +9556,70 @@ base_url = "https://or-table.example/v1"
         assert_eq!(config.api_provider(), ApiProvider::Openrouter);
         assert_eq!(config.provider_api_key()?, "or-table-key");
         assert_eq!(config.provider_base_url(), "https://or-table.example/v1");
+        Ok(())
+    }
+
+    /// A `<PROVIDER>_BASE_URL` left in the shell is a fallback after the
+    /// config file, like the API key.
+    #[test]
+    fn provider_base_url_env_falls_back_after_the_config_file() -> Result<()> {
+        let _lock = lock_test_env();
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let temp_root = env::temp_dir().join(format!(
+            "codesmith-cli-env-after-file-{}-{}",
+            std::process::id(),
+            nanos
+        ));
+        fs::create_dir_all(&temp_root)?;
+        let _guard = EnvGuard::new(&temp_root);
+        let config_path = temp_root.join(".codesmith").join("config.toml");
+        ensure_parent_dir(&config_path)?;
+        let load = |file: &str| -> Result<String> {
+            fs::write(&config_path, file)?;
+            Ok(Config::load(None, None)?.provider_base_url())
+        };
+
+        // Safety: test-only environment mutation guarded by a global mutex.
+        unsafe {
+            env::set_var("CODESMITH_PROVIDER", "openrouter");
+            env::set_var("OPENROUTER_BASE_URL", "https://stale.example/v1");
+        }
+
+        // The file names an address: the exported one does not replace it.
+        assert_eq!(
+            load("[providers.openrouter]\nbase_url = \"https://or-file.example/v1\"\n")?,
+            "https://or-file.example/v1"
+        );
+        // The file names none: the exported one fills the slot.
+        assert_eq!(
+            load("[providers.openrouter]\n")?,
+            "https://stale.example/v1"
+        );
+
+        // The legacy root `base_url` counts as the file's address for NIM.
+        // Safety: test-only environment mutation guarded by a global mutex.
+        unsafe {
+            env::set_var("CODESMITH_PROVIDER", "nvidia-nim");
+            env::set_var("NVIDIA_NIM_BASE_URL", "https://stale-nim.example/v1");
+        }
+        assert_eq!(
+            load("base_url = \"https://integrate.api.nvidia.com/v1\"\n")?,
+            "https://integrate.api.nvidia.com/v1"
+        );
+
+        // `CODESMITH_BASE_URL` is the launcher's `--base-url` handoff: CLI
+        // level, still ahead of the file.
+        // Safety: test-only environment mutation guarded by a global mutex.
+        unsafe {
+            env::set_var("CODESMITH_BASE_URL", "https://handoff.example/v1");
+        }
+        assert_eq!(
+            load("[providers.nvidia_nim]\nbase_url = \"https://nim-file.example/v1\"\n")?,
+            "https://handoff.example/v1"
+        );
         Ok(())
     }
 
@@ -9620,6 +10051,42 @@ api_key = "moonshot-platform-key"
         assert!(has_api_key_for(&config, ApiProvider::Novita));
         assert!(has_api_key_for(&config, ApiProvider::Siliconflow));
         assert!(!has_api_key_for(&config, ApiProvider::Openrouter));
+
+        // Found in the review: a documented alias read as "no key" here.
+        // Safety: test-only environment mutation guarded by a global mutex.
+        unsafe {
+            env::set_var("ARK_API_KEY", "ark-alias");
+            env::set_var("CODESMITH_API_KEY", "app-key");
+        }
+        assert!(
+            has_api_key_for(&config, ApiProvider::Volcengine),
+            "ARK_API_KEY is a documented volcengine key"
+        );
+        assert!(
+            has_api_key_for(&config, ApiProvider::NvidiaNim),
+            "CODESMITH_API_KEY is an app-wide fallback for nvidia-nim"
+        );
+        unsafe {
+            env::remove_var("ARK_API_KEY");
+            env::remove_var("CODESMITH_API_KEY");
+        }
+        // The selected custom entry's own key is the active route's key —
+        // and nobody else's.
+        let mut custom = Config {
+            custom_provider: Some("acme".to_string()),
+            ..Default::default()
+        };
+        assert!(!has_api_key_for(&custom, custom.api_provider()));
+        custom.providers = Some(ProvidersConfig {
+            custom: vec![CustomProviderConfig {
+                id: "acme".to_string(),
+                api_key: Some("sk-acme".to_string()),
+                ..Default::default()
+            }],
+            ..Default::default()
+        });
+        assert!(has_api_key_for(&custom, custom.api_provider()));
+        assert!(!has_api_key_for(&custom, ApiProvider::Novita));
         Ok(())
     }
 
@@ -9649,17 +10116,33 @@ api_key = "moonshot-platform-key"
         // provider is `Deepseek`, and the legacy `[providers.deepseek_cn]`
         // table is surfaced via the read-side fallback in `has_api_key_for`.
         assert!(has_api_key_for(&config, ApiProvider::Deepseek));
+        // …and the resolver returns the key the probe reports (found in the
+        // review: it did not).
+        assert_eq!(config.provider_api_key()?, "cn-file-key");
         Ok(())
     }
 
     #[test]
-    fn has_api_key_for_uses_root_config_key_for_deepseek_variants() {
+    fn has_api_key_for_uses_root_config_key_for_deepseek_variants() -> Result<()> {
+        // The environment is consulted first; `CODESMITH_API_KEY` is a
+        // DeepSeek key source EnvGuard does not cover.
+        let _lock = lock_test_env();
+        let tmp = tempfile::tempdir()?;
+        let _guard = EnvGuard::new(tmp.path());
+        let _knobs = KnobGuard::new(&["CODESMITH_API_KEY"]);
+        // Control: with no root key and no key in the environment.
+        assert!(
+            !has_api_key_for(&Config::default(), ApiProvider::Deepseek),
+            "no key anywhere must read as no key"
+        );
+
         let config = Config {
             api_key: Some("root-config-key".to_string()),
             ..Config::default()
         };
 
         assert!(has_api_key_for(&config, ApiProvider::Deepseek));
+        Ok(())
     }
 
     #[test]
@@ -9928,6 +10411,47 @@ model = "deepseek-ai/deepseek-v4-pro"
         );
     }
 
+    /// Found in the review: the vision table inherited only the root
+    /// `api_key` — DeepSeek's legacy slot — so with any other main provider
+    /// every image request went out with an empty bearer.
+    #[test]
+    fn vision_model_inherits_the_active_providers_key() {
+        let vision = VisionModelConfig {
+            model: "gpt-4o-mini".to_string(),
+            api_key: None,
+            base_url: None,
+        };
+        let config = Config {
+            provider: Some("openai".to_string()),
+            providers: Some(ProvidersConfig {
+                openai: ProviderConfig {
+                    api_key: Some("sk-openai".to_string()),
+                    ..Default::default()
+                },
+                ..Default::default()
+            }),
+            vision_model: Some(vision.clone()),
+            ..Default::default()
+        };
+        let key = |config: &Config| {
+            config
+                .vision_model_config()
+                .and_then(|vision| vision.api_key)
+        };
+        assert_eq!(key(&config).as_deref(), Some("sk-openai"));
+
+        // Its own key still wins.
+        let own = VisionModelConfig {
+            api_key: Some("sk-vision".to_string()),
+            ..vision
+        };
+        let config = Config {
+            vision_model: Some(own),
+            ..config
+        };
+        assert_eq!(key(&config).as_deref(), Some("sk-vision"));
+    }
+
     #[test]
     fn vision_supported_prefers_provider_override_then_matrix() -> Result<()> {
         let _lock = lock_test_env();
@@ -10118,8 +10642,10 @@ display_model = "behind-the-gateway"
         );
         assert_eq!(config.model_display_name(), Some("behind-the-gateway"));
 
-        // A large override drives the proportional trigger: a 500K gateway
-        // window compacts at 4/5 of the window (400_000), not window − 33K.
+        // A large override still drives the trigger, now through the preflight
+        // budget: a 500K window reserves the full 262K turn output, so the
+        // trigger is (500,000 − 262,144 − 1,024 − 13,000) × 2/3 — not
+        // window − 33K.
         fs::write(
             &config_path,
             r#"api_key = "codesmith-test-key"
@@ -10136,7 +10662,245 @@ context_window = 500000
             config.effective_context_window("claude-sonnet-4-5"),
             Some(500_000)
         );
-        assert_eq!(config.compaction_threshold("claude-sonnet-4-5"), 400_000);
+        assert_eq!(config.compaction_threshold("claude-sonnet-4-5"), 149_221);
+        Ok(())
+    }
+
+    /// The clean auto-compaction trigger must never sit above what the
+    /// capacity preflight lets through. On windows of 200K and up the old
+    /// table formula (window − 33K, capped at 4/5) did: the forced emergency
+    /// compaction — no pins, no `SessionBeforeCompact`, no strategy — always
+    /// fired first, and the threshold `/autocompact` printed was unreachable.
+    /// The trigger is bounded by the preflight's own budget function, here
+    /// through the production entry `Config::compaction_threshold`, and it
+    /// keeps the 13K buffer under that budget for what the preflight counts
+    /// on top of the transcript.
+    #[test]
+    fn compaction_threshold_never_exceeds_the_preflight_budget() -> Result<()> {
+        use codesmith_agent_runtime::engine::context_input_budget_for_window;
+
+        let _lock = lock_test_env();
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .expect("clock after the epoch")
+            .as_nanos();
+        let temp_root = env::temp_dir().join(format!(
+            "codesmith-cli-trigger-under-budget-{}-{}",
+            std::process::id(),
+            nanos
+        ));
+        fs::create_dir_all(&temp_root)?;
+        let _guard = EnvGuard::new(&temp_root);
+        let config_path = temp_root.join(".codesmith").join("config.toml");
+        ensure_parent_dir(&config_path)?;
+
+        for (provider, model, base_url, window_override, expected_window) in [
+            // 128K is not regressed: an id no table knows resolves to the
+            // legacy 128K window, whose tightened table trigger already fit.
+            (
+                "openai",
+                "totally-unknown-model-xyz",
+                "https://gateway.example.com/v1",
+                None,
+                128_000u32,
+            ),
+            (
+                "anthropic",
+                "glm-5.3",
+                "https://open.bigmodel.cn/api/anthropic",
+                None,
+                200_000,
+            ),
+            (
+                "openai",
+                "totally-unknown-model-xyz",
+                "https://gateway.example.com/v1",
+                Some(200_000),
+                200_000,
+            ),
+            (
+                "anthropic",
+                "glm-5.3",
+                "https://open.bigmodel.cn/api/anthropic",
+                Some(500_000),
+                500_000,
+            ),
+            (
+                "deepseek",
+                "deepseek-v4-pro",
+                "https://api.deepseek.com/beta",
+                None,
+                1_000_000,
+            ),
+        ] {
+            let override_line = window_override.map_or(String::new(), |window| {
+                format!("context_window = {window}\n")
+            });
+            fs::write(
+                &config_path,
+                format!(
+                    "api_key = \"codesmith-test-key\"\nprovider = \"{provider}\"\n\n\
+                     [providers.{provider}]\nbase_url = \"{base_url}\"\nmodel = \"{model}\"\n\
+                     {override_line}"
+                ),
+            )?;
+            let config = Config::load(None, None)?;
+            assert_eq!(
+                config.effective_context_window(model),
+                Some(expected_window),
+                "{model}"
+            );
+            let budget =
+                context_input_budget_for_window(expected_window, config.api_provider(), model)
+                    .expect("a resolved window always has a budget");
+            let threshold = config.compaction_threshold(model);
+            assert!(
+                threshold * 3 / 2 + 13_000 <= budget,
+                "{model} @ {expected_window}: trigger {threshold} × 3/2 plus the 13K buffer \
+                 exceeds the preflight budget {budget}"
+            );
+        }
+        Ok(())
+    }
+
+    /// A user/assistant transcript of messages of roughly 2K tokens whose raw
+    /// token estimate is the first value above `raw_tokens`: the state the
+    /// trigger fires in, holding nothing the trigger does not count (no
+    /// kept-recent tail, no thinking blocks).
+    fn transcript_reaching(raw_tokens: usize) -> Vec<crate::models::Message> {
+        use crate::models::{ContentBlock, Message};
+        use codesmith_agent_runtime::compaction::estimate_text_tokens_conservative;
+
+        let message = |role: &str, text: String| Message {
+            role: role.to_string(),
+            content: vec![ContentBlock::Text {
+                text,
+                cache_control: None,
+            }],
+        };
+        let filler = "x".repeat(8_000);
+        let per_message = estimate_text_tokens_conservative(&filler);
+        let full = raw_tokens / per_message;
+        // The last message closes the remaining distance: the shortest text
+        // whose estimate exceeds it.
+        let rest = raw_tokens - full * per_message;
+        let (mut low, mut high) = (0usize, filler.len());
+        while low < high {
+            let mid = (low + high) / 2;
+            if estimate_text_tokens_conservative(&"x".repeat(mid)) > rest {
+                high = mid;
+            } else {
+                low = mid + 1;
+            }
+        }
+        (0..=full)
+            .map(|index| {
+                let role = if index.is_multiple_of(2) {
+                    "user"
+                } else {
+                    "assistant"
+                };
+                let text = if index == full {
+                    "x".repeat(low)
+                } else {
+                    filler.clone()
+                };
+                message(role, text)
+            })
+            .collect()
+    }
+
+    /// The trigger must clear the preflight *with what the preflight counts
+    /// on top of it*. At the first step of a turn there is no usage anchor,
+    /// so the preflight estimates the whole request — the transcript × 3/2
+    /// plus the unscaled system prompt and per-message framing — while the
+    /// trigger measures the transcript alone. With the cap at exactly
+    /// budget × 2/3 the preflight tripped first from a few thousand raw
+    /// tokens below the trigger and took the emergency path; the cap now
+    /// keeps 13K of the preflight's estimate free for that overhead.
+    ///
+    /// The request here is the smallest one that reaches the trigger under
+    /// the default Agent-mode system prompt: messages of roughly 2K tokens,
+    /// no kept-recent tail, no thinking blocks. Those compete for the same
+    /// 13K (see the known limitation on `compaction_threshold_for_window`).
+    #[test]
+    fn compaction_trigger_clears_the_unanchored_preflight_at_the_turn_start() -> Result<()> {
+        use crate::app_state::AppMode;
+        use crate::models::SystemPrompt;
+        use codesmith_agent_runtime::engine::context_input_budget_for_window;
+        use codesmith_agent_runtime::prompts::{Personality, compose_prompt};
+
+        let _lock = lock_test_env();
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .expect("clock after the epoch")
+            .as_nanos();
+        let temp_root = env::temp_dir().join(format!(
+            "codesmith-cli-trigger-clears-preflight-{}-{}",
+            std::process::id(),
+            nanos
+        ));
+        fs::create_dir_all(&temp_root)?;
+        let _guard = EnvGuard::new(&temp_root);
+        let config_path = temp_root.join(".codesmith").join("config.toml");
+        ensure_parent_dir(&config_path)?;
+
+        for (provider, model, base_url, window_override, expected_window) in [
+            (
+                "anthropic",
+                "glm-5.3",
+                "https://open.bigmodel.cn/api/anthropic",
+                None,
+                200_000u32,
+            ),
+            (
+                "anthropic",
+                "glm-5.3",
+                "https://open.bigmodel.cn/api/anthropic",
+                Some(500_000),
+                500_000,
+            ),
+            (
+                "deepseek",
+                "deepseek-v4-pro",
+                "https://api.deepseek.com/beta",
+                None,
+                1_000_000,
+            ),
+        ] {
+            let override_line = window_override.map_or(String::new(), |window| {
+                format!("context_window = {window}\n")
+            });
+            fs::write(
+                &config_path,
+                format!(
+                    "api_key = \"codesmith-test-key\"\nprovider = \"{provider}\"\n\n\
+                     [providers.{provider}]\nbase_url = \"{base_url}\"\nmodel = \"{model}\"\n\
+                     {override_line}"
+                ),
+            )?;
+            let config = Config::load(None, None)?;
+            assert_eq!(
+                config.effective_context_window(model),
+                Some(expected_window),
+                "{model}"
+            );
+            let budget =
+                context_input_budget_for_window(expected_window, config.api_provider(), model)
+                    .expect("a resolved window always has a budget");
+            let threshold = config.compaction_threshold(model);
+            let transcript = transcript_reaching(threshold);
+            let system = SystemPrompt::Text(compose_prompt(AppMode::Agent, Personality::Calm));
+            let preflight =
+                crate::compaction::estimate_input_tokens_conservative(&transcript, Some(&system));
+            assert!(
+                preflight <= budget,
+                "{model} @ {expected_window}: the transcript sitting at the trigger \
+                 ({threshold} raw tokens in {} messages) estimates {preflight} against the \
+                 preflight budget {budget}",
+                transcript.len()
+            );
+        }
         Ok(())
     }
 
@@ -10179,10 +10943,9 @@ model = "glm-5.3"
             context_input_budget_for_window(200_000, ApiProvider::Anthropic, "glm-5.3"),
             Some(200_000 - 8_192 - 1_024)
         );
-        assert_eq!(
-            config.compaction_threshold("glm-5.3"),
-            crate::models::compaction_threshold_for_window(200_000, "glm-5.3")
-        );
+        // The trigger is that budget minus the 13K buffer, ÷ 1.5: the table
+        // formula (167,000) no longer decides.
+        assert_eq!(config.compaction_threshold("glm-5.3"), 118_522);
 
         // 2. An override moves the preflight budget in lockstep: a 500K
         // window reserves the full 262K turn output, giving 236,832 tokens.
@@ -10203,14 +10966,12 @@ context_window = 500000
             context_input_budget_for_window(500_000, ApiProvider::Anthropic, "glm-5.3"),
             Some(500_000 - 262_144 - 1_024)
         );
-        assert_eq!(
-            config.compaction_threshold("glm-5.3"),
-            crate::models::compaction_threshold_for_window(500_000, "glm-5.3")
-        );
+        assert_eq!(config.compaction_threshold("glm-5.3"), 149_221);
 
         // 3. An unknown model on an OpenAI-compatible gateway: only the
         // override supplies the window, and the status value, the preflight
-        // budget and the compaction threshold all derive from it.
+        // budget and the compaction threshold all derive from it (the
+        // gateway reserves 4,096 output tokens: (194,880 − 13,000) ÷ 1.5).
         fs::write(
             &config_path,
             r#"api_key = "codesmith-test-key"
@@ -10229,10 +10990,7 @@ context_window = 200000
             context_input_budget_for_window(200_000, ApiProvider::Openai, model),
             Some(200_000 - 4_096 - 1_024)
         );
-        assert_eq!(
-            config.compaction_threshold(model),
-            crate::models::compaction_threshold_for_window(200_000, model)
-        );
+        assert_eq!(config.compaction_threshold(model), 121_253);
         Ok(())
     }
 
@@ -10505,6 +11263,38 @@ context_window = 200000
         let _r = EnvVarGuard::set("CODESMITH_REMOTE", "true");
         let _dir = EnvVarGuard::set("CODESMITH_REMOTE_MEMORY_DIR", "/tmp/mem");
         assert!(Config::default().memory_enabled());
+    }
+
+    /// The readout's source of truth: a variable that is set but decides
+    /// nothing (remote WITH a memory dir, a falsy simple flag) is not the
+    /// decider — `[memory] enabled` is.
+    #[test]
+    fn memory_decision_names_the_step_that_decides() {
+        let _guard = lock_test_env();
+        let _env = clear_memory_env();
+        let off = Config {
+            memory: Some(MemoryConfig {
+                enabled: Some(false),
+                ..MemoryConfig::default()
+            }),
+            ..Config::default()
+        };
+        let _r = EnvVarGuard::set("CODESMITH_REMOTE", "true");
+        let _dir = EnvVarGuard::set("CODESMITH_REMOTE_MEMORY_DIR", "/tmp/mem");
+        assert_eq!(off.memory_decision(), MemoryDecider::Setting(false));
+        let _s = EnvVarGuard::set("CODESMITH_SIMPLE", "0");
+        assert_eq!(off.memory_decision(), MemoryDecider::Setting(false));
+        assert!(!off.memory_enabled());
+
+        let _d = EnvVarGuard::set("CODESMITH_DISABLE_AUTO_MEMORY", "0");
+        assert_eq!(
+            off.memory_decision(),
+            MemoryDecider::DisableEnv { disabled: false }
+        );
+        assert!(
+            off.memory_enabled(),
+            "a falsy disable variable explicitly opens memory"
+        );
     }
 
     #[test]
@@ -11183,6 +11973,42 @@ context_window = 200000
         assert!(default.memory_excludes().is_empty());
     }
 
+    /// A misspelled platform in `[sandbox] enabled_platforms` matched
+    /// nothing, so the sandbox was silently disabled and every command ran
+    /// unconfined. It fails validation, naming the entry.
+    #[test]
+    fn misspelled_sandbox_platform_fails_validation() {
+        let config: Config = toml::from_str(
+            r#"
+            [sandbox]
+            enabled_platforms = ["mac"]
+            "#,
+        )
+        .expect("config");
+        let err = config
+            .validate()
+            .expect_err("an unknown platform must fail loud");
+        let err = format!("{err:#}");
+        assert!(err.contains(r#""mac""#), "{err}");
+        assert!(err.contains("macos, linux or windows"), "{err}");
+
+        // Case and surrounding space are forgiven.
+        let config: Config = toml::from_str(
+            r#"
+            [sandbox]
+            enabled_platforms = ["MacOS", " linux ", "WINDOWS"]
+            "#,
+        )
+        .expect("config");
+        assert!(
+            !config
+                .validate()
+                .err()
+                .is_some_and(|err| err.to_string().contains("enabled_platforms")),
+            "a correctly spelled platform list is not rejected"
+        );
+    }
+
     #[test]
     fn sandbox_runtime_config_maps_structured_table() {
         let config: Config = toml::from_str(
@@ -11324,33 +12150,92 @@ context_window = 200000
         let req = tmp.path().join("requirements.toml");
         std::fs::write(
             &req,
-            "allowed_approval_policies = [\"never\"]\nallowed_sandbox_modes = [\"read\"]\n",
+            "allowed_approval_policies = [\"never\"]\nallowed_sandbox_modes = [\"read-only\"]\n",
         )
         .unwrap();
 
+        // Values `validate()` accepts, as the load path hands them to this
+        // check: "yolo" and "write" are not postures the product can hold.
         let mut config = Config {
-            approval_policy: Some("yolo".to_string()),
+            approval_policy: Some("on-request".to_string()),
             requirements_path: Some(req.display().to_string()),
             ..Config::default()
         };
-        let err = apply_requirements(&mut config);
-        assert!(err.is_err());
-        assert!(err.unwrap_err().to_string().contains("not allowed"));
+        // The rejection names the value and the allowlist it missed.
+        let err = apply_requirements(&mut config).expect_err("policy outside the allowlist");
+        assert!(err.to_string().contains("on-request"), "{err}");
+        assert!(err.to_string().contains("never"), "{err}");
 
+        // Matched against the allowlist case-insensitively.
         config.approval_policy = Some("NEVER".to_string());
-        config.sandbox_mode = Some("write".to_string());
+        config.sandbox_mode = Some("workspace-write".to_string());
         // Still fails on the sandbox allowlist.
-        assert!(apply_requirements(&mut config).is_err());
+        let err = apply_requirements(&mut config).expect_err("sandbox mode outside the allowlist");
+        assert!(err.to_string().contains("workspace-write"), "{err}");
+        assert!(err.to_string().contains("read-only"), "{err}");
 
-        config.sandbox_mode = Some("read".to_string());
+        config.approval_policy = Some("never".to_string());
+        config.sandbox_mode = Some("read-only".to_string());
         apply_requirements(&mut config).expect("both policies allowed");
+        config
+            .validate()
+            .expect("the allowed values are ones the config can hold");
+    }
 
-        // No requirements file → no-op.
-        let mut bare = Config {
-            requirements_path: Some(tmp.path().join("nope.toml").display().to_string()),
+    /// A `requirements_path` the operator named and that names no file is
+    /// a missing referent: it fails loud, naming the path, instead of
+    /// enforcing nothing (a typo'd path used to disable every allowlist).
+    #[test]
+    fn apply_requirements_fails_loud_for_a_missing_explicit_file() {
+        let tmp = tempfile::tempdir().unwrap();
+        let missing = tmp.path().join("nope.toml");
+        assert!(!missing.exists());
+
+        let mut config = Config {
+            approval_policy: Some("on-request".to_string()),
+            requirements_path: Some(missing.display().to_string()),
             ..Config::default()
         };
-        apply_requirements(&mut bare).expect("missing requirements file is a no-op");
+        let err = apply_requirements(&mut config)
+            .expect_err("an explicit requirements file must not be silently skipped");
+        assert!(err.to_string().contains("nope.toml"), "{err:#}");
+    }
+
+    /// The built-in default being absent is the ordinary case: no
+    /// requirements, nothing to enforce.
+    #[test]
+    fn apply_requirements_is_a_no_op_without_the_default_file() {
+        if default_requirements_path().is_some_and(|path| path.exists()) {
+            // This host has a real requirements file; nothing to assert here.
+            eprintln!("the default requirements file exists on this host: not asserted");
+            return;
+        }
+        let mut config = Config::default();
+        apply_requirements(&mut config).expect("no requirements file is a no-op");
+    }
+
+    #[test]
+    fn apply_managed_overrides_fails_loud_for_a_missing_explicit_file() {
+        let tmp = tempfile::tempdir().unwrap();
+        let missing = tmp.path().join("nope.toml");
+        assert!(!missing.exists());
+        let mut config = Config {
+            managed_config_path: Some(missing.display().to_string()),
+            ..Config::default()
+        };
+        let err = apply_managed_overrides(&mut config)
+            .expect_err("an explicit managed config file must not be silently skipped");
+        assert!(err.to_string().contains("nope.toml"), "{err:#}");
+    }
+
+    #[test]
+    fn apply_managed_overrides_is_a_no_op_without_the_default_file() {
+        if default_managed_config_path().is_some_and(|path| path.exists()) {
+            eprintln!("the default managed config file exists on this host: not asserted");
+            return;
+        }
+        let mut config = Config::default();
+        apply_managed_overrides(&mut config).expect("no managed config file is a no-op");
     }
 
     #[test]
@@ -11385,8 +12270,56 @@ context_window = 200000
         assert!(parse_err.to_string().contains("broken.toml"));
     }
 
+    /// A `MakeWriter` whose writers all append to one shared buffer.
+    #[derive(Clone, Default)]
+    struct WarningBuffer(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+
+    impl std::io::Write for WarningBuffer {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0
+                .lock()
+                .expect("warning buffer")
+                .extend_from_slice(buf);
+            Ok(buf.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    impl tracing_subscriber::fmt::MakeWriter<'_> for WarningBuffer {
+        type Writer = Self;
+
+        fn make_writer(&self) -> Self::Writer {
+            self.clone()
+        }
+    }
+
+    /// The `WARN`+ `tracing` events one synchronous call emits, as text.
+    /// `with_default` installs the subscriber for this thread only: no
+    /// global subscriber is replaced and nothing outlives the call.
+    fn captured_warnings(run: impl FnOnce()) -> String {
+        let buffer = WarningBuffer::default();
+        let subscriber = tracing_subscriber::fmt()
+            .with_ansi(false)
+            .with_max_level(tracing::Level::WARN)
+            .with_writer(buffer.clone())
+            .finish();
+        tracing::subscriber::with_default(subscriber, run);
+        let bytes = buffer.0.lock().expect("warning buffer").clone();
+        String::from_utf8_lossy(&bytes).into_owned()
+    }
+
     #[test]
     fn warn_on_misplaced_root_base_url_covers_provider_table_arm() {
+        // The warning is the function's only output: each case runs
+        // under a scoped subscriber and asserts on what it emitted.
+        let warns = |config: &Config| {
+            captured_warnings(|| config.warn_on_misplaced_root_base_url())
+                .contains("is ignored for the")
+        };
+
         // Root base_url + a non-DeepSeek provider with a per-provider
         // base_url: the provider table is consulted and the root field is
         // dead config — no warning.
@@ -11400,7 +12333,10 @@ context_window = 200000
             "#,
         )
         .expect("config");
-        config.warn_on_misplaced_root_base_url();
+        assert!(
+            !warns(&config),
+            "a per-provider base_url wins: the root field is dead config, nothing to warn about"
+        );
 
         // Without a per-provider base_url the same config reaches the warning.
         let warning: Config = toml::from_str(
@@ -11410,7 +12346,10 @@ context_window = 200000
             "#,
         )
         .expect("config");
-        warning.warn_on_misplaced_root_base_url();
+        assert!(
+            warns(&warning),
+            "no per-provider base_url: the root field is silently ignored, so it must be warned about"
+        );
 
         // DeepSeek reads the root field — no warning path.
         let deepseek: Config = toml::from_str(
@@ -11420,10 +12359,13 @@ context_window = 200000
             "#,
         )
         .expect("config");
-        deepseek.warn_on_misplaced_root_base_url();
+        assert!(
+            !warns(&deepseek),
+            "DeepSeek reads the root field: no warning"
+        );
 
         // No root base_url at all — early return.
-        Config::default().warn_on_misplaced_root_base_url();
+        assert!(!warns(&Config::default()), "no root base_url: no warning");
     }
 
     #[test]
@@ -11660,33 +12602,34 @@ context_window = 200000
         assert_eq!(parsed.access_token.as_deref(), Some("tok-stale"));
     }
 
+    /// `[automations] max_run_record_bytes` is a plain byte count: the
+    /// bundled default is 10 GiB, `0` is an explicit "keep everything", and
+    /// anything that is not a non-negative integer fails to parse.
     #[test]
-    fn clear_api_key_strips_root_and_provider_keys_from_config() {
-        let _lock = lock_test_env();
-        let tmp = tempfile::tempdir().unwrap();
-        let _guard = EnvGuard::new(tmp.path());
+    fn automations_run_record_budget_defaults_to_ten_gib_and_reads_the_key() {
+        let unset = Config::default();
+        assert_eq!(
+            unset.automation_max_run_record_bytes(),
+            AUTOMATION_DEFAULT_MAX_RUN_RECORD_BYTES
+        );
+        assert_eq!(
+            AUTOMATION_DEFAULT_MAX_RUN_RECORD_BYTES,
+            10 * 1024 * 1024 * 1024
+        );
 
-        let config_path = tmp.path().join(".codesmith").join("config.toml");
-        std::fs::create_dir_all(config_path.parent().unwrap()).unwrap();
-        std::fs::write(
-            &config_path,
-            "provider = \"openai\"\napi_key = \"sk-live\"\napi_keyholder = \"keep\"\n\
-             [providers.openai]\napi_key = \"sk-openai\"\nmodel = \"gpt\"\n",
-        )
-        .unwrap();
-
-        clear_api_key().expect("clear");
-
-        let after = std::fs::read_to_string(&config_path).unwrap();
-        assert!(!after.contains("sk-live"), "{after}");
-        assert!(!after.contains("sk-openai"), "{after}");
-        // Unrelated keys survive, including the near-miss `api_keyholder`.
-        assert!(after.contains("api_keyholder = \"keep\""), "{after}");
-        assert!(after.contains("provider = \"openai\""), "{after}");
-        assert!(after.contains("model = \"gpt\""), "{after}");
-
-        // No config file at all is a no-op success.
-        std::fs::remove_file(&config_path).unwrap();
-        clear_api_key().expect("clear without a config file");
+        let table: AutomationsConfig =
+            toml::from_str("max_run_record_bytes = 0\nmax_steps = 7\n").expect("parse");
+        assert_eq!(table.max_run_record_bytes, Some(0));
+        assert_eq!(table.max_steps, Some(7));
+        for bad in [
+            "max_run_record_bytes = \"10GiB\"",
+            "max_run_record_bytes = -1",
+            "max_run_record_bytes = 1.5",
+        ] {
+            assert!(
+                toml::from_str::<AutomationsConfig>(bad).is_err(),
+                "{bad} must fail loud"
+            );
+        }
     }
 }

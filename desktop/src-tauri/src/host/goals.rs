@@ -326,8 +326,16 @@ fn edited_command(
 
 /// Load the persisted overlays once per Host generation. A corrupt file logs
 /// loud and degrades to the in-memory state; it is never silently rewritten.
-async fn hydrate(host: &HostState) {
-    if host.goal_overlays_loaded.swap(true, Ordering::SeqCst) {
+///
+/// A reader that arrives while the first load is still reading waits for it:
+/// the restore burst (follow snapshot, projections, control baseline,
+/// `goals/get`) converges on this at once, and a reader that returned early
+/// read an empty map — a desktop-paused goal projected as running, a
+/// `/goal`-created one dropped, until the next push.
+pub(super) async fn hydrate(host: &HostState) {
+    static LOADING: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+    let _load = LOADING.lock().await;
+    if host.goal_overlays_loaded.load(Ordering::SeqCst) {
         return;
     }
     let path = overlay_path(host);
@@ -346,6 +354,7 @@ async fn hydrate(host: &HostState) {
             eprintln!("codesmith desktop: goal overlay load join failed: {err}");
         }
     }
+    host.goal_overlays_loaded.store(true, Ordering::SeqCst);
 }
 
 async fn overlay_for(host: &HostState, session_id: &str) -> Overlay {
@@ -1310,31 +1319,9 @@ mod tests {
         assert_eq!(changed.token_budget, None);
     }
 
-    /// The projection's journal path is pure over the overlay: a persisted
-    /// pause shows as paused after an engine eviction, and a persisted clear
-    /// hides the replayed goal. Both are exercised through the pure pieces
-    /// (the HTTP path needs a fake runtime; the dispatch tests cover it).
-    #[test]
-    fn journal_fallback_applies_the_persisted_pause_and_clear() {
-        let detail = json!({
-            "items": [goal_item("item_create", "create_goal", json!({
-                "objective": "ship it", "status": "active", "blocker": null,
-            }))],
-        });
-        let journal = journal_goal(&detail, "thr_1").expect("goal");
-        let mut overlay = Overlay {
-            paused: true,
-            paused_goal_id: Some(journal.id.clone()),
-            ..Overlay::default()
-        };
-        let mut snapshot = journal.snapshot.clone();
-        if overlay.paused_goal_id.as_deref() == Some(journal.id.as_str()) {
-            snapshot["status"] = json!("paused");
-        }
-        assert_eq!(snapshot["status"], "paused");
-        overlay.paused = false;
-        overlay.cleared = true;
-        overlay.cleared_goal_id = Some(journal.id.clone());
-        assert!(overlay.cleared);
-    }
+    // The persisted pause and clear are asserted through the projection in
+    // `host/mod.rs`'s dispatch tests (`desktop_goal_pause_survives_a_reload…`,
+    // the `goals/clear` sequence) against a fake runtime. A bridge-free unit
+    // test of them was removed: it copied the production branch into its own
+    // body and asserted its own writes.
 }

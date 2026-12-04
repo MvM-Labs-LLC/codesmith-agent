@@ -42,6 +42,12 @@ preset = "experiment"  # 全部开启，含预览特性与侵入式机制
 
 如果两者都设置了，`--config` 优先。环境变量覆盖在文件加载之后应用。
 
+当 `CODESMITH_CONFIG_PATH` 指向的文件不存在、而 `~/.codesmith/config.toml`
+存在时，会改为加载家目录的这份配置。`--config` 不会这样回退：文件不存在就加载
+默认值。该回退只影响读取。各自独立解析路径的写入方——首次运行模板、工作区信任
+存储、`codesmith auth set`——仍然指向 `CODESMITH_CONFIG_PATH` 指定的文件：交互式
+启动会在那里创建文件，信任决定也记录在那里，而不是记录在被读取的家目录配置里。
+
 统一的解析顺序（优先级从高到低）：
 
 1. CLI 参数（`--provider`、`--model`、`--approval-policy` 等）
@@ -55,6 +61,12 @@ preset = "experiment"  # 全部开启，含预览特性与侵入式机制
    `/etc/codesmith/managed_config.toml`），在用户 + 环境变量值之后应用
 5. requirements 校验（`requirements_path`，默认
    `/etc/codesmith/requirements.toml`），可在启动时拒绝最终结果
+
+base URL 与 API 密钥一样以配置文件优先：CLI 参数 → 配置文件 →
+`<PROVIDER>_BASE_URL` → 内置默认值。环境里残留的旧 `<PROVIDER>_BASE_URL`
+不再覆盖配置文件里写明的地址。`CODESMITH_BASE_URL` 是例外：它仍优先于配置
+文件，因为它是启动器转发顶层 `--base-url` 的通道。在 shell 里 export 了它的
+DeepSeek 用户，配置文件里的 `base_url` 仍会被它覆盖。
 
 `codesmith config dump` 打印当前工作区下整套叠加后的结果，密钥已脱敏。
 
@@ -349,9 +361,8 @@ base_url = "https://api.xiaomimimo.com/v1"
 让主模型的预算花在实际对话上：
 
 - Workshop 大输出综合：超过 `large_output_threshold_tokens`
-  阈值的工具结果由该模型压缩；只有综合结果进入父上下文，原始文本
-  保留在 workshop 变量 `last_tool_result` 中（工具调用上设置
-  `raw = true` 可绕过路由）
+  阈值的工具结果由该模型压缩；只有综合结果进入父上下文——原始文本不再
+  保留，需要原文的调用方以 `raw = true` 重跑该调用（可绕过路由）
 - 自动路由分类（`/model auto` 和子代理路由）
 - Flash seam 默认值（`[context] seam_model`，当该键未设置时）
 
@@ -477,8 +488,9 @@ default_text_model = "codesmith-coder:1.3b"
 
 ## 环境变量
 
-大多数运行时环境变量会覆盖配置值。API 密钥变量排在已保存配置之后：
-运行时客户端构造先于凭据存储查询它们（`config -> env -> store`），而
+大多数运行时环境变量会覆盖配置值。API 密钥变量排在已保存配置之后，provider 的
+`<PROVIDER>_BASE_URL` 也是如此，`CODESMITH_BASE_URL` 是例外（见上文解析顺序）。
+运行时客户端构造先于凭据存储查询 API 密钥变量（`config -> env -> store`），而
 `auth status` 与库级解析器先探测存储、再探测环境变量。
 
 应用级变量统一使用 `CODESMITH_*` 前缀：
@@ -486,7 +498,8 @@ default_text_model = "codesmith-coder:1.3b"
 - `CODESMITH_PROVIDER` —
   `deepseek|nvidia-nim|openai|atlascloud|wanjie-ark|volcengine|openrouter|xiaomi-mimo|novita|fireworks|siliconflow|moonshot|sglang|vllm|ollama|anthropic`
 - `CODESMITH_MODEL` — 当前活跃 provider 的默认模型
-- `CODESMITH_BASE_URL` — 当前活跃 provider 的 base URL
+- `CODESMITH_BASE_URL` — 当前活跃 provider 的 base URL；先于 config.toml
+  读取（它转发顶层 `--base-url`）
 
 其余应用级变量：
 
@@ -540,7 +553,7 @@ default_text_model = "codesmith-coder:1.3b"
 - `OLLAMA_API_KEY`（可选；许多 localhost Ollama 服务器不需要认证）
 - `ANTHROPIC_API_KEY`（别名 `CLAUDE_API_KEY`）
 - `ANTHROPIC_BASE_URL`
-- `CODESMITH_LOG_LEVEL`（`info`/`debug`/`trace` 启用轻量详细日志；CLI 不读取 `RUST_LOG`）
+- `CODESMITH_LOG_LEVEL`（`info`/`debug`/`trace` 启用轻量详细控制台输出；该值同时也是 `~/.codesmith/logs/` 下文件日志的级别——RUST_LOG 风格的指令，默认 `info`，`--verbose` 会把它提到 `debug`。仅在未设置 `CODESMITH_LOG_LEVEL` 时才参考 `RUST_LOG`；`CODESMITH_FILE_LOG=off` 关闭文件日志。见 `docs/OPERATIONS_RUNBOOK.md`。）
 - `CODESMITH_SKILLS_DIR`
 - `CODESMITH_MCP_CONFIG`
 - `CODESMITH_NOTES_PATH`
@@ -567,7 +580,9 @@ default_text_model = "codesmith-coder:1.3b"
 - `CODESMITH_REQUIREMENTS_PATH`
 - `CODESMITH_MAX_SUBAGENTS`（钳制在 `1..=20`）
 - `CODESMITH_TASKS_DIR`（运行时任务队列/产物存储，默认为
-  `~/.codesmith/tasks`）
+  `~/.codesmith/tasks`；v0.10–v0.12 写在 `~/.codesmith/.codesmith/` 下的
+  snapshots/、tasks/、clipboard-images/ 会在下一次启动时上移到
+  `~/.codesmith/`——只到默认位置，不参考 `CODESMITH_TASKS_DIR`）
 - `CODESMITH_HOME`（覆盖基础数据目录；默认为 `~/.codesmith`）
 - `CODESMITH_RELEASE_BASE_URL`（发布资源镜像，供 `codesmith update` 使用）
 - `CODESMITH_AUTOMATIONS_DIR`（覆盖 automations 存储目录；默认使用
@@ -729,11 +744,13 @@ codesmith 还将用户偏好存储在：
 - 平台配置目录下的 `deepseek/settings.toml`（Linux：`~/.config/deepseek/settings.toml`；macOS：`~/Library/Application Support/deepseek/settings.toml`）
 
 值得注意的设置包括 `auto_compact`（默认 `true`，provider 中立）：
-接近当前模型上限时会自动进行替换式压缩。上下文窗口 ≥400K 时，
-自动压缩按窗口的 4/5 触发，使触发后的剩余余量随窗口等比放大，
-而非固定不变。需要保留稳定消息前缀以复用缓存的缓存优先工作流可
-设置 `auto_compact = off`；手动 `/compact` 始终可用。你可以在 REPL
-中使用 `/settings` 和 `/config`（交互式编辑器）查看或更新这些设置。
+接近当前模型上限时会自动进行替换式压缩。触发点由唯一的有效上下文窗口
+推出，并压在引擎容量预检放行的量之下——窗口减去预留输出、headroom 与
+13K token 的缓冲，再除以保守估算的 3/2——因此在任何窗口大小上，干净的
+自动压缩都先于强制紧急路径触发（1M 窗口在 482,554 token 触发，500K 在
+149,221；128K 维持收紧后的 63,333）。需要保留稳定消息前缀以复用缓存的缓存优先
+工作流可设置 `auto_compact = off`；手动 `/compact` 始终可用。你可以在
+REPL 中使用 `/settings` 和 `/config`（交互式编辑器）查看或更新这些设置。
 
 常用设置键：
 
@@ -795,8 +812,9 @@ codesmith 还将用户偏好存储在：
   vi 键位。用 `/config editor_mode vim` 设置；切换在下一个提示符生效
   （提示符会重建）。
 - `max_input_history`（保存的已提交输入历史条目数，默认 `500`）。历史按
-  **工作区**保存（`~/.codesmith/history/<workspace>`）；升级前那份单一文件
-  `~/.codesmith/history` 会在某工作区还没有自己的历史时读取一次，之后留在原地。
+  **工作区**保存（`~/.codesmith/history/<workspace>`）；该文件还没有条目时，
+  只读回退三种旧的 `$HOME/history` 布局——搬家前的工作区文件、FNV 之前的键、
+  按工作区分开之前那个单一共享文件 `~/history`——旧文件不搬不删。
 - `default_model`（模型名称覆盖）
 
 ### 附属文件
@@ -931,6 +949,9 @@ DeepSeek V4 前缀缓存使得 token 标签很重要。这些数量是分开维�
   `CODESMITH_SANDBOX_API_KEY`。参见 [SANDBOX_cn.md](SANDBOX_cn.md)。
 - `managed_config_path`（字符串，可选）：在用户/环境配置之后加载的托管配置文件。
 - `requirements_path`（字符串，可选）：用于强制限定允许的审批/沙箱值的 requirements 文件。
+  这里显式配置、但文件不存在的路径会让启动失败并报 `requirements file not found: …`
+  （`managed_config_path` 报 `managed config file not found: …`）：显式配置的文件不会被静默跳过。
+  内置默认路径不存在时不强制任何限制。
 - `max_subagents`（整数，可选）：默认为 `10`，并钳制在 `1..=20`。
 - `stream_idle_timeout_secs`（整数，可选，默认 `120`）：流式空闲
   看门狗——两个连续流事件之间允许的最大静默秒数，超时即判定流已
@@ -1004,12 +1025,15 @@ DeepSeek V4 前缀缓存使得 token 标签很重要。这些数量是分开维�
   是其静态参数，`env`（表，可选）是在父进程环境之上叠加的额外环境
   变量，`timeout_secs`（整数，可选，默认 1800）是单次运行的超时。
   子代理在任务工作区内运行；角色指令被折叠进 prompt（ACP 基线没有
-  system-prompt 字段），运行中进度不会回流，子代理自身的模型与步数
-  不可观测（按父代理模型 / 0 步上报）。当子代理为被门控的工具调用请求
+  system-prompt 字段），运行中进度不会回流，子代理的步数不可观测
+  （按 0 步上报）。其模型仅在子代理自己于 `session/new` 中宣布
+  （`models.currentModelId`）时上报；否则 `agent_list` / `agent_eval`
+  显示为未知（`null`），绝不以父代理模型顶替。当子代理为被门控的工具调用请求
   许可（`session/request_permission`）时，本 provider 按父进程姿态自动
   作答：`--auto` 选择允许类选项，其余选择拒绝——这一侧没有可问的人。`[subagents.models]` 接受小写的角色或类型键，如 `worker`、
-  `explorer`、`general`、`explore`、`plan` 和 `review`。值必须归一化
-  为受支持的 DeepSeek 模型 id，代理才能被生成。
+  `explorer`、`general`、`explore`、`plan` 和 `review`。DeepSeek provider 上，值必须
+  归一化为受支持的 DeepSeek 模型 id，代理才能被生成；其余 provider 原样接受
+  该 id，以端点自己的命名为准（与 `agent_open` 的 `model` 输入同一条规则）。
   `[subagents.executors]` 接受 agent 类型键（`general`、`explore`、
   `plan`、`review`、`implementer`、`verifier`、`tool-agent`、`custom`、
   `team`、`coordinator-worker`），值为 `turn_executor` 注册表 id——见
@@ -1063,13 +1087,15 @@ DeepSeek V4 前缀缓存使得 token 标签很重要。这些数量是分开维�
   显示 `/memory` 斜杠命令，并注册 `remember` 工具。
   - `[memory].kod_enabled`（布尔，默认 `false`）：把记忆从单文件演化
     为基于目录的 Knowledge On Demand 系统（frontmatter 解析的 `.md`
-    文件、`MEMORY.md` 入口、按回合异步预取）。需要 `enabled = true`
-    和 `knowledge_on_demand` 特性开关。
+    文件，以及系统提示里的 `MEMORY.md` 入口块；`remember` 写入、
+    `knowledge_recall` 手动检索——没有按回合自动浮现）。需要
+    `enabled = true` 和 `knowledge_on_demand` 特性开关。
   - `[memory].directory`（字符串，可选）：记忆目录覆盖；默认为
-    `memory_path` 的父目录加 `/memory/`。
+    `memory_path` 的父目录加 `/memory/`。开头的 `~` 会被展开。
   - `[memory].excludes`（数组，可选）：从四层 CLAUDE.md 记忆合并中剔除
-    的路径。条目会做 `~`/环境变量展开并规范化；该列表在引擎启动时
-    解析为 `CODESMITH_MEMORY_EXCLUDES` 环境变量，使所有加载点都遵循。
+    的路径。条目会做 `~` 展开并规范化（不展开 `$VAR`）；引擎启动时把该
+    列表发布给所有加载点，`CODESMITH_MEMORY_EXCLUDES`（`:` 分隔）可在
+    shell 里追加。
 - `memory_path`（字符串，可选）：默认为 `~/.codesmith/memory.md`。
   启用后由用户记忆功能使用——完整功能面请参阅
   [`MEMORY.md`](MEMORY.md)（`# foo` 输入框前缀、`/memory` 斜杠命令、
@@ -1128,6 +1154,8 @@ DeepSeek V4 前缀缓存使得 token 标签很重要。这些数量是分开维�
   - `[retry].initial_delay`（浮点秒数，默认 `1.0`）
   - `[retry].max_delay`（浮点秒数，默认 `60.0`）
   - `[retry].exponential_base`（浮点，默认 `2.0`）
+  - `[retry].total_timeout`（浮点秒数；默认 `0.0`，或 `inf`，= 不限制）：单次调用
+    整个重试过程的墙钟上限，含在途请求；负数或 NaN 在加载时报错
 - `capacity.*`（可选）：运行时上下文容量控制器。这是可选的，因为其
   主动干预可以改写实时会话记录。
   - `[capacity].enabled`（布尔，默认 `false`）
@@ -1161,7 +1189,8 @@ DeepSeek V4 前缀缓存使得 token 标签很重要。这些数量是分开维�
     `~/.codesmith/audit.log` 追加一行
   表缺失时，运行时应用同样的 `prompt` 默认（首次调用未批准主机
   会弹出标准审批提示），而不是静默放行所有主机；YOLO 会话照常
-  自动批准。
+  自动批准。`/network` 编辑的是用户配置（默认 `~/.codesmith/config.toml`）
+  里的这张表；运行中的会话沿用已加载的策略，改动在下次会话启动时生效。
 - `skills.*`（可选）：社区技能安装器：
   - `[skills].registry_url`——`/skill install <name>` 查询的精选
     registry 索引；默认为内置 registry
@@ -1207,10 +1236,17 @@ DeepSeek V4 前缀缓存使得 token 标签很重要。这些数量是分开维�
   - `[automations].max_steps`（整数，默认 `100`）——计划运行每回合
     的步数上限。交互式引擎默认值实际不设限；仅当某个自动化确实需要
     更长的回合时才调高。
+  - `[automations].max_run_record_bytes`（整数，默认 `10737418240`，即
+    10 GiB）——每个自动化保留的运行记录的字节上限（其
+    `automations/runs/<id>/` 下运行记录文件的大小之和）。写入一条记录后
+    超过上限时，删除该自动化最旧的已结束记录，直到回到上限以内；排队中
+    或运行中的记录永不删除，每个自动化各享一份完整上限。`0` 表示保留
+    全部记录。
 - `workshop.*`（可选）：大工具输出路由。超过阈值的工具
-  结果由 `[utility_model]` 模型压缩；只有综合结果进入父上下文，
-  原文保留在 workshop 变量 `last_tool_result` 中（工具调用上设置
-  `raw = true` 可绕过路由）：
+  结果由 `[utility_model]` 模型压缩；只有综合结果进入父上下文，原文不再
+  保留在任何地方——需要全文时以 `raw = true` 重跑该调用（`raw = true`
+  可绕过路由）。未经路由、对转写来说过大的输出则由引擎溢写到磁盘，
+  用 `retrieve_tool_result` 读回：
   - `[workshop].large_output_threshold_tokens`（整数，默认 `4096`）
   - `[workshop].per_tool_thresholds`——工具名 → 阈值的映射，为该
     工具覆盖全局值。此处显式取值位于可脚本化的 `large-output-route`
@@ -1341,7 +1377,7 @@ disabled = ["edit_file", "apply_patch"]   # 任意来源：内置、插件、mod
 名字，自定义子代理的 `allowed_tools` 显式列出被禁用工具时会在
 spawn 时报错并归因到 `capabilities.toml`。未知名字是无害的
 no-op（工具名有增有减）；文件格式错误会在启动时报出字段路径并失败。
-`CODESMITH_CAPABILITIES_MANIFEST` 环境变量可覆盖文件路径（运维/测试）。
+`CODESMITH_CAPABILITIES_MANIFEST` 环境变量可覆盖文件路径（运维/测试）；以这种方式指定的路径必须存在——文件缺失会在启动时报错，而不是加载一份空清单、把所有工具重新启用。
 `/tools` 按来源分组展示当前目录，并列出被禁用名字。文件每进程读一次
 ——修改后需重启。
 
@@ -1603,7 +1639,7 @@ allowed_sandbox_modes = ["read-only", "workspace-write"]
 ## 引擎为何剥离 XML/`[TOOL_CALL]` 文本
 
 codesmith 仅通过 API 工具通道（结构化的 `tool_use` / `tool_call` 项）
-发送和接收工具调用。`crates/cli/src/core/engine.rs` 中的流式循环会
+发送和接收工具调用。`crates/agent-runtime/src/engine/turn/stream.rs` 中的流式循环会
 识别一组固定的伪包装器起始标记——`[TOOL_CALL]`、`<codesmith:tool_call`、
 `<tool_call`、`<invoke `、`<function_calls>`——并将它们从可见的助手
 文本中清除，而绝不会把它们变成结构化工具调用。当包装器被剥离时，

@@ -754,13 +754,22 @@ pub struct Runtime {
     pub model_registry: ModelRegistry,
     /// Manages conversation thread lifecycle.
     ///
-    /// Interior-mutability seam: every `Runtime` method is `&self`, so the
-    /// app-server shares one `Arc<Runtime>` across handlers without a
-    /// process-global lock. The mutex guards the running-thread table and
-    /// its state store (all synchronous operations — a guard is never held
-    /// across an `.await`), which serializes thread mutations against each
-    /// other while everything else (hook emission, tool dispatch, MCP
+    /// Interior-mutability seam: every handler-reachable `Runtime` method
+    /// takes `&self`, so the app-server shares one `Arc<Runtime>` across
+    /// handlers without a process-global lock. Known limitation: the job
+    /// mutators (`enqueue_job` … `resume_job`) take `&mut self` and are not
+    /// reachable behind that `Arc`, so no handler drives the job lifecycle
+    /// today. The mutex guards the running-thread table and its state store
+    /// (all synchronous operations — a guard is never held across an
+    /// `.await`), which serializes thread mutations against each other while
+    /// everything else (hook emission, tool dispatch, MCP
     /// startup, job reads) runs concurrently.
+    ///
+    /// Known limitation: `handle_thread` and `handle_prompt` run their
+    /// store I/O inline on the runtime that drives them — this crate
+    /// depends on no executor and cannot hand the work to a blocking pool.
+    /// A request holds a worker for the store call, and a contended
+    /// `state.db` write lock parks it for up to the 5 s busy timeout.
     pub thread_manager: std::sync::Mutex<ThreadManager>,
     /// Manager for MCP server connections.
     pub mcp_manager: Arc<McpManager>,
@@ -1116,12 +1125,19 @@ impl Runtime {
         req: PromptRequest,
         cli_overrides: &CliRuntimeOverrides,
     ) -> Result<PromptResponse> {
-        let resolved = self.config.resolve_runtime_options(cli_overrides);
+        let resolved = self.config.resolve_runtime_options(cli_overrides)?;
         let requested_model = req.model.clone().unwrap_or_else(|| resolved.model.clone());
         let selection = self
             .model_registry
             .resolve(Some(&requested_model), Some(resolved.provider));
-        let resolved_model = selection.resolved.id.clone();
+        // The registry does not know every provider's models (no Anthropic
+        // rows, no provider-scoped custom ids) and falls back to its first
+        // row: the configured id is the truthful one unless it matched.
+        let resolved_model = if selection.used_fallback {
+            requested_model.clone()
+        } else {
+            selection.resolved.id.clone()
+        };
         let response_id = format!("resp-{}", Uuid::new_v4());
 
         self.hooks
@@ -1209,13 +1225,29 @@ impl Runtime {
     ) -> Result<Value> {
         let fallback_cwd = cwd.display().to_string();
         let (command, policy_cwd, execution_kind) = call.execution_subject(&fallback_cwd);
+        // The product's own shell tool is the function tool `exec_shell`
+        // with a JSON `command` argument: the policy must see that command,
+        // not the tool name.
+        let (command, execution_kind) = match (&call.payload, call.name.as_str()) {
+            (ToolPayload::Function { arguments }, "exec_shell") => {
+                let args: Value = serde_json::from_str(arguments.as_str()).unwrap_or(Value::Null);
+                (
+                    args.get("command")
+                        .and_then(Value::as_str)
+                        .unwrap_or_default()
+                        .to_string(),
+                    "shell",
+                )
+            }
+            _ => (command, execution_kind),
+        };
         let policy_tool = match &call.payload {
             ToolPayload::LocalShell { .. } => "exec_shell",
             _ => call.name.as_str(),
         };
         let resolved = self
             .config
-            .resolve_runtime_options(&CliRuntimeOverrides::default());
+            .resolve_runtime_options(&CliRuntimeOverrides::default())?;
         let policy_path = policy_subject_path(&call.payload);
         let decision = self.exec_policy.check(ExecPolicyContext {
             command: &command,
@@ -1983,10 +2015,22 @@ mod tests {
         let mut jm = JobManager::default();
         let job = jm.enqueue("fragile");
         let id = job.id.clone();
-        for _ in 0..=DEFAULT_JOB_MAX_ATTEMPTS {
+        // Three failures leave the last permitted attempt still scheduled.
+        // `set_running` clears the schedule itself, so the extra `fail`
+        // below — with no `set_running` before it — must be what gives up.
+        for _ in 0..DEFAULT_JOB_MAX_ATTEMPTS {
             jm.set_running(&id);
             jm.fail(&id, "boom");
         }
+        let jobs = jm.list();
+        let scheduled = jobs.iter().find(|j| j.id == id).unwrap();
+        assert_eq!(scheduled.retry.attempt, DEFAULT_JOB_MAX_ATTEMPTS);
+        assert!(
+            scheduled.retry.next_backoff_ms > 0 && scheduled.retry.next_retry_at.is_some(),
+            "the last permitted attempt still schedules a retry"
+        );
+
+        jm.fail(&id, "boom");
         let jobs = jm.list();
         let updated = jobs.iter().find(|j| j.id == id).unwrap();
         assert_eq!(updated.retry.attempt, DEFAULT_JOB_MAX_ATTEMPTS);
@@ -1999,11 +2043,22 @@ mod tests {
         let mut jm = JobManager::default();
         let job = jm.enqueue("task");
         let id = job.id.clone();
+        // A fresh job carries no schedule: fail it once, so `cancel` has a
+        // live one to clear.
+        jm.set_running(&id);
+        jm.fail(&id, "crashed");
+        let jobs = jm.list();
+        let scheduled = jobs.iter().find(|j| j.id == id).unwrap();
+        assert!(
+            scheduled.retry.next_backoff_ms > 0 && scheduled.retry.next_retry_at.is_some(),
+            "a failed job carries a retry schedule"
+        );
         jm.cancel(&id);
         let jobs = jm.list();
         let updated = jobs.iter().find(|j| j.id == id).unwrap();
         assert_eq!(updated.status, JobStatus::Cancelled);
         assert_eq!(updated.retry.next_backoff_ms, 0);
+        assert!(updated.retry.next_retry_at.is_none());
     }
 
     #[test]
@@ -2031,11 +2086,19 @@ mod tests {
         jm.enqueue("first");
         jm.enqueue("second");
         jm.enqueue("third");
-        let jobs = jm.list();
-        assert_eq!(jobs.len(), 3);
-        for window in jobs.windows(2) {
-            assert!(window[0].updated_at >= window[1].updated_at);
+        // `now_ts()` has whole-second resolution: three back-to-back
+        // enqueues share one timestamp, which any order satisfies. Stamp
+        // them by name instead — HashMap order is unspecified.
+        for job in jm.jobs.values_mut() {
+            job.updated_at = match job.name.as_str() {
+                "first" => 1000,
+                "second" => 1001,
+                _ => 1002,
+            };
         }
+        let jobs = jm.list();
+        let order: Vec<&str> = jobs.iter().map(|j| j.name.as_str()).collect();
+        assert_eq!(order, ["third", "second", "first"]);
     }
 
     #[test]
@@ -2107,14 +2170,26 @@ mod tests {
     }
 
     #[test]
-    fn deterministic_backoff_saturates_at_high_exponent() {
+    fn deterministic_backoff_caps_exponent_and_saturates() {
+        // attempt 63 is far past what a shift can hold: the exponent stops
+        // at 20, so the delay is bounded, never wrapped.
         let retry = JobRetryMetadata {
             attempt: 63,
             backoff_base_ms: 1000,
             ..Default::default()
         };
-        // Should not panic; result saturates
-        let _ = JobManager::deterministic_backoff_ms(&retry);
+        assert_eq!(
+            JobManager::deterministic_backoff_ms(&retry),
+            1000 << 20,
+            "exponent capped at 20 for attempt 63"
+        );
+        // Saturation proper: a product u64 cannot hold is u64::MAX.
+        let retry = JobRetryMetadata {
+            attempt: 63,
+            backoff_base_ms: u64::MAX,
+            ..Default::default()
+        };
+        assert_eq!(JobManager::deterministic_backoff_ms(&retry), u64::MAX);
     }
 
     // ── JobManager: history truncation ─────────────────────────────────
@@ -3034,6 +3109,38 @@ mod tests {
         assert!(!thread.ephemeral, "persist_extended_history honored");
     }
 
+    /// The registry has no Anthropic rows: `handle_prompt` used to report
+    /// and persist its first row as the selected model.
+    #[tokio::test]
+    async fn handle_prompt_reports_the_configured_model_when_the_registry_falls_back() {
+        let (_tmp, store) = scratch_state_store();
+        let runtime = Runtime::new(
+            ConfigToml {
+                provider: ProviderKind::Anthropic,
+                ..ConfigToml::default()
+            },
+            ModelRegistry::default(),
+            store,
+            Arc::new(McpManager::default()),
+            ExecPolicyEngine::new(Vec::new(), Vec::new()),
+            HookDispatcher::default(),
+        );
+
+        let response = runtime
+            .handle_prompt(
+                PromptRequest {
+                    prompt: "hi".to_string(),
+                    model: None,
+                    thread_id: None,
+                },
+                &CliRuntimeOverrides::default(),
+            )
+            .await
+            .expect("prompt");
+
+        assert_eq!(response.model, "claude-sonnet-4-5");
+    }
+
     #[tokio::test]
     async fn invoke_tool_denied_by_prefix_reports_denied() {
         let (_tmp, store) = scratch_state_store();
@@ -3069,6 +3176,41 @@ mod tests {
                 .expect("error string")
                 .contains("denied prefix"),
             "denial reason surfaces: {result}"
+        );
+    }
+
+    /// `exec_shell` is a function tool whose input carries the command: the
+    /// policy gate used to evaluate the tool name, so no denied prefix
+    /// could ever match and the precheck reported `"exec_shell"`.
+    #[tokio::test]
+    async fn invoke_tool_evaluates_the_command_of_a_function_shaped_exec_shell() {
+        let (_tmp, store) = scratch_state_store();
+        let runtime = Runtime::new(
+            ConfigToml::default(),
+            ModelRegistry::default(),
+            store,
+            Arc::new(McpManager::default()),
+            ExecPolicyEngine::new(Vec::new(), vec!["denied-cmd".to_string()]),
+            HookDispatcher::default(),
+        );
+        let call = ToolCall {
+            name: "exec_shell".to_string(),
+            payload: ToolPayload::Function {
+                arguments: r#"{"command":"denied-cmd --flag"}"#.to_string(),
+            },
+            source: ToolCallSource::Direct,
+            raw_tool_call_id: None,
+        };
+
+        let result = runtime
+            .invoke_tool(call, AskForApproval::OnRequest, Path::new("/tmp"))
+            .await
+            .expect("invoke dispatches");
+
+        assert_eq!(result["status"], "denied", "{result}");
+        assert_eq!(
+            result["precheck"]["command"], "denied-cmd --flag",
+            "{result}"
         );
     }
 

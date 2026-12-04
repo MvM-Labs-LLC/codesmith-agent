@@ -72,7 +72,7 @@ fn join_of_operator(kind: &str) -> Option<SegmentJoin> {
     match kind {
         "&&" => Some(SegmentJoin::And),
         "||" => Some(SegmentJoin::Or),
-        "|" => Some(SegmentJoin::Pipe),
+        "|" | "|&" => Some(SegmentJoin::Pipe),
         ";" | "\n" => Some(SegmentJoin::Sequence),
         _ => None,
     }
@@ -98,6 +98,12 @@ fn is_statement_kind(kind: &str) -> bool {
             | "if_statement"
             | "case_statement"
             | "function_definition"
+            // `{ …; }` and `for ((…))` are statements with a body, like a
+            // subshell: their commands are nested, so a reconstruction from
+            // top-level segments would drop them — and let the rest of the
+            // line ride an approval granted for that rest.
+            | "compound_statement"
+            | "c_style_for_statement"
     )
 }
 
@@ -129,7 +135,7 @@ impl<'a> Walker<'a> {
             if !child.is_named() {
                 // Anonymous operator tokens between statements.
                 match kind {
-                    "&&" | "||" | "|" | ";" | "\n" => pending = join_of_operator(kind),
+                    "&&" | "||" | "|" | "|&" | ";" | "\n" => pending = join_of_operator(kind),
                     "&" => {
                         if let Some(last) = self.segments.last_mut() {
                             last.is_background = true;
@@ -189,7 +195,11 @@ impl<'a> Walker<'a> {
                 // A standalone assignment (`x=$(cmd)`) emits no segment of
                 // its own; record that it runs a substitution so the safety
                 // gate can still see it.
-                if self.subtree_has_kind(node, "command_substitution") {
+                // A process substitution in the value (`X=<(curl …)`) runs
+                // its body the same way.
+                if self.subtree_has_kind(node, "command_substitution")
+                    || self.subtree_has_kind(node, "process_substitution")
+                {
                     self.substitution_outside_segments = true;
                 }
                 self.walk_nested(node, join);
@@ -257,6 +267,21 @@ impl<'a> Walker<'a> {
             segment.expansion_in_redirect_target |= expansion_in_target;
             segment.has_command_substitution |= subst_in_redirect;
             segment.has_process_substitution |= proc_subst_in_redirect;
+        } else if !redirects.is_empty() || has_heredoc {
+            // No segment came of the body (`> ~/.zshrc`, `X=1 > file`): bash
+            // still performs the redirection, so it gets a segment of its own
+            // instead of being dropped — invisible to the redirect screen,
+            // the grant key and the execpolicy redirect guard.
+            self.segments.push(CommandSegment {
+                join,
+                is_nested: self.nested_depth > 0,
+                redirects,
+                has_heredoc,
+                expansion_in_redirect_target: expansion_in_target,
+                has_command_substitution: subst_in_redirect,
+                has_process_substitution: proc_subst_in_redirect,
+                ..CommandSegment::default()
+            });
         }
     }
 
@@ -300,6 +325,10 @@ impl<'a> Walker<'a> {
                 "variable_assignment" => {
                     segment.has_command_substitution |=
                         self.subtree_has_kind(child, "command_substitution");
+                    // `FOO=<(cmd) cmd`: the process substitution's body runs,
+                    // and nothing else would carry the flag.
+                    segment.has_process_substitution |=
+                        self.subtree_has_kind(child, "process_substitution");
                     if assignments_are_argv {
                         segment.argv.push(self.raw_text(child));
                         // `export X=$(cmd)` executes the value like a prefix

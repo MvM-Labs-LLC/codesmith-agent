@@ -1,9 +1,8 @@
-import fs from "node:fs/promises";
-import path from "node:path";
 import * as Lark from "@larksuiteoapi/node-sdk";
 
 import {
   activeTurnBlock,
+  assertStartupConfig,
   commandAction,
   compactRuntimeError,
   helpText,
@@ -18,71 +17,9 @@ import {
   parseTextContent,
   preservedChatStateFields,
   splitMessage,
-  stripGroupPrefix
+  stripGroupPrefix,
+  ThreadStore
 } from "./lib.mjs";
-
-class ThreadStore {
-  static async open(filePath) {
-    const store = new ThreadStore(filePath);
-    await store.load();
-    return store;
-  }
-
-  constructor(filePath) {
-    this.filePath = filePath;
-    this.data = { chats: {} };
-  }
-
-  async load() {
-    try {
-      const raw = await fs.readFile(this.filePath, "utf8");
-      this.data = JSON.parse(raw);
-      if (!this.data.chats) this.data.chats = {};
-      if (!this.data.messages) this.data.messages = [];
-    } catch (error) {
-      if (error.code !== "ENOENT") throw error;
-    }
-  }
-
-  async recordMessage(messageId) {
-    if (!messageId) return false;
-    if (!Array.isArray(this.data.messages)) this.data.messages = [];
-    if (this.data.messages.includes(messageId)) return true;
-    this.data.messages.push(messageId);
-    this.data.messages = this.data.messages.slice(-200);
-    await this.save();
-    return false;
-  }
-
-  async getChat(chatId) {
-    return this.data.chats[chatId] || null;
-  }
-
-  listChats() {
-    return Object.entries(this.data.chats || {});
-  }
-
-  async setChat(chatId, state) {
-    this.data.chats[chatId] = state;
-    await this.save();
-    return state;
-  }
-
-  async patchChat(chatId, patch) {
-    const current = this.data.chats[chatId] || {};
-    this.data.chats[chatId] = { ...current, ...patch };
-    await this.save();
-    return this.data.chats[chatId];
-  }
-
-  async save() {
-    const dir = path.dirname(this.filePath);
-    await fs.mkdir(dir, { recursive: true, mode: 0o700 });
-    const tmp = `${this.filePath}.tmp`;
-    await fs.writeFile(tmp, `${JSON.stringify(this.data, null, 2)}\n`, { mode: 0o600 });
-    await fs.rename(tmp, this.filePath);
-  }
-}
 
 const config = {
   appId: requiredEnv("FEISHU_APP_ID"),
@@ -107,6 +44,11 @@ const config = {
   maxReplyChars: Number(process.env.FEISHU_MAX_REPLY_CHARS || 3500),
   turnTimeoutMs: Number(process.env.CODESMITH_TURN_TIMEOUT_MS || 900000)
 };
+
+// Fail loud at load, the way `requiredEnv` does: the optional validator names
+// these two combinations as blocking errors, but nothing ran it here, and an
+// open bridge started "fine".
+assertStartupConfig(config);
 
 const sdkConfig = {
   appId: config.appId,
@@ -200,7 +142,18 @@ async function handleIncomingMessage(event) {
   }
 
   const command = parseCommand(scoped.text);
-  await handleCommand(identity.chatId, command);
+  // Reported to the chat that just passed the allowlist: a runtime failure
+  // — the runtime still starting, a thread that no longer exists, a late
+  // /allow after the decision window — used to reach only the server log,
+  // so a late approval looked approved.
+  try {
+    await handleCommand(identity.chatId, command);
+  } catch (error) {
+    console.error("Feishu bridge command failed", error);
+    await sendText(identity.chatId, `Command failed: ${error?.message ?? String(error)}`).catch(
+      () => {}
+    );
+  }
 }
 
 async function handleCommand(chatId, command) {
@@ -340,35 +293,42 @@ async function reattachActiveTurns() {
   for (const [chatId, state] of threadStore.listChats()) {
     if (!state?.threadId || !state.activeTurnId) continue;
 
-    const detail = await runtimeJson(`/v1/threads/${encodeURIComponent(state.threadId)}`);
-    const runningTurn = latestRunningTurn(detail);
-    if (!runningTurn) {
-      await threadStore.patchChat(chatId, {
-        activeTurnId: null,
-        lastSeq: Number(detail.latest_seq || state.lastSeq || 0),
-        updatedAt: new Date().toISOString()
-      });
-      await sendText(chatId, `Bridge restarted. No active turn remains for ${state.threadId}.`);
-      continue;
-    }
-
-    const turnId = runningTurn.id || state.activeTurnId;
-    const sinceSeq = Number(state.lastSeq || 0);
-    await threadStore.patchChat(chatId, {
-      activeTurnId: turnId,
-      updatedAt: new Date().toISOString()
-    });
-    await sendText(
-      chatId,
-      `Bridge restarted. Reattaching to active turn ${turnId} from seq ${sinceSeq}.`
-    );
+    // Each chat's reattach is independent: one failing lookup (the runtime
+    // not listening yet, a thread that is gone) used to throw out of the
+    // whole loop, and every later chat kept a stale turn and lost its reply.
     try {
-      await streamTurnEvents(chatId, state.threadId, turnId, sinceSeq);
-    } finally {
+      const detail = await runtimeJson(`/v1/threads/${encodeURIComponent(state.threadId)}`);
+      const runningTurn = latestRunningTurn(detail);
+      if (!runningTurn) {
+        await threadStore.patchChat(chatId, {
+          activeTurnId: null,
+          lastSeq: Number(detail.latest_seq || state.lastSeq || 0),
+          updatedAt: new Date().toISOString()
+        });
+        await sendText(chatId, `Bridge restarted. No active turn remains for ${state.threadId}.`);
+        continue;
+      }
+
+      const turnId = runningTurn.id || state.activeTurnId;
+      const sinceSeq = Number(state.lastSeq || 0);
       await threadStore.patchChat(chatId, {
-        activeTurnId: null,
+        activeTurnId: turnId,
         updatedAt: new Date().toISOString()
       });
+      await sendText(
+        chatId,
+        `Bridge restarted. Reattaching to active turn ${turnId} from seq ${sinceSeq}.`
+      );
+      try {
+        await streamTurnEvents(chatId, state.threadId, turnId, sinceSeq);
+      } finally {
+        await threadStore.patchChat(chatId, {
+          activeTurnId: null,
+          updatedAt: new Date().toISOString()
+        });
+      }
+    } catch (error) {
+      console.error(`failed to reattach Feishu bridge chat ${chatId}`, error);
     }
   }
 }
@@ -427,6 +387,12 @@ async function streamTurnEvents(chatId, threadId, turnId, sinceSeq) {
             .filter(Boolean)
             .join("\n")
         );
+      }
+
+      if (record.event === "approval.timeout") {
+        // The runtime denied the call; a late /allow cannot bring it back,
+        // and the chat used to hear nothing.
+        await sendText(chatId, "Approval timed out: the tool call was denied.");
       }
 
       if (record.event === "turn.completed") {

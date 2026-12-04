@@ -26,7 +26,8 @@
 //!   `--json` summary, not `stream-json` events.
 //! - The child inherits the parent's environment (API keys, config paths) —
 //!   it is our own binary, not a third-party server, so no sanitization is
-//!   applied.
+//!   applied. The one value set is `CODESMITH_YOLO=0` for a non-auto
+//!   parent.
 
 use std::path::PathBuf;
 use std::process::Stdio;
@@ -147,6 +148,11 @@ impl HeadlessSelfProvider {
         cmd.arg("exec").arg("--json");
         if request.auto_approve {
             cmd.arg("--auto");
+        } else {
+            // The child re-derives auto mode from `config.yolo` and
+            // `CODESMITH_YOLO`: pin the parent's posture, or a non-auto
+            // parent gets an auto-approved child (the posture is a ceiling).
+            cmd.env("CODESMITH_YOLO", "0");
         }
         if let Some(model) = request
             .model
@@ -394,6 +400,34 @@ mod tests {
         );
     }
 
+    /// A non-auto parent's child used to re-enable auto mode from the shared
+    /// `config.toml` (`yolo = true`) or an inherited `CODESMITH_YOLO=1`.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn headless_provider_pins_a_non_auto_child() {
+        for (auto_approve, expected) in [(false, "0"), (true, "unset")] {
+            let dir = tempfile::tempdir().unwrap();
+            let record = dir.path().join("yolo.txt");
+            let script = write_script(
+                dir.path(),
+                &format!(
+                    "printf '%s' \"${{CODESMITH_YOLO-unset}}\" > {record}\n\
+                     printf '{{\"output\": \"ok\", \"tools\": []}}'\n",
+                    record = record.display(),
+                ),
+            );
+            HeadlessSelfProvider::with_program(script)
+                .run(request(dir.path().to_path_buf(), auto_approve))
+                .await
+                .unwrap();
+            assert_eq!(
+                record_line(&record),
+                expected,
+                "auto_approve = {auto_approve}: CODESMITH_YOLO the child saw"
+            );
+        }
+    }
+
     #[cfg(unix)]
     #[tokio::test]
     async fn headless_provider_without_auto_approve_omits_auto_flag() {
@@ -474,11 +508,29 @@ mod tests {
         assert!(message.contains("bad toml"), "{message}");
     }
 
+    /// The timed-out child is killed, not left running: the same script,
+    /// given the time, writes its marker; cut off at the timeout it never
+    /// does.
     #[cfg(unix)]
     #[tokio::test]
     async fn headless_provider_times_out_and_kills_child() {
         let dir = tempfile::tempdir().unwrap();
-        let script = write_script(dir.path(), "sleep 30\necho '{\"output\": \"late\"}'\n");
+        let marker = dir.path().join("late.txt");
+        let script = write_script(
+            dir.path(),
+            &format!("sleep 1\necho late > {}\n", marker.display()),
+        );
+
+        // Control: not cut off, the script does write its marker.
+        let _ = HeadlessSelfProvider::with_program(script.clone())
+            .with_timeout(Duration::from_secs(10))
+            .run(request(dir.path().to_path_buf(), true))
+            .await;
+        assert!(
+            marker.exists(),
+            "control: given the time, the script writes its marker"
+        );
+        std::fs::remove_file(&marker).unwrap();
 
         let started = std::time::Instant::now();
         let provider =
@@ -492,6 +544,14 @@ mod tests {
             started.elapsed() < Duration::from_secs(10),
             "timeout must fire promptly, took {:?}",
             started.elapsed()
+        );
+
+        // Had the child survived, its marker would be there about 0.7 s
+        // after the timeout fired.
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        assert!(
+            !marker.exists(),
+            "the timed-out child kept running after the provider reported it killed"
         );
     }
 

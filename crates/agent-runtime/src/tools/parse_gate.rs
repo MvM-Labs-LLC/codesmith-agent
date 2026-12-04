@@ -468,9 +468,8 @@ mod tests {
 
     #[test]
     fn rustfmt_normalizes_only_clean_files() {
-        let Some(bin) = test_rustfmt() else {
-            return; // rustfmt unavailable in this environment
-        };
+        let bin =
+            test_rustfmt().expect("this test needs `rustfmt` on PATH (rustup's default profile)");
         let messy = "fn main(){let x=1;}";
         let normalized = normalize_rustfmt_with(Some(bin), GOOD_RS, messy).unwrap();
         assert_ne!(normalized, messy);

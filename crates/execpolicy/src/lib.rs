@@ -7,8 +7,9 @@ use bash_arity::BashArityDict;
 use codesmith_protocol::NetworkPolicyAmendment;
 use serde::{Deserialize, Serialize};
 
-/// Priority layer for a permission ruleset. Higher ordinal = higher priority.
-/// On conflict, the highest-priority layer's longest matching prefix wins.
+/// Priority layer for a permission ruleset. Higher ordinal = higher
+/// priority, for matched-rule attribution. A deny prefix in any layer
+/// always wins over a trusted prefix in any layer (see `resolve_prefixes`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum RulesetLayer {
@@ -244,8 +245,9 @@ pub struct ExecPolicyContext<'a> {
 
 #[derive(Debug, Clone, Default)]
 pub struct ExecPolicyEngine {
-    /// Layered rulesets (builtin → agent → user). When non-empty, takes precedence
-    /// over the legacy flat lists below.
+    /// Layered rulesets (builtin → agent → user). `resolve_prefixes`
+    /// flattens them after the legacy flat lists below, so a legacy entry is
+    /// the first match of its prefix.
     rulesets: Vec<Ruleset>,
     /// Legacy flat lists kept for backward compatibility with `new()`.
     trusted_prefixes: Vec<String>,
@@ -591,12 +593,15 @@ fn normalize_deny_segment(segment: &str) -> String {
 }
 
 /// Splits a raw shell command on the operators that chain further commands
-/// (`;`, `&&`, `||`, `|`, newlines, backticks, `$(`), so prefix rules can be
+/// (`;`, `&&`, `||`, `|`, newlines, backticks, `$(`, `<(`), so prefix rules can be
 /// evaluated against every segment instead of only the first word.
 fn command_segments(command: &str) -> Vec<String> {
     command
         .split([';', '|', '&', '\n', '\r', '`'])
         .flat_map(|chunk| chunk.split("$("))
+        // Process substitution runs a command of its own (`<(sh -c …)`).
+        .flat_map(|chunk| chunk.split("<("))
+        .flat_map(|chunk| chunk.split(">("))
         .map(str::trim)
         .filter(|segment| !segment.is_empty())
         .map(str::to_string)
@@ -1023,11 +1028,15 @@ mod tests {
             .check(ctx("git status; rm -rf /", AskForApproval::Never))
             .unwrap();
         assert!(!piped.allow);
+        // `Never` forbids an unmatched command too — only the matched rule
+        // shows a deny match.
+        assert_eq!(piped.matched_rule.as_deref(), Some("rm"));
 
         let substituted = engine
             .check(ctx("echo $(rm -rf /)", AskForApproval::Never))
             .unwrap();
         assert!(!substituted.allow);
+        assert_eq!(substituted.matched_rule.as_deref(), Some("rm"));
     }
 
     #[test]
@@ -1040,6 +1049,13 @@ mod tests {
             let decision = engine.check(ctx(evasive, AskForApproval::Never)).unwrap();
             assert!(
                 !decision.allow,
+                "deny rule evaded by {evasive:?}: {decision:?}"
+            );
+            // `Never` forbids an unmatched command too — only the matched
+            // rule shows a deny match.
+            assert_eq!(
+                decision.matched_rule.as_deref(),
+                Some("rm"),
                 "deny rule evaded by {evasive:?}: {decision:?}"
             );
         }
@@ -1055,12 +1071,16 @@ mod tests {
             .check(ctx("git  status", AskForApproval::Never))
             .unwrap();
         assert!(!evasive.allow);
+        // `Never` forbids an unmatched command too — only the matched rule
+        // shows a deny match.
+        assert_eq!(evasive.matched_rule.as_deref(), Some("git status"));
 
         // A denied `cat` blocks `cat file` but not the unrelated `catalog`.
         let blocked = engine
             .check(ctx("cat README.md", AskForApproval::Never))
             .unwrap();
         assert!(!blocked.allow);
+        assert_eq!(blocked.matched_rule.as_deref(), Some("cat"));
         let unrelated = engine
             .check(ctx("catalog .", AskForApproval::UnlessTrusted))
             .unwrap();
@@ -1077,6 +1097,23 @@ mod tests {
 
         let decision = engine
             .check(ctx("git status; rm -rf /", AskForApproval::UnlessTrusted))
+            .unwrap();
+        assert!(decision.allow);
+        assert!(decision.requires_approval);
+        assert_eq!(decision.matched_rule, None);
+    }
+
+    #[test]
+    fn trusted_prefix_does_not_cover_process_substitution() {
+        // `git status <(sh -c '…')` was one segment to a splitter that did
+        // not know `<(`: the trusted rule covered the substituted command.
+        let engine = ExecPolicyEngine::new(vec!["git status".to_string()], vec![]);
+
+        let decision = engine
+            .check(ctx(
+                "git status <(sh -c 'rm -rf ~')",
+                AskForApproval::UnlessTrusted,
+            ))
             .unwrap();
         assert!(decision.allow);
         assert!(decision.requires_approval);

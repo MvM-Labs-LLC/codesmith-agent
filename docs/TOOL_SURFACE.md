@@ -165,7 +165,7 @@ Registered only when the `agent_teams` feature flag is enabled.
 | Tool | Niche |
 |---|---|
 | `team_create` | Create a team for coordinating multiple agents: team config file, shared task directory, current session registered as lead. One team per leader session. |
-| `team_delete` | Remove the current team and its task directories; validates no active teammates remain. |
+| `team_delete` | Remove the current team (or the one named by `team_name`, e.g. one an earlier session left on disk) and its task directories; validates no active teammates remain. |
 | `send_message` | Message a teammate via file-based mailbox — plain text, broadcast (`to: "*"`), or structured protocol messages (shutdown, plan approval, permission requests). |
 
 ### Code review and recall
@@ -256,8 +256,11 @@ prefix cache can be reused, then appends the child role instructions and task.
 ### Workflow orchestration
 
 The `workflow` tool is model-writable orchestration: the model writes one
-Python script, it runs on a one-shot sandboxed kernel, and it coordinates
-sub-agents through helpers injected before the script.
+Python script, it runs on a one-shot kernel, and it coordinates
+sub-agents through helpers injected before the script. The kernel is a
+plain `python3` child with the user's privileges — not sandboxed — and the
+call requires approval (`Required`, the same tier as `exec_shell`); plan
+mode refuses it like every other code-executing tool.
 
 | Tool | Niche |
 |---|---|
@@ -293,6 +296,10 @@ RLM is now persistent as well:
 | `rlm_eval` | Run bounded Python against that session, using deterministic code and in-REPL semantic helpers such as `sub_query_batch`. |
 | `rlm_configure` | Adjust output feedback and child-query timeout/depth. |
 | `rlm_close` | Shut down the Python runtime and return final session stats. |
+
+`rlm_open` and `rlm_eval` run their Python in a plain `python3` child —
+the user's privileges, no sandbox — so both require approval (`Required`,
+the same tier as `exec_shell`).
 
 `rlm_open` also accepts `session_object`, a stable ref returned by
 `rlm_session_objects`, such as `session://active/system_prompt`,
@@ -344,7 +351,7 @@ reflect very different cost classes:
 | Tool | What each child does | Wall-clock | Token cost | Cap |
 |---|---|---|---|---|
 | `agent_open` | Full sub-agent loop (planning, tool calls, multi-turn streaming, can open children) | minutes | thousands of tokens | 10 in flight by default (`[subagents].max_concurrent`, hard ceiling 20) |
-| `rlm_eval` helper `sub_query_batch` | One-shot non-streaming Chat Completions calls pinned to `deepseek-v4-flash` inside a live RLM session | seconds | ~hundreds of tokens | 16 per call |
+| `rlm_eval` helper `sub_query_batch` | One-shot non-streaming Chat Completions calls on the provider's light-tier model (`deepseek-v4-flash` on DeepSeek) inside a live RLM session | seconds | ~hundreds of tokens | 16 per call |
 
 The caps appear in each tool's description and error messages so the model
 (and the user) can choose the right tool for the job. If one sub-agent is

@@ -955,7 +955,7 @@ async fn run_image_search(
     // Step 1: fetch the HTML page to obtain the `vqd` token used by the images API.
     let encoded = url_encode(query);
     let seed_url = format!("https://duckduckgo.com/?q={encoded}&iax=images&ia=images");
-    check_network_policy(&seed_url, context)?;
+    check_network_policy(&seed_url, context).await?;
     let seed_resp = client
         .get(&seed_url)
         .header(
@@ -987,7 +987,7 @@ async fn run_image_search(
 
     // Step 2: query the DuckDuckGo images JSON endpoint.
     let api_url = format!("https://duckduckgo.com/i.js?l=us-en&o=json&q={encoded}&vqd={vqd}&p=1");
-    check_network_policy(&api_url, context)?;
+    check_network_policy(&api_url, context).await?;
     let api_resp = client
         .get(&api_url)
         .header("Accept", "application/json")
@@ -1081,14 +1081,19 @@ fn page_from_search(query: &str, results: &[SearchHit]) -> WebPage {
 
 /// Check network policy for a URL before fetching.
 /// Returns an error if the policy denies access.
-fn check_network_policy(url: &str, context: &ToolContext) -> Result<(), ToolError> {
-    let Some(decider) = context.network_policy.as_ref() else {
+async fn check_network_policy(url: &str, context: &ToolContext) -> Result<(), ToolError> {
+    let Some(decider) = context.network_policy.clone() else {
         return Ok(());
     };
     let Some(host) = host_from_url(url) else {
         return Ok(());
     };
-    match decider.evaluate(&host, "web_run") {
+    // The evaluation appends to the network audit log — a file write — so it
+    // runs on the blocking pool. If it cannot run, the call is refused.
+    let host_for_check = host.clone();
+    let decision =
+        tokio::task::spawn_blocking(move || decider.evaluate(&host_for_check, "web_run")).await;
+    match decision.unwrap_or(Decision::Deny) {
         Decision::Allow => Ok(()),
         Decision::Deny => Err(ToolError::permission_denied(format!(
             "network call to '{host}' blocked by network policy"
@@ -1630,6 +1635,15 @@ mod tests {
         assert_eq!(next_turn_for_namespace("session-beta"), 0);
     }
 
+    /// On Windows `Instant`'s epoch is system boot: on a host up for less
+    /// than `WEB_RUN_SESSION_TTL` the back-dated instant does not exist, and
+    /// the test is ignored there — counted, where a bare `return` used to
+    /// report an unasserted run as a pass. Known limitation: running the
+    /// expiry on such a host needs a test seam on the TTL.
+    #[cfg_attr(
+        windows,
+        ignore = "Instant cannot go back past boot on Windows: the back-dated session does not exist"
+    )]
     #[test]
     fn stale_session_pages_are_evicted() {
         let _lock = lock_web_run_tests();
@@ -1638,11 +1652,9 @@ mod tests {
         let ref_id = format!("{}turn0search1", scoped_ref_prefix(namespace));
         store_page(namespace, &ref_id, sample_page("https://example.com/alpha"));
 
-        // On Windows, Instant's epoch is system boot.  If the CI runner has
-        // been up for less than WEB_RUN_SESSION_TTL the subtraction would
-        // underflow, so we skip the test in that case.
+        // Back-date the session past the TTL.
         let stale = WEB_RUN_SESSION_TTL + Duration::from_secs(1);
-        let can_test = with_state(|state| {
+        let back_dated = with_state(|state| {
             let session = state
                 .sessions
                 .get_mut(namespace)
@@ -1655,10 +1667,10 @@ mod tests {
                 None => false,
             }
         });
-        if !can_test {
-            // System uptime shorter than session TTL; can't test eviction.
-            return;
-        }
+        assert!(
+            back_dated,
+            "a session just past the TTL must be representable on this host"
+        );
 
         let _ = next_turn_for_namespace("session-beta");
 
@@ -1672,8 +1684,8 @@ mod tests {
         assert!(!looks_like_url("turn0search0"));
     }
 
-    #[test]
-    fn network_policy_denies_direct_open_url() {
+    #[tokio::test]
+    async fn network_policy_denies_direct_open_url() {
         use codesmith_agent_runtime::network_policy::{
             Decision, NetworkPolicy, NetworkPolicyDecider,
         };
@@ -1689,6 +1701,7 @@ mod tests {
         let ctx = ToolContext::new(PathBuf::from(".")).with_network_policy(decider);
 
         let err = check_network_policy("https://example.com/private", &ctx)
+            .await
             .expect_err("blocked host should fail");
         assert!(format!("{err}").contains("blocked by network policy"));
     }
@@ -2247,22 +2260,48 @@ mod tests {
         assert!(format!("{err}").contains("PDF extract failed"));
     }
 
+    /// Answers every fetch with a page that names the URL it was asked for
+    /// and carries one link. `MockWebService` gives every call the same
+    /// stored outcome, so it cannot show which URL a `click` fetched.
+    struct UrlEchoService;
+
+    #[async_trait::async_trait]
+    impl codesmith_agent_runtime::web_service::WebService for UrlEchoService {
+        async fn search(&self, _req: SearchRequest) -> Result<SearchOutcome, WebError> {
+            Err(WebError::new(
+                WebErrorKind::Config,
+                "UrlEchoService answers fetches only",
+            ))
+        }
+
+        async fn fetch(&self, req: FetchRequest) -> Result<FetchOutcome, WebError> {
+            Ok(FetchOutcome {
+                url: req.url.clone(),
+                status: 200,
+                headers: BTreeMap::new(),
+                content_type: "text/html".to_string(),
+                body: format!(
+                    "<html><body><p>fetched {}</p><p>second paragraph</p>\
+                     <a href=\"https://example.com/next\">Next page</a></body></html>",
+                    req.url
+                )
+                .into_bytes(),
+                truncated: false,
+            })
+        }
+
+        fn search_hosts(&self) -> Vec<String> {
+            Vec::new()
+        }
+    }
+
     #[tokio::test]
     async fn click_follows_stored_links_and_open_respects_lineno() {
         let _lock = lock_web_run_tests();
         reset_web_run_state();
-        let service = MockWebService::ok().with_fetch(Ok(FetchOutcome {
-            url: "https://example.com/article".to_string(),
-            status: 200,
-            headers: BTreeMap::new(),
-            content_type: "text/html".to_string(),
-            body: b"<html><head><title>Article</title></head><body>\
-                    <p>first paragraph</p><p>second paragraph</p>\
-                    <a href=\"https://example.com/next\">Next page</a></body></html>"
-                .to_vec(),
-            truncated: false,
-        }));
-        let ctx = service_ctx(service);
+        let ctx = ToolContext::new(PathBuf::from("."))
+            .with_state_namespace("web-run-tests".to_string())
+            .with_web_service(Arc::new(UrlEchoService));
 
         // Open at line 2 — the view starts there.
         let result = WebRunTool
@@ -2277,19 +2316,21 @@ mod tests {
         assert_eq!(opens[0]["line_start"], 2, "{parsed}");
         let view_ref = opens[0]["ref_id"].as_str().unwrap().to_string();
 
-        // Click link 1 — the target fetches through the service again.
+        // Click link 1 — the link's target is what gets fetched, through the
+        // service: the view names the URL it was answered for.
         let clicked = WebRunTool
             .execute(json!({"click": [{"ref_id": view_ref, "id": 1}]}), &ctx)
             .await
             .expect("click");
         let parsed: serde_json::Value = serde_json::from_str(&clicked.content).unwrap();
         let clicks = parsed["click"].as_array().unwrap();
+        assert_eq!(clicks[0]["url"], "https://example.com/next", "{parsed}");
         assert!(
             clicks[0]["content"]
                 .as_str()
                 .unwrap()
-                .contains("first paragraph"),
-            "{parsed}"
+                .contains("fetched https://example.com/next"),
+            "the click view is the fetched target: {parsed}"
         );
 
         // Find reports the lines that matched.
@@ -2403,10 +2444,32 @@ mod tests {
             .expect("click on an allowed host");
     }
 
+    /// The error text cannot tell the two policy checks apart; the seed
+    /// request can. Known limitation: on a host whose `NO_PROXY` covers
+    /// duckduckgo.com the request would bypass the listener and stay unseen.
     #[tokio::test]
     async fn image_query_policy_deny_fails_before_the_seed_request() {
         let _lock = lock_web_run_tests();
         reset_web_run_state();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind the recording proxy");
+        // The env mutex serializes env mutation across the test binary; every
+        // other holder acquires it only briefly (no blocking), so holding the
+        // guard across this await cannot deadlock.
+        let _guard = codesmith_agent_runtime::test_support::lock_test_env();
+        let _https_proxy = codesmith_agent_runtime::test_support::EnvVarGuard::set(
+            "HTTPS_PROXY",
+            format!("http://{}", listener.local_addr().expect("proxy address")),
+        );
+        let (reached_tx, mut reached_rx) = tokio::sync::mpsc::unbounded_channel::<()>();
+        tokio::spawn(async move {
+            while let Ok((connection, _)) = listener.accept().await {
+                // Record it, then hang up: a client that came here fails fast.
+                let _ = reached_tx.send(());
+                drop(connection);
+            }
+        });
         use codesmith_agent_runtime::network_policy::{
             Decision, NetworkPolicy, NetworkPolicyDecider,
         };
@@ -2425,6 +2488,15 @@ mod tests {
             .execute(json!({"image_query": [{"q": "rust logo"}]}), &ctx)
             .await
             .expect_err("duckduckgo.com is denied");
+        // A request would have reached the listener before `execute` returned;
+        // the bound only covers the accept task being polled.
+        let reached_network = tokio::time::timeout(Duration::from_millis(500), reached_rx.recv())
+            .await
+            .is_ok();
+        assert!(
+            !reached_network,
+            "the seed request left before the policy check"
+        );
         assert!(format!("{err}").contains("blocked by network policy"));
     }
 }

@@ -51,13 +51,13 @@ main:
               "CODESMITH_REPO_BRANCH='$CODESMITH_REPO_BRANCH' CODESMITH_REPO_URL='$CODESMITH_REPO_URL' bash -s" <<'REMOTE'
             set -euo pipefail
 
-            if [ ! -d /opt/whalebro/codesmith/.git ]; then
-              sudo -u codesmith git clone --branch "$CODESMITH_REPO_BRANCH" "$CODESMITH_REPO_URL" /opt/whalebro/codesmith
+            if [ ! -d /opt/codesmith-workspace/codesmith/.git ]; then
+              sudo -u codesmith git clone --branch "$CODESMITH_REPO_BRANCH" "$CODESMITH_REPO_URL" /opt/codesmith-workspace/codesmith
             fi
 
-            cd /opt/whalebro/codesmith
+            cd /opt/codesmith-workspace/codesmith
             if [ -n "$(sudo -u codesmith git status --porcelain)" ]; then
-              echo "Refusing to deploy over a dirty /opt/whalebro/codesmith checkout." >&2
+              echo "Refusing to deploy over a dirty /opt/codesmith-workspace/codesmith checkout." >&2
               sudo -u codesmith git status --short
               exit 1
             fi
@@ -75,8 +75,7 @@ main:
             sudo -iu codesmith bash -lc '
               set -euo pipefail
               . "$HOME/.cargo/env"
-              cd /opt/whalebro/codesmith
-              cargo install --path crates/cli --locked --force
+              cd /opt/codesmith-workspace/codesmith
               cargo install --path crates/cli --locked --force
             '
 

@@ -31,11 +31,12 @@ use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
 use super::tool_setup::{
-    build_tool_context_for, build_turn_tool_registry_builder_for, sandbox_policy_for_mode,
+    build_tool_context_for, build_turn_tool_registry_builder_for, load_trusted_external_paths,
+    sandbox_policy_for_mode,
 };
 use super::{
     Event, Op, TOOL_SEARCH_NAME, apply_tool_selection, build_model_tool_catalog,
-    configure_plugin_tools, progressive_disclosure_active, tool_search_control_tool,
+    configure_plugin_tools_off_thread, progressive_disclosure_active, tool_search_control_tool,
 };
 use crate::app_state::AppMode;
 use crate::background_task::SharedBackgroundTaskRegistry;
@@ -160,6 +161,7 @@ impl HostServices for super::EngineHost {
     ) -> anyhow::Result<SubAgentSpawnResult> {
         // Sub-agents don't inherit YOLO mode — use Agent-mode defaults, same
         // as the pre-factory `Op::SpawnSubAgent` body did.
+        let trusted_external_paths = load_trusted_external_paths(&req.session.workspace).await;
         let tool_context = build_tool_context_for(
             self,
             req.session,
@@ -168,6 +170,7 @@ impl HostServices for super::EngineHost {
             req.session.auto_approve,
             req.cancel_token.clone(),
             req.runtime_ui,
+            trusted_external_paths,
         );
         // §F2c — `ProjectTrust` for the sub-agent context (symmetric with the
         // main turn's `build_turn_dispatcher`; distinct context — no
@@ -274,6 +277,7 @@ impl HostServices for super::EngineHost {
         let todo_list = config.todos.clone();
         let plan_state = config.plan_state.clone();
 
+        let trusted_external_paths = load_trusted_external_paths(&session.workspace).await;
         let tool_context = build_tool_context_for(
             self,
             session,
@@ -282,6 +286,7 @@ impl HostServices for super::EngineHost {
             auto_approve,
             req.cancel_token.clone(),
             req.runtime_ui,
+            trusted_external_paths,
         );
         // Sub-agent runtimes take the context BEFORE the progress sink is
         // attached: the sink dispatches `tool-execution-update` at the main
@@ -323,28 +328,7 @@ impl HostServices for super::EngineHost {
         );
 
         let fork_context_for_runtime = if config.features.enabled(Feature::Subagents) {
-            let ws_snapshot = session
-                .working_set
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .clone();
-            let state = StructuredState::capture(
-                mode.label(),
-                config.workspace.clone(),
-                std::env::current_dir().ok(),
-                &ws_snapshot,
-                &config.todos,
-                &config.plan_state,
-                Some(&self.subagent_manager),
-            )
-            .await;
-            Some(SubAgentForkContext {
-                system: session.system_prompt.clone(),
-                messages: session.messages.to_vec(),
-                structured_state_block: state.to_system_block(),
-                current_assistant_text: None,
-                current_turn_tool_calls: None,
-            })
+            Some(fork_context(self, session, config, mode).await)
         } else {
             None
         };
@@ -608,7 +592,8 @@ impl HostServices for super::EngineHost {
         let mut plugin_tool_names: std::collections::HashSet<String> =
             std::collections::HashSet::new();
         if let Some(ref mut tool_registry) = tool_registry {
-            plugin_tool_names = configure_plugin_tools(tool_registry, config.tools.as_ref());
+            plugin_tool_names =
+                configure_plugin_tools_off_thread(tool_registry, config.tools.as_ref()).await;
         }
 
         // §F5d T1 — register extension tools (main-turn-only; not inherited
@@ -862,6 +847,41 @@ pub(super) fn subagent_sandbox_policy(mode: AppMode, workspace: &Path) -> Sandbo
     }
 }
 
+/// The fork context a child opened with `fork_context: true` inherits: the
+/// parent's system prompt and transcript plus the structured state block.
+///
+/// The block's `cwd` is the session's effective cwd — the value the engine's
+/// own cycle capture passes — because the block is model-visible and must
+/// match where the child's tools resolve relative paths (its context is the
+/// parent's).
+pub(super) async fn fork_context(
+    host: &super::EngineHost,
+    session: &crate::core::session::Session,
+    config: &super::EngineConfig,
+    mode: AppMode,
+) -> SubAgentForkContext {
+    let ws_snapshot = session
+        .working_set
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone();
+    let state = StructuredState::capture(
+        mode.label(),
+        config.workspace.clone(),
+        Some(session.cwd.clone()),
+        &ws_snapshot,
+        &config.todos,
+        &config.plan_state,
+        Some(&host.subagent_manager),
+    )
+    .await;
+    SubAgentForkContext {
+        system: session.system_prompt.clone(),
+        messages: session.messages.to_vec(),
+        structured_state_block: state.to_system_block(),
+    }
+}
+
 /// Bridge the CLI's concrete [`SeamManager`] onto the engine-core trait
 /// [`SeamManagerApi`] by delegating to its inherent API. `enabled` substitutes
 /// for the old `config().enabled` read so `SeamConfig` stays CLI-local.
@@ -939,8 +959,15 @@ impl SeamManagerApi for SeamManager {
         &self,
         existing_seams: &[String],
         structured_state: Option<&str>,
+        max_briefing_tokens: usize,
     ) -> anyhow::Result<String> {
-        SeamManager::produce_flash_briefing(self, existing_seams, structured_state).await
+        SeamManager::produce_flash_briefing(
+            self,
+            existing_seams,
+            structured_state,
+            max_briefing_tokens,
+        )
+        .await
     }
 
     async fn reset(&self) {

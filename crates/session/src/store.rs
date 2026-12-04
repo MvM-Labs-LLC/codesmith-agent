@@ -552,7 +552,8 @@ pub struct SavedSession {
     pub approvals: Vec<ApprovalRecord>,
     /// Size in bytes of the session journal (`<id>.journal.jsonl`, round-9
     /// TODO-58) when this snapshot was written — stamped by
-    /// [`FileSessionStore::save_session`]. A load whose journal has grown
+    /// [`FileSessionStore::save_session`] and
+    /// [`FileSessionStore::save_checkpoint`]. A load whose journal has grown
     /// past it recovers the transcript from the journal. `None` when no
     /// journal existed, or the snapshot was written by a build that kept
     /// none (the snapshot then stays authoritative).
@@ -624,19 +625,7 @@ impl FileSessionStore {
     /// Save a session to disk using atomic write (temp file + fsync + rename).
     pub fn save_session(&self, session: &SavedSession) -> std::io::Result<PathBuf> {
         let path = self.validated_session_path(&session.metadata.id)?;
-
-        // Stamp the journal size this snapshot covers (the engine journals
-        // before it reports a turn complete, so the journal already holds
-        // everything this snapshot shows).
-        let journal_bytes = self.journal_len(&session.metadata.id);
-        let content = if journal_bytes == session.journal_bytes {
-            serde_json::to_string_pretty(&session)
-        } else {
-            let mut stamped = session.clone();
-            stamped.journal_bytes = journal_bytes;
-            serde_json::to_string_pretty(&stamped)
-        }
-        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+        let content = self.stamped_json(session)?;
 
         // Atomic write via write_atomic (NamedTempFile + fsync + persist)
         write_atomic(&path, content.as_bytes())?;
@@ -651,25 +640,56 @@ impl FileSessionStore {
         Ok(path)
     }
 
-    /// Save a crash-recovery checkpoint for in-flight turns.
+    /// Save a crash-recovery checkpoint for in-flight turns: the transcript
+    /// as it stood at turn start, stamped with the journal size it covers
+    /// like any other persisted form. The turn that was in flight when the
+    /// process died may since have reached the journal, and the next launch
+    /// re-reads this copy through [`Self::load_checkpoint`] — an unstamped
+    /// one used to be re-stamped there as covering the whole journal, so
+    /// that turn was never recovered.
+    ///
+    /// Known limitation: the stamp is taken when the write runs, on the
+    /// blocking pool. A turn whose first op already flushed inside that
+    /// window is stamped as covered and is not recovered.
     pub fn save_checkpoint(&self, session: &SavedSession) -> std::io::Result<PathBuf> {
         let checkpoints = self.sessions_dir.join("checkpoints");
         fs::create_dir_all(&checkpoints)?;
         let path = checkpoints.join("latest.json");
-        let content = serde_json::to_string_pretty(&session)
-            .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+        let content = self.stamped_json(session)?;
         write_atomic(&path, content.as_bytes())?;
         Ok(path)
     }
 
-    /// Load the most recent crash-recovery checkpoint if present.
+    /// Load the most recent crash-recovery checkpoint if present, folded up
+    /// to the journal like a snapshot: for a session whose turn-end save
+    /// never ran, this file is the only persisted copy of its transcript.
     pub fn load_checkpoint(&self) -> std::io::Result<Option<SavedSession>> {
         let path = self.sessions_dir.join("checkpoints").join("latest.json");
         if !path.exists() {
             return Ok(None);
         }
         let content = fs::read_to_string(&path)?;
-        Ok(Some(Self::decode_session(&content)?))
+        let mut session = Self::decode_session(&content)?;
+        self.recover_from_journal(&mut session);
+        Ok(Some(session))
+    }
+
+    /// The session serialized with the journal size it covers stamped in
+    /// (`None` when it has no journal). Every persisted form goes through
+    /// here. For a snapshot taken at a turn boundary the journal already
+    /// holds everything the transcript shows — the engine journals before it
+    /// reports a turn complete; for a checkpoint that is exactly what the
+    /// stamp lets a later load check.
+    fn stamped_json(&self, session: &SavedSession) -> std::io::Result<String> {
+        let journal_bytes = self.journal_len(&session.metadata.id);
+        let content = if journal_bytes == session.journal_bytes {
+            serde_json::to_string_pretty(&session)
+        } else {
+            let mut stamped = session.clone();
+            stamped.journal_bytes = journal_bytes;
+            serde_json::to_string_pretty(&stamped)
+        };
+        content.map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))
     }
 
     /// Clear any crash-recovery checkpoint.
@@ -2353,13 +2373,16 @@ mod tests {
 
     /// Regression for #337: metadata extraction skips the (potentially
     /// huge) `messages` array — it must succeed even when the messages
-    /// array is megabytes long, and it must NOT confuse a `"metadata"`
-    /// substring inside a message body for the real top-level key.
+    /// array is megabytes long. The `"metadata"` string inside the message
+    /// body sits after the metadata object, where the scan never reads it;
+    /// a decoy ahead of the key is pinned by the test below.
     #[test]
     fn extract_top_level_metadata_skips_huge_messages_array() {
-        // Build a session JSON with a large `messages` payload that
-        // contains the literal string `"metadata"` in a user message —
-        // a naive `find("\"metadata\"")` would mis-target this.
+        // A large `messages` payload with the literal string `"metadata"`
+        // in a user message. `SavedSession` writes `metadata` before
+        // `messages` and the scan returns at the metadata object's closing
+        // brace, so it never reads this far: what is pinned here is that
+        // extraction needs only the prefix, not that the decoy is skipped.
         let big_text = format!(
             r#"this message references "metadata" inside it, repeated:{}"#,
             "x".repeat(20_000)
@@ -2389,6 +2412,34 @@ mod tests {
         assert_eq!(extracted.title, "Real Session");
         assert_eq!(extracted.message_count, 12);
         assert_eq!(extracted.total_tokens, 4096);
+    }
+
+    /// A `"metadata"` string VALUE ahead of the real key — a note, a tag —
+    /// is a candidate the scan must step over, not a reason to give up:
+    /// the scanner used to return `None` on any candidate not followed by
+    /// a colon, which made a valid metadata block later in the file
+    /// unfindable.
+    #[test]
+    fn extract_top_level_metadata_skips_a_metadata_string_value_before_the_key() {
+        let json = r#"{
+            "schema_version": 1,
+            "note": "metadata",
+            "metadata": {
+                "id": "abc-123",
+                "title": "Real Session",
+                "created_at": "2026-01-01T00:00:00Z",
+                "updated_at": "2026-01-02T00:00:00Z",
+                "message_count": 12,
+                "total_tokens": 4096,
+                "model": "deepseek-v4-flash",
+                "workspace": "/tmp"
+            },
+            "messages": []
+        }"#;
+
+        let extracted = extract_top_level_metadata(json.as_bytes())
+            .expect("a metadata string value before the key is stepped over");
+        assert_eq!(extracted.id, "abc-123");
     }
 
     #[test]
@@ -2585,19 +2636,27 @@ mod tests {
 
     #[test]
     fn prune_sessions_older_than_skips_checkpoint_directory() {
-        // The checkpoint subsystem owns `<sessions>/checkpoints/` —
-        // prune must not walk into it. The list_sessions iterator
-        // already filters to top-level `*.json` files (skipping
-        // sub-directories), so this test pins that behaviour.
+        // The checkpoint subsystem owns `<sessions>/checkpoints/` — prune
+        // must not walk into it. The checkpoint is a genuinely stale
+        // record, as a crash-recovery checkpoint of an old session would
+        // be: a prune that reached it would take it, and one that listed
+        // it would count it. (An unparseable file proved nothing —
+        // listing drops it before prune compares any age.)
         let tmp = tempdir().expect("tempdir");
         let sessions_dir = tmp.path().join("sessions");
         let manager = FileSessionStore::new(sessions_dir.clone()).expect("new");
-        let checkpoint_dir = sessions_dir.join("checkpoints");
-        fs::create_dir_all(&checkpoint_dir).expect("mkdir checkpoints");
-        // Drop a stale-looking JSON inside the checkpoint dir; prune
-        // should leave it alone.
-        let checkpoint_file = checkpoint_dir.join("latest.json");
-        fs::write(&checkpoint_file, "{}").expect("write checkpoint");
+        let checkpoint_file = sessions_dir.join("checkpoints").join("latest.json");
+        let mut checkpoint = create_saved_session(
+            &[make_test_message("user", "crash")],
+            "m",
+            tmp.path(),
+            0,
+            None,
+        );
+        checkpoint.metadata.updated_at = Utc::now() - chrono::Duration::days(60);
+        manager
+            .save_checkpoint(&checkpoint)
+            .expect("save checkpoint");
 
         write_session_with_updated_at(&manager, "stale", Utc::now() - chrono::Duration::days(60));
         let pruned = manager
@@ -2607,6 +2666,16 @@ mod tests {
         assert!(
             checkpoint_file.exists(),
             "checkpoint file should be untouched"
+        );
+        let survivor = manager
+            .load_checkpoint()
+            .expect("readable")
+            .expect("the checkpoint survives the prune");
+        assert_eq!(survivor.metadata.id, checkpoint.metadata.id);
+        assert_eq!(
+            manager.list_sessions().expect("list").len(),
+            0,
+            "the checkpoint is not a session record"
         );
     }
 
@@ -2738,6 +2807,81 @@ mod tests {
         let loaded = store.load_session(&id).expect("load");
         assert_eq!(loaded.messages.len(), 4, "{:?}", loaded.messages);
         assert_eq!(loaded.messages[3], make_test_message("assistant", "four"));
+    }
+
+    /// A checkpoint is written at turn start and re-read by the next launch.
+    /// The turn that was in flight may have reached the journal before the
+    /// process died: the checkpoint must carry the journal size it covers,
+    /// and loading it must fold that turn back in — an unstamped copy was
+    /// re-stamped at launch as covering the whole journal, and the turn was
+    /// lost for good.
+    #[test]
+    fn load_checkpoint_recovers_a_turn_that_reached_the_journal() {
+        use crate::journal::{FileSessionJournal, JournalEntry, SessionJournal};
+        let tmp = tempdir().expect("tempdir");
+        let store = FileSessionStore::new(tmp.path().join("sessions")).expect("new");
+        let journal = FileSessionJournal::new(store.sessions_dir());
+        let first = vec![
+            make_test_message("user", "one"),
+            make_test_message("assistant", "two"),
+        ];
+        let session = create_saved_session(&first, "test-model", tmp.path(), 0, None);
+        let id = session.metadata.id.clone();
+        journal
+            .append(
+                &id,
+                vec![JournalEntry::Append {
+                    messages: first.clone(),
+                }],
+            )
+            .expect("journal");
+        let journal_len = fs::metadata(
+            crate::journal::journal_path(store.sessions_dir(), &id).expect("journal path"),
+        )
+        .expect("journal metadata")
+        .len();
+
+        store.save_checkpoint(&session).expect("save checkpoint");
+        let written =
+            fs::read_to_string(store.sessions_dir().join("checkpoints").join("latest.json"))
+                .expect("read checkpoint");
+        let written: serde_json::Value = serde_json::from_str(&written).expect("checkpoint json");
+        assert_eq!(
+            written["journal_bytes"], journal_len,
+            "the checkpoint must record the journal size it covers"
+        );
+
+        journal
+            .append(
+                &id,
+                vec![JournalEntry::Append {
+                    messages: vec![
+                        make_test_message("user", "three"),
+                        make_test_message("assistant", "four"),
+                    ],
+                }],
+            )
+            .expect("journal the next turn");
+
+        let loaded = store
+            .load_checkpoint()
+            .expect("load checkpoint")
+            .expect("checkpoint present");
+        assert_eq!(loaded.messages.len(), 4, "{:?}", loaded.messages);
+        assert_eq!(loaded.messages[3], make_test_message("assistant", "four"));
+
+        // What the launcher does next: persist it as a regular session. That
+        // save must stamp the recovered transcript, so a later load of the
+        // session keeps all four messages.
+        store.save_session(&loaded).expect("persist");
+        assert_eq!(
+            store
+                .load_session(&id)
+                .expect("load session")
+                .messages
+                .len(),
+            4
+        );
     }
 
     /// A snapshot that recorded no journal size was written by a build

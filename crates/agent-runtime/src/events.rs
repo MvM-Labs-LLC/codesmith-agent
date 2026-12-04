@@ -418,8 +418,15 @@ pub enum Event {
         workspace: PathBuf,
     },
 
-    /// Request user decision after sandbox denial
-    #[allow(dead_code)]
+    /// A call ran and came back sandbox-denied while the turn auto-approves:
+    /// the engine parks it on the approval channel until the host answers —
+    /// `deny_tool_call` leaves the call refused, `retry_tool_with_policy`
+    /// re-runs it with the host's policy. In any other posture no such event
+    /// exists: the sandbox's refusal is simply the tool result. The decision
+    /// is the host's (the CLI strips catastrophic commands and widens the
+    /// sandbox only under the trust / YOLO opt-in). `command` is the call's
+    /// own `command` input for a shell tool, `None` for anything else;
+    /// `denial_reason` is the tool's own denial line.
     ElevationRequired {
         tool_id: String,
         tool_name: String,

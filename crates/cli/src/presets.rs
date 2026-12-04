@@ -247,10 +247,19 @@ pub struct AppliedPreset {
 /// semantics, and record the effective state on the config. Unknown
 /// selections log a warning and fall back to `middle` rather than failing
 /// the launch.
+/// `workspace` is the opened workspace, or `None` when startup was not
+/// allowed to read workspace-controlled input (an untrusted workspace): the
+/// catalog's workspace layer — `<workspace>/.codesmith/presets/` — is then
+/// skipped, exactly like the project config and `.env`, because a repository
+/// must not pick this session's mode, approval posture or tool surface.
+///
+/// `Err` when the tier's approval policy or sandbox mode is not allowed by
+/// the host's requirements: the allowlists get the last word on the folded
+/// result, as they do over the CLI flags and the project overlay.
 pub fn apply_config_preset(
     config: &mut Config,
-    workspace: &std::path::Path,
-) -> Option<AppliedPreset> {
+    workspace: Option<&std::path::Path>,
+) -> anyhow::Result<Option<AppliedPreset>> {
     let selection = match config.preset_selection().map(str::to_string) {
         Some(raw) => match canonicalize_preset_name(&raw) {
             Ok((name, Some(warning))) => {
@@ -270,8 +279,13 @@ pub fn apply_config_preset(
         None => "middle".to_string(),
     };
 
-    let catalog = PresetCatalog::load(Some(workspace));
+    let catalog = PresetCatalog::load(workspace);
+    // Stderr stays: these warnings are the only notice that a workspace
+    // preset sets security dials, and the file log is not what the user is
+    // watching. The `tracing` twin is the copy the file log keeps
+    // (`logging::file_log`).
     for warning in &catalog.warnings {
+        eprintln!("warning: {warning}");
         tracing::warn!("{warning}");
     }
     let loaded = match catalog.get_ci(&selection).cloned() {
@@ -283,25 +297,33 @@ pub fn apply_config_preset(
                 "preset not found; falling back to the default tier"
             );
             // `middle` is compiled in, so this only fails if the catalog
-            // itself is broken; bail out with no preset layer in that case.
-            catalog.get_ci("middle").cloned()?
+            // itself is broken; that case carries no preset layer.
+            let Some(loaded) = catalog.get_ci("middle").cloned() else {
+                return Ok(None);
+            };
+            loaded
         }
     };
-    Some(fold(config, loaded))
+    fold(config, loaded).map(Some)
 }
 
-fn fold(config: &mut Config, loaded: codesmith_config::presets::LoadedPreset) -> AppliedPreset {
+fn fold(
+    config: &mut Config,
+    loaded: codesmith_config::presets::LoadedPreset,
+) -> anyhow::Result<AppliedPreset> {
     let definition = loaded.definition.clone();
     let deviated = apply_to_config(config, &definition);
     config.preset_deviated |= deviated;
     config.preset = Some(loaded.name.clone());
     // The deprecated alias is consumed: the canonical selection replaces it.
     config.mode = None;
-    AppliedPreset {
+    // A preset may set the approval policy or the sandbox mode.
+    crate::config::apply_requirements(config)?;
+    Ok(AppliedPreset {
         name: loaded.name,
         definition,
         deviated,
-    }
+    })
 }
 
 /// The preset persisted by the last `/preset <name>` command (if any),

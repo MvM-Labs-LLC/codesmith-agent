@@ -149,11 +149,20 @@ mod tests {
 
     #[test]
     fn ensure_snapshot_dir_creates_path() {
+        // The directory resolves through `CODESMITH_HOME`: scoped under the
+        // env lock, so nothing lands in the real store.
         let tmp = tempdir().expect("tempdir");
-        // Use a scoped home so we don't pollute the real one.
-        let dir = snapshot_dir_with_home(tmp.path(), Some(tmp.path().join(".codesmith")));
-        std::fs::create_dir_all(&dir).unwrap();
-        assert!(dir.exists());
+        let _guard = crate::test_support::lock_test_env();
+        let _home = crate::test_support::EnvVarGuard::set("CODESMITH_HOME", tmp.path());
+        let ws = tmp.path().join("ws");
+        std::fs::create_dir_all(&ws).unwrap();
+        assert!(
+            !snapshot_dir_for(&ws).exists(),
+            "the fixture must start without the snapshot dir"
+        );
+        let dir = ensure_snapshot_dir(&ws).unwrap();
+        assert!(dir.is_dir(), "created on disk: {}", dir.display());
+        assert_eq!(dir, snapshot_dir_for(&ws));
     }
 
     #[test]

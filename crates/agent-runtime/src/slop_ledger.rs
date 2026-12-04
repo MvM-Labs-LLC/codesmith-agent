@@ -1334,20 +1334,34 @@ mod tests {
     fn query_by_search() {
         let (_tmp, mut ledger) = temp_ledger();
 
-        let _ = ledger.append(vec![SlopEntry::new(
-            SlopBucket::SuspectedDeadCode,
-            SlopSeverity::Medium,
-            SlopConfidence::Low,
-            "dead legacy handler".into(),
-            "The legacy handler in src/old.rs appears unused.".into(),
-        )]);
+        // Two entries: with one, the count is 1 whether the search clause
+        // filters or is ignored.
+        let _ = ledger.append(vec![
+            SlopEntry::new(
+                SlopBucket::SuspectedDeadCode,
+                SlopSeverity::Medium,
+                SlopConfidence::Low,
+                "dead legacy handler".into(),
+                "The legacy handler in src/old.rs appears unused.".into(),
+            ),
+            SlopEntry::new(
+                SlopBucket::StaleDocs,
+                SlopSeverity::Low,
+                SlopConfidence::High,
+                "unrelated note".into(),
+                "Nothing to see here.".into(),
+            ),
+        ]);
 
-        let filter = SlopLedgerFilter {
-            search: Some("legacy".into()),
+        let search = |search: &str| SlopLedgerFilter {
+            search: Some(search.to_string()),
             ..Default::default()
         };
-        let results = ledger.query(&filter);
+        let results = ledger.query(&search("legacy"));
         assert_eq!(results.len(), 1);
+        assert_eq!(results[0].title, "dead legacy handler");
+        // A term neither entry carries: the clause filters, it is not ignored.
+        assert_eq!(ledger.query(&search("zzz-no-such-text")).len(), 0);
     }
 
     #[test]
@@ -1466,13 +1480,6 @@ mod tests {
             .expect("table row for the entry");
         let unescaped = table_row.replace("\\|", "\u{0}");
         assert_eq!(unescaped.split('|').count(), 8); // 6 cells + 2 edge pipes
-    }
-
-    #[test]
-    fn empty_ledger_loads() {
-        let (_tmp, ledger) = temp_ledger();
-        assert!(ledger.is_empty());
-        assert_eq!(ledger.len(), 0);
     }
 
     #[test]

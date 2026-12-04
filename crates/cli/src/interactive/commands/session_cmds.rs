@@ -59,21 +59,37 @@ fn build_saved_session(state: &ReplState) -> codesmith_session::store::SavedSess
     // Round-3 TODO-42 — failed-attempt bookkeeping rides the explicit save
     // too, so `/save` and the turn-boundary autosave persist the same record.
     session.failed_attempts = state.failed_attempts.clone();
+    session.approvals = state.approvals.clone();
+    session.context_references = state.context_references.clone();
     session
 }
 
 /// `/save [path]` — save the session to a file (managed dir by default).
 pub fn save(state: &mut ReplState, path: Option<&str>) {
+    let session = build_saved_session(state);
     let save_path = match path {
         Some(p) => std::path::PathBuf::from(p),
+        // The managed store, the way the turn-boundary autosave writes it
+        // (`<id>.json`, stamped with the journal size). `/save` used to
+        // write `session_<timestamp>.json` beside it: two files for one
+        // id — listed twice, resumed ambiguously — and every later autosave
+        // updated only one of them.
         None => {
-            let dir = codesmith_session::store::default_sessions_dir()
-                .unwrap_or_else(|_| state.workspace.clone());
-            let timestamp = chrono::Local::now().format("%Y%m%d_%H%M%S");
-            dir.join(format!("session_{timestamp}.json"))
+            let saved = codesmith_session::store::FileSessionStore::default_location()
+                .and_then(|manager| manager.save_session(&session));
+            return match saved {
+                Ok(saved_path) => {
+                    state.current_session_id = Some(session.metadata.id.clone());
+                    println!(
+                        "session saved to {} (ID: {})",
+                        saved_path.display(),
+                        truncate_id(&session.metadata.id)
+                    );
+                }
+                Err(e) => println!("{} failed to save session: {e}", "✗".red()),
+            };
         }
     };
-    let session = build_saved_session(state);
     let sessions_dir = save_path
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
@@ -92,13 +108,10 @@ pub fn save(state: &mut ReplState, path: Option<&str>) {
     };
     match codesmith_agent_runtime::utils::write_atomic(&save_path, json.as_bytes()) {
         Ok(()) => {
-            // Only a save into the managed store produces a resolvable id:
-            // `load_session` resolves ids inside the sessions dir, so
-            // adopting the fresh UUID for a caller-supplied path left
-            // `/rename`, `/sessions`, and prefix resume pointing at nothing.
-            if path.is_none() {
-                state.current_session_id = Some(session.metadata.id.clone());
-            }
+            // No id adoption for a caller-supplied path: `load_session`
+            // resolves ids inside the sessions dir, so adopting the fresh
+            // UUID left `/rename`, `/sessions`, and prefix resume pointing
+            // at nothing.
             println!(
                 "session saved to {} (ID: {})",
                 save_path.display(),
@@ -265,6 +278,9 @@ pub async fn new_session(state: &mut ReplState, arg: Option<&str>) {
     // into the fresh session's record: failed-attempt history and the
     // accumulated turn duration belong to the session that earned them.
     state.failed_attempts.clear();
+    // …and so are the approval log and the attachment record.
+    state.approvals.clear();
+    state.context_references.clear();
     state.cumulative_turn_duration = Default::default();
     state.current_session_id = Some(new_id.clone());
     send_session_op(
@@ -326,21 +342,65 @@ pub async fn resume(state: &mut ReplState, arg: Option<&str>) {
     // that happens to look like a title still wins.
     let id = match requested {
         None => "latest".to_string(),
-        Some(value) => match FileSessionStore::default_location()
-            .ok()
-            .and_then(|manager| manager.load_session_by_prefix(value).ok())
-        {
-            Some(_) => value.to_string(),
-            None => match find_session_by_name(value) {
-                Some(id) => {
-                    println!("{}", format!("resuming {id} (matched by name)").dimmed());
-                    id
+        // Both lookups scan the sessions directory: off the runtime, like
+        // every other directory-wide read in the loop.
+        Some(value) => {
+            let value = value.to_string();
+            let prefix = tokio::task::spawn_blocking({
+                let value = value.clone();
+                move || load_by_prefix(&value)
+            })
+            .await
+            .unwrap_or_else(|err| Err(anyhow::anyhow!("session lookup task failed: {err}")));
+            match prefix {
+                Ok(true) => value,
+                // Only "no such session" falls through to a title match. An
+                // ambiguity the store reported was read as "no id match"
+                // here, and the title fallback resumed a different
+                // conversation.
+                Ok(false) => {
+                    let named = tokio::task::spawn_blocking({
+                        let value = value.clone();
+                        move || find_session_by_name(&value)
+                    })
+                    .await
+                    .unwrap_or(None);
+                    match named {
+                        Some(id) => {
+                            println!("{}", format!("resuming {id} (matched by name)").dimmed());
+                            id
+                        }
+                        None => value,
+                    }
                 }
-                None => value.to_string(),
-            },
-        },
+                Err(err) => {
+                    println!("{} failed to load session: {err}", "✗".red());
+                    return;
+                }
+            }
+        }
     };
-    let _ = super::super::state::resume_session(state, &id).await;
+    // Every sibling here reports a dropped sync: the REPL has switched
+    // while the engine keeps serving the previous session.
+    if let Err(err) = super::super::state::resume_session(state, &id).await {
+        println!(
+            "{} warning: the engine did not accept the session sync: {err:#}",
+            "✗".red()
+        );
+    }
+}
+
+/// `Ok(true)`: a unique id match. `Ok(false)`: no session carries the
+/// prefix — the one case a title match may answer. `Err`: the store could
+/// not be opened, or the prefix is ambiguous (two sessions share it).
+fn load_by_prefix(value: &str) -> anyhow::Result<bool> {
+    let manager = FileSessionStore::default_location()
+        .map_err(|err| anyhow::anyhow!("could not open the session store: {err}"))?;
+    match manager.load_session_by_prefix(value) {
+        Ok(_) => Ok(true),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(err) => Err(anyhow::anyhow!(err)),
+    }
 }
 
 /// The newest session whose title contains `needle`, if any.
@@ -390,38 +450,39 @@ async fn adopt_loaded_session(
     session: codesmith_session::store::SavedSession,
 ) {
     state.api_messages = Arc::new(session.messages.clone());
+    // The todo/plan projections and the engine's fact ledger are rebuilt
+    // from the loaded transcript. Skipped, the previous conversation's list
+    // and plan rode along into this one — the tools share these Arcs.
+    super::super::state::restore_engine_backed_session_state(state, &session).await;
     state.set_model_selection(session.metadata.model.clone());
-    // A tampered or hand-edited session file must not silently redirect all
-    // relative-path resolution to an arbitrary directory: adopt the stored
-    // workspace only when it exists.
-    if session.metadata.workspace.is_dir() {
-        state.workspace = session.metadata.workspace.clone();
-    } else {
+    // A session file is user-named input (shared, shipped in a repo,
+    // hand-edited): its stored workspace must exist AND pass the gate `/cd`
+    // applies — the current workspace's own subtree, or a trusted directory.
+    // Existence alone let any file re-root the session, with this
+    // workspace's trust, shell and approval settings, into `$HOME` or `/`.
+    let stored = &session.metadata.workspace;
+    if !stored.is_dir() {
         println!(
             "{} session workspace {} does not exist — keeping the current workspace ({})",
             "✗".red(),
-            session.metadata.workspace.display(),
+            stored.display(),
             state.workspace.display()
         );
+    } else if !super::dir_cmds::cd_allowed(&state.workspace, stored) {
+        println!(
+            "{} session workspace {} is not trusted for this session — keeping the current \
+             workspace ({}); run `/trust add {}` to move there",
+            "✗".red(),
+            stored.display(),
+            state.workspace.display(),
+            stored.display()
+        );
+    } else {
+        state.workspace = stored.clone();
     }
-    state.session.total_tokens = session.metadata.total_tokens;
-    state.session.total_conversation_tokens = state.session.total_tokens;
-    // Accumulated token breakdown is per-runtime-session; zero on load.
-    state.session.total_input_tokens = 0;
-    state.session.total_cache_hit_tokens = 0;
-    state.session.total_cache_miss_tokens = 0;
-    state.session.total_output_tokens = 0;
-    state.session.session_cost = 0.0;
-    state.session.session_cost_cny = 0.0;
-    state.session.subagent_cost = 0.0;
-    state.session.subagent_cost_cny = 0.0;
-    state.session.displayed_cost_high_water = 0.0;
-    state.session.displayed_cost_high_water_cny = 0.0;
-    state.session.last_prompt_tokens = None;
-    state.session.last_completion_tokens = None;
-    state.session.last_prompt_cache_hit_tokens = None;
-    state.session.last_prompt_cache_miss_tokens = None;
-    state.session.last_reasoning_replay_tokens = None;
+    // The stored token total is the session's; the per-runtime accrual and
+    // the turn clock start over (`/resume` adopts the same way).
+    state.adopt_session_counters(&session.metadata);
     state.current_session_id = Some(session.metadata.id.clone());
     state.system_prompt = session.system_prompt.map(SystemPrompt::Text);
     // The same per-session runtime state `/new` resets: after `/load`, the
@@ -435,6 +496,10 @@ async fn adopt_loaded_session(
     // Round-3 TODO-42 — adopted sessions keep their failed-attempt records,
     // so a `/load` + save cycle does not silently drop them.
     state.failed_attempts = session.failed_attempts.clone();
+    // The same holds for the approval log and the attachment record: left
+    // as the previous session's, the next save wrote them into this one.
+    state.approvals = session.approvals.clone();
+    state.context_references = session.context_references.clone();
     send_session_op(
         state,
         Op::SyncSession {
@@ -578,19 +643,34 @@ fn render_message_text(message: &Message) -> String {
     out
 }
 
-/// `/sessions [prune <days>]` — list sessions (line-based) or prune.
-pub fn sessions(state: &ReplState, arg: Option<&str>) {
+/// `/sessions [prune <days>]` — list sessions (line-based) or prune. The
+/// store scans are directory-wide (writes, for a confirmed prune): they run
+/// on the blocking pool, the dispatch runs on the runtime.
+pub async fn sessions(state: &ReplState, arg: Option<&str>) {
     let trimmed = arg.unwrap_or("").trim();
     if trimmed.is_empty() || matches!(trimmed, "show" | "list") {
-        let Ok(manager) = FileSessionStore::default_location() else {
-            println!("{} could not open the session store", "✗".red());
-            return;
+        let listed = tokio::task::spawn_blocking(|| {
+            FileSessionStore::default_location()
+                .map_err(|err| format!("could not open the session store: {err}"))
+                .and_then(|manager| {
+                    manager
+                        .list_sessions()
+                        .map(|mut sessions| {
+                            sessions.truncate(20);
+                            sessions
+                        })
+                        .map_err(|err| format!("could not list sessions: {err}"))
+                })
+        })
+        .await
+        .unwrap_or_else(|err| Err(format!("could not list sessions: {err}")));
+        let sessions = match listed {
+            Ok(sessions) => sessions,
+            Err(message) => {
+                println!("{} {message}", "✗".red());
+                return;
+            }
         };
-        let Ok(mut sessions) = manager.list_sessions() else {
-            println!("{} could not list sessions", "✗".red());
-            return;
-        };
-        sessions.truncate(20);
         if sessions.is_empty() {
             println!("no saved sessions");
             return;
@@ -630,7 +710,7 @@ pub fn sessions(state: &ReplState, arg: Option<&str>) {
         "prune" => {
             let rest: Vec<&str> = parts.collect();
             let rest = rest.join(" ");
-            prune(if rest.is_empty() { None } else { Some(&rest) });
+            prune(if rest.is_empty() { None } else { Some(&rest) }).await;
         }
         other => println!(
             "{} unknown subcommand `{other}` — usage: /sessions [prune <days>]",
@@ -639,7 +719,7 @@ pub fn sessions(state: &ReplState, arg: Option<&str>) {
     }
 }
 
-fn prune(days_arg: Option<&str>) {
+async fn prune(days_arg: Option<&str>) {
     let mut words = days_arg
         .map(str::split_whitespace)
         .map_or_else(Vec::new, Iterator::collect::<Vec<&str>>);
@@ -675,37 +755,41 @@ fn prune(days_arg: Option<&str>) {
     // Pruning is a permanent delete driven by age alone, so it previews
     // first: without `--yes` the command counts what the age window matches
     // (a typo'd large `days` would otherwise wipe the whole store) and the
-    // user re-runs it to delete.
-    if !confirmed {
-        let candidates = manager
-            .list_sessions()
-            .map(|sessions| {
-                sessions
-                    .into_iter()
-                    .filter(|meta| {
-                        meta.updated_at
-                            < chrono::Utc::now()
-                                - chrono::Duration::from_std(max_age)
-                                    .unwrap_or(chrono::Duration::days(365 * 10))
-                    })
-                    .count()
-            })
-            .unwrap_or(0);
-        println!(
-            "{}",
-            format!(
+    // user re-runs it to delete. The preview counts the whole store and the
+    // delete walks it: on the blocking pool.
+    let preview = !confirmed;
+    let report = tokio::task::spawn_blocking(move || {
+        if preview {
+            let candidates = manager
+                .list_sessions()
+                .map(|sessions| {
+                    sessions
+                        .into_iter()
+                        .filter(|meta| {
+                            meta.updated_at
+                                < chrono::Utc::now()
+                                    - chrono::Duration::from_std(max_age)
+                                        .unwrap_or(chrono::Duration::days(365 * 10))
+                        })
+                        .count()
+                })
+                .unwrap_or(0);
+            return format!(
                 "dry run: {candidates} session(s) older than {days}d would be pruned — \
                  re-run `/sessions prune {days} --yes` to delete them"
             )
             .dimmed()
-        );
-        return;
-    }
-    match manager.prune_sessions_older_than(max_age) {
-        Ok(0) => println!("no sessions older than {days}d to prune"),
-        Ok(n) => println!("pruned {n} session(s) older than {days}d"),
-        Err(err) => println!("{} prune failed: {err}", "✗".red()),
-    }
+            .to_string();
+        }
+        match manager.prune_sessions_older_than(max_age) {
+            Ok(0) => format!("no sessions older than {days}d to prune"),
+            Ok(n) => format!("pruned {n} session(s) older than {days}d"),
+            Err(err) => format!("{} prune failed: {err}", "✗".red()),
+        }
+    })
+    .await
+    .unwrap_or_else(|err| format!("{} prune failed: {err}", "✗".red()));
+    println!("{report}");
 }
 
 /// `/rename <title>`
@@ -775,6 +859,7 @@ mod tests {
 
     fn test_repl_state() -> ReplState {
         let options = crate::app_state::InteractiveOptions {
+            load_project_presets: false,
             model: "test-model".to_string(),
             workspace: std::env::temp_dir(),
             config_path: None,
@@ -798,11 +883,13 @@ mod tests {
     /// CODESMITH_CONFIG_PATH (settings) into a scratch dir. Every test that
     /// can reach a persist path must hold the env lock for the whole test.
     struct ScratchEnv {
-        _home: tempfile::TempDir,
-        _lock: std::sync::MutexGuard<'static, ()>,
+        // Field order is load-bearing: the guards restore the variables
+        // while `_lock` is still held; the scratch dir goes last.
         _home_guard: EnvVarGuard,
         _smith_home_guard: EnvVarGuard,
         _config_guard: EnvVarGuard,
+        _lock: std::sync::MutexGuard<'static, ()>,
+        _home: tempfile::TempDir,
     }
 
     fn scratch_env() -> ScratchEnv {
@@ -815,11 +902,11 @@ mod tests {
         let config_guard =
             EnvVarGuard::set("CODESMITH_CONFIG_PATH", codesmith_home.join("config.toml"));
         ScratchEnv {
-            _home: home,
-            _lock: lock,
             _home_guard: home_guard,
             _smith_home_guard: smith_home_guard,
             _config_guard: config_guard,
+            _lock: lock,
+            _home: home,
         }
     }
 
@@ -830,6 +917,35 @@ mod tests {
                 text: text.to_string(),
                 cache_control: None,
             }],
+        }
+    }
+
+    fn sample_approval(tool_call_id: &str) -> codesmith_session::store::ApprovalRecord {
+        codesmith_session::store::ApprovalRecord {
+            tool_call_id: tool_call_id.to_string(),
+            tool_name: "exec_shell".to_string(),
+            approval_key: "shell:ls".to_string(),
+            grouping_key: "shell:ls".to_string(),
+            decision: "auto-mode".to_string(),
+            feedback: None,
+            workspace: "/ws".to_string(),
+            at: chrono::Utc::now(),
+        }
+    }
+
+    fn sample_reference(label: &str) -> codesmith_session::store::SessionContextReference {
+        codesmith_session::store::SessionContextReference {
+            message_index: 0,
+            reference: codesmith_session::store::ContextReference {
+                kind: codesmith_session::store::ContextReferenceKind::MediaAttachment,
+                source: codesmith_session::store::ContextReferenceSource::Attachment,
+                badge: "image".to_string(),
+                label: label.to_string(),
+                target: format!("/tmp/{label}"),
+                included: true,
+                expanded: false,
+                detail: None,
+            },
         }
     }
 
@@ -928,6 +1044,37 @@ mod tests {
         assert_eq!(saved.metadata.cost.subagent_cost_cny, 0.5);
         assert_eq!(saved.metadata.cumulative_turn_secs, 9);
         assert_eq!(saved.failed_attempts.len(), 1, "failed attempts persist");
+    }
+
+    /// Found in the review: `/save` wrote `session_<timestamp>.json` and
+    /// adopted the id; every later turn-boundary autosave then wrote
+    /// `<id>.json` — two files for one session.
+    #[test]
+    fn save_without_a_path_leaves_one_file_after_the_next_autosave() {
+        let _env = scratch_env();
+        let mut state = test_repl_state();
+        state.api_messages = Arc::new(vec![user_message("hello save")]);
+
+        save(&mut state, None);
+        let manager = FileSessionStore::default_location().expect("session store");
+        // What the next turn boundary writes: the same session id, through
+        // the store.
+        let id = state
+            .current_session_id
+            .clone()
+            .expect("a managed save adopts the id");
+        let saved = manager
+            .load_session(&id)
+            .expect("the id resolves to a file");
+        manager.save_session(&saved).expect("autosave");
+
+        let files: Vec<_> = std::fs::read_dir(manager.sessions_dir())
+            .expect("sessions dir")
+            .flatten()
+            .map(|entry| entry.path())
+            .filter(|path| path.extension().is_some_and(|ext| ext == "json"))
+            .collect();
+        assert_eq!(files.len(), 1, "one session, one file: {files:?}");
     }
 
     /// A caller-supplied path is honored (parents created) and deliberately
@@ -1105,6 +1252,8 @@ mod tests {
         state.api_messages = Arc::new(vec![user_message("stale turn")]);
         state.session.session_cost = 2.5;
         state.failed_attempts = saved_with_failed_attempt().failed_attempts.clone();
+        state.approvals.push(sample_approval("stale-1"));
+        state.context_references.push(sample_reference("stale.png"));
         state.cumulative_turn_duration = std::time::Duration::from_secs(11);
         state.current_session_id = Some("old-id".to_string());
         state
@@ -1126,6 +1275,10 @@ mod tests {
         assert!(state.api_messages.is_empty());
         assert_eq!(state.session.session_cost, 0.0);
         assert!(state.failed_attempts.is_empty());
+        assert!(
+            state.approvals.is_empty() && state.context_references.is_empty(),
+            "found in the review: /new kept the previous session's approval log and attachment record"
+        );
         assert_eq!(state.cumulative_turn_duration, std::time::Duration::ZERO);
         assert!(state.agent_progress.is_empty());
         assert!(state.tool_log.is_empty());
@@ -1134,6 +1287,35 @@ mod tests {
             Some("old-id"),
             "a fresh id replaces the old session"
         );
+    }
+
+    /// Found in the review: `/load` never adopted the loaded session's
+    /// approval log and attachment record, and `/save` wrote neither — the
+    /// next turn-boundary autosave then persisted one session's records
+    /// into another's file.
+    #[tokio::test]
+    async fn save_and_load_carry_the_per_session_records() {
+        let _env = scratch_env();
+        let mut state = test_repl_state();
+        state.approvals.push(sample_approval("stale-1"));
+        state.context_references.push(sample_reference("stale.png"));
+
+        // The explicit save writes what the turn boundary writes.
+        let saved = build_saved_session(&state);
+        assert_eq!(saved.approvals.len(), 1, "/save persists the approval log");
+        assert_eq!(
+            saved.context_references.len(),
+            1,
+            "/save persists the attachment record"
+        );
+
+        // `/load` adopts the loaded session's records, not the previous one's.
+        let mut loaded = saved_with_failed_attempt();
+        loaded.approvals = vec![sample_approval("loaded-1")];
+        loaded.context_references = vec![sample_reference("loaded.png")];
+        adopt_loaded_session(&mut state, loaded).await;
+        assert_eq!(state.approvals[0].tool_call_id, "loaded-1");
+        assert_eq!(state.context_references[0].reference.label, "loaded.png");
     }
 
     /// Without `--force` in-flight work blocks `/new`, and an unknown
@@ -1165,18 +1347,20 @@ mod tests {
 
     /// `/load <relative-name>` resolves against the workspace and adopts
     /// the record: messages, model, tokens, system prompt, and (when it
-    /// exists) the stored workspace.
+    /// exists and passes the `/cd` trust gate — here a directory inside the
+    /// current workspace) the stored workspace.
     #[tokio::test]
     async fn load_adopts_a_session_file_from_the_workspace() {
         let _env = scratch_env();
         let ws = tempfile::tempdir().expect("tempdir");
-        let saved_ws = tempfile::tempdir().expect("tempdir");
+        let saved_ws = ws.path().join("subdir");
+        std::fs::create_dir_all(&saved_ws).expect("mkdir saved workspace");
         let mut session = saved_with_failed_attempt();
         session.messages = vec![user_message("loaded message")];
         session.metadata.message_count = 1;
         session.metadata.total_tokens = 42;
         session.metadata.model = "loaded-model".to_string();
-        session.metadata.workspace = saved_ws.path().to_path_buf();
+        session.metadata.workspace = saved_ws.clone();
         session.system_prompt = Some("custom prompt".to_string());
         std::fs::write(
             ws.path().join("sess.json"),
@@ -1192,7 +1376,7 @@ mod tests {
         assert_eq!(state.api_messages.len(), 1);
         assert_eq!(state.current_session_id.as_deref(), Some("sess-load"));
         assert_eq!(state.model, "loaded-model");
-        assert_eq!(state.workspace, saved_ws.path());
+        assert_eq!(state.workspace, saved_ws);
         assert_eq!(state.session.total_tokens, 42);
         assert_eq!(state.session.total_conversation_tokens, 42);
         assert_eq!(state.session.session_cost, 0.0, "runtime cost resets");
@@ -1219,6 +1403,32 @@ mod tests {
         load(&mut state, Some(file.to_str().unwrap())).await;
 
         assert_eq!(state.workspace, ws.path(), "the bogus workspace is refused");
+        assert_eq!(state.api_messages.len(), 1, "the messages still load");
+    }
+
+    /// A stored workspace that exists but is outside the current workspace
+    /// and not trusted — a session file shared by someone else — must not
+    /// re-root the session with this workspace's trust and shell settings.
+    #[tokio::test]
+    async fn load_keeps_the_workspace_when_the_stored_one_is_untrusted() {
+        let _env = scratch_env();
+        let ws = tempfile::tempdir().expect("tempdir");
+        let elsewhere = tempfile::tempdir().expect("tempdir");
+        let mut session = saved_with_failed_attempt();
+        session.messages = vec![user_message("adopted anyway")];
+        session.metadata.workspace = elsewhere.path().to_path_buf();
+        let file = ws.path().join("shared.json");
+        std::fs::write(&file, serde_json::to_string_pretty(&session).unwrap()).unwrap();
+
+        let mut state = test_repl_state();
+        state.workspace = ws.path().to_path_buf();
+        load(&mut state, Some(file.to_str().unwrap())).await;
+
+        assert_eq!(
+            state.workspace,
+            ws.path(),
+            "an untrusted workspace is refused"
+        );
         assert_eq!(state.api_messages.len(), 1, "the messages still load");
     }
 
@@ -1297,6 +1507,91 @@ mod tests {
             state.current_session_id.as_deref(),
             Some("byname-9"),
             "the title match wins when no id prefix matches"
+        );
+    }
+
+    /// Found in the review: `/load other.json` switched the transcript but
+    /// left `state.todos` as the previous conversation's — the todo and plan
+    /// tools share those Arcs, so the next turn saw the old list.
+    #[tokio::test]
+    async fn load_rebuilds_the_todo_projection_from_the_loaded_transcript() {
+        use crate::models::ContentBlock;
+        let tool_result = |id: &str| Message {
+            role: "user".to_string(),
+            content: vec![ContentBlock::ToolResult {
+                tool_use_id: id.to_string(),
+                content: "ok".to_string(),
+                is_error: Some(false),
+                content_blocks: None,
+            }],
+        };
+        let todo_write = |id: &str, content: &str| Message {
+            role: "assistant".to_string(),
+            content: vec![ContentBlock::ToolUse {
+                id: id.to_string(),
+                name: "todo_write".to_string(),
+                input: serde_json::json!({
+                    "todos": [{"content": content, "status": "pending"}]
+                }),
+                caller: None,
+            }],
+        };
+        let ws = tempfile::tempdir().expect("tempdir");
+        let mut loaded = saved_with_failed_attempt();
+        loaded.metadata.id = "todos-1".to_string();
+        loaded.metadata.workspace = ws.path().to_path_buf();
+        loaded.messages = vec![todo_write("t1", "loaded item"), tool_result("t1")];
+        let mut state = test_repl_state();
+        state.workspace = ws.path().to_path_buf();
+        // The previous conversation's list.
+        *state.todos.lock().await =
+            codesmith_agent_runtime::tool_state::todo::TodoList::rebuild_from_messages(&[
+                todo_write("old", "stale item"),
+                tool_result("old"),
+            ]);
+
+        adopt_loaded_session(&mut state, loaded).await;
+
+        let contents: Vec<String> = state
+            .todos
+            .lock()
+            .await
+            .snapshot()
+            .items
+            .into_iter()
+            .map(|item| item.content)
+            .collect();
+        assert_eq!(
+            contents,
+            ["loaded item"],
+            "rebuilt from the loaded transcript"
+        );
+    }
+
+    /// Found in the review: two sessions whose ids share a prefix made the
+    /// store's "ambiguous prefix" error read as "no id match", and the
+    /// title fallback resumed a different conversation.
+    #[tokio::test]
+    async fn an_ambiguous_id_prefix_is_reported_not_matched_by_name() {
+        let _env = scratch_env();
+        let ws = tempfile::tempdir().expect("tempdir");
+        let manager = FileSessionStore::default_location().expect("store");
+        for (id, title) in [("ab-first", "about first"), ("ab-second", "about second")] {
+            let mut session = saved_with_failed_attempt();
+            session.metadata.id = id.to_string();
+            session.metadata.title = title.to_string();
+            session.metadata.workspace = ws.path().to_path_buf();
+            manager.save_session(&session).expect("save");
+        }
+        let mut state = test_repl_state();
+        state.workspace = ws.path().to_path_buf();
+
+        resume(&mut state, Some("ab")).await;
+
+        assert!(
+            state.current_session_id.is_none(),
+            "an ambiguous prefix resumes nothing: {:?}",
+            state.current_session_id
         );
     }
 
@@ -1500,8 +1795,8 @@ mod tests {
     /// subcommands, and the prune argument surface rejects everything but
     /// one positive integer. Every form here is a preview or a refusal —
     /// nothing is deleted.
-    #[test]
-    fn sessions_lists_and_validates_the_prune_arguments() {
+    #[tokio::test]
+    async fn sessions_lists_and_validates_the_prune_arguments() {
         let _env = scratch_env();
         let manager = FileSessionStore::default_location().expect("store");
         for id in ["prune-old-1", "prune-new-1"] {
@@ -1512,15 +1807,15 @@ mod tests {
         }
         let state = test_repl_state();
 
-        sessions(&state, None);
-        sessions(&state, Some(""));
-        sessions(&state, Some("show"));
-        sessions(&state, Some("list"));
-        sessions(&state, Some("bogus-subcommand"));
-        sessions(&state, Some("prune"));
-        sessions(&state, Some("prune abc"));
-        sessions(&state, Some("prune 0"));
-        sessions(&state, Some("prune 30")); // dry run: preview only
+        sessions(&state, None).await;
+        sessions(&state, Some("")).await;
+        sessions(&state, Some("show")).await;
+        sessions(&state, Some("list")).await;
+        sessions(&state, Some("bogus-subcommand")).await;
+        sessions(&state, Some("prune")).await;
+        sessions(&state, Some("prune abc")).await;
+        sessions(&state, Some("prune 0")).await;
+        sessions(&state, Some("prune 30")).await; // dry run: preview only
         assert_eq!(
             manager.list_sessions().expect("list").len(),
             2,
@@ -1532,8 +1827,8 @@ mod tests {
     /// days word to `prune`, dropping `--yes` — a confirmed prune silently
     /// stayed a dry run. The confirmed form must delete exactly the
     /// expired sessions.
-    #[test]
-    fn sessions_prune_confirmed_deletes_only_expired_sessions() {
+    #[tokio::test]
+    async fn sessions_prune_confirmed_deletes_only_expired_sessions() {
         let _env = scratch_env();
         let manager = FileSessionStore::default_location().expect("store");
         let mut expired = saved_with_failed_attempt();
@@ -1547,7 +1842,7 @@ mod tests {
         manager.save_session(&fresh).expect("save fresh");
 
         let state = test_repl_state();
-        sessions(&state, Some("prune 30 --yes"));
+        sessions(&state, Some("prune 30 --yes")).await;
 
         let ids: Vec<String> = manager
             .list_sessions()
@@ -1569,7 +1864,7 @@ mod tests {
     /// invalid ones before any engine contact (none here — engine-less is a
     /// real REPL mode and stays silent).
     #[tokio::test]
-    async fn compact_parses_modes_and_rejects_invalid_indexes() {
+    async fn compact_does_not_panic_across_modes_and_indexes() {
         let _env = scratch_env();
         let mut state = test_repl_state();
 
@@ -1694,7 +1989,7 @@ mod tests {
 
     /// The write-failure branch (target is a directory) reports cleanly.
     #[test]
-    fn export_onto_a_directory_reports_failure() {
+    fn export_onto_a_directory_does_not_panic() {
         let _env = scratch_env();
         let out = tempfile::tempdir().expect("tempdir");
         let state = test_repl_state();

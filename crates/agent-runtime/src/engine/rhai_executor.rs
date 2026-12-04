@@ -8,9 +8,9 @@
 //! [`HostAgentExecutor`] machinery the builtin loop runs
 //! ([`stream_with_transparent_retry`] for the LLM round,
 //! [`execute_tool_batches`] for tool dispatch), so streaming, transparent
-//! retry, approval, sandbox, the event waterfalls, prefix-cache
-//! discipline and "model-visible means logged" are inherited, not
-//! reimplemented. The single-loop contract holds: this is one registry
+//! retry, approval, sandbox, the post-edit LSP flush, the event waterfalls,
+//! prefix-cache discipline and "model-visible means logged" are inherited,
+//! not reimplemented. The single-loop contract holds: this is one registry
 //! entry resolved at the same chokepoint, one factory for the main turn
 //! and every in-process child alike. Known limitation: the script's own
 //! `spawn_child` children hard-code the `rhai` id (script lineage stays
@@ -45,9 +45,19 @@
 //!   compaction step service on demand, but unlike the builtin loop there
 //!   is no automatic pre-request preflight — the script calls
 //!   `compact_now()` where its shape needs one (typically before each
-//!   `llm_request`). No LSP flush, capacity gates, steer flush,
-//!   sub-agent hold or `TurnStopping` steer seam inside a script loop —
-//!   the builtin loop keeps those.
+//!   `llm_request`). No capacity gates, sub-agent hold or `TurnStopping`
+//!   steer seam inside a script loop — the builtin loop keeps those.
+//! - **Write-time diagnostics are the host's LSP flush, never a script
+//!   call.** `run_tools` collects diagnostics after a successful
+//!   `edit_file` / `write_file` (inside [`execute_tool_batches`]) and the
+//!   next `llm_request()` flushes them into the transcript ahead of its
+//!   request — the builtin loop's step-top seam, so the model reads them
+//!   on the round right after the edit. A script-authored `run_tools`
+//!   call has no `tool_use` before it: its result is an orphan the wire
+//!   sanitizer drops, so a script must not poll `diagnostics` itself. The
+//!   probe's own limits ride along: LSP disabled ⇒ nothing is collected,
+//!   `apply_patch` derives no paths here (the gap documented in
+//!   `turn/postprocess.rs`), and a script-spawned child carries no probe.
 //! - Plan-mode reminders and the thinking-only status tail are builtin
 //!   behaviors a script loop does not inherit.
 //! - **Sub-agent fan-out is one level in v1** (`spawn_child`): children
@@ -495,6 +505,10 @@ impl RhaiTurnExecutor {
         // aborted at serve exit when the script never evaluated them.
         let mut children: HashMap<u64, tokio::task::JoinHandle<ChildTurnOutcome>> = HashMap::new();
         let mut next_handle: u64 = 0;
+        // One guard for the whole serve (run_inner keeps one per run): every
+        // `run_tools` batch counts against the same repeated-call and
+        // consecutive-failure thresholds.
+        let mut loop_guard = LoopGuard::default();
 
         let script = self.spawn_script_thread(tx, Arc::clone(&aborted));
 
@@ -537,10 +551,6 @@ impl RhaiTurnExecutor {
                         break result.map_err(|e| anyhow::anyhow!("{e}"));
                     }
                     Some(LoopMsg::Call { call, reply }) => {
-                        if aborted.load(Ordering::Relaxed) {
-                            let _ = reply.send(LoopReply::Err("turn cancelled".into()));
-                            continue;
-                        }
                         let answered = self
                             .serve_one(
                                 call,
@@ -553,6 +563,7 @@ impl RhaiTurnExecutor {
                                 &mut context_recovery_attempts,
                                 &mut children,
                                 &mut next_handle,
+                                &mut loop_guard,
                             )
                             .await;
                         if let Some(stop) = answered {
@@ -563,8 +574,15 @@ impl RhaiTurnExecutor {
                 },
             }
         };
-        // Let a CPU-bound script observe the abort flag via on_progress;
-        // bound the join so a wedged script cannot hang the turn forever.
+        // Close the call channel BEFORE the join: a capability call that
+        // raced into the queue just before the loop broke would otherwise
+        // wait forever for a reply nobody gives. Dropped, its reply sender
+        // closes and the script's `recv()` fails ("loop host dropped the
+        // reply"); later sends fail the same way — that is how a cancelled
+        // turn makes every further capability call return an error. The
+        // script then ends at its next operation or blocked call, which is
+        // what bounds the join.
+        drop(rx);
         let _ = tokio::task::spawn_blocking(move || {
             let _ = script.join();
         })
@@ -594,6 +612,7 @@ impl RhaiTurnExecutor {
         context_recovery_attempts: &mut u8,
         children: &mut HashMap<u64, tokio::task::JoinHandle<ChildTurnOutcome>>,
         next_handle: &mut u64,
+        loop_guard: &mut LoopGuard,
     ) -> Option<StopReason> {
         match call {
             LoopCall::Llm { prompt } => {
@@ -624,6 +643,15 @@ impl RhaiTurnExecutor {
                 // queued user steers land in the transcript before this
                 // round's request snapshot.
                 self.host.drain_steers(history).await;
+                // run_inner's step-top LSP flush: diagnostics collected
+                // after the previous `run_tools` edit batch (inside
+                // `execute_tool_batches`) ride this round's request as one
+                // synthetic user message — the same seam the builtin loop
+                // flushes on, so the model reads write-time diagnostics
+                // without a script-authored `diagnostics` call.
+                if let Some(message) = self.host.take_pending_lsp_message().await {
+                    history.push(message);
+                }
                 match self
                     .llm_round(
                         history,
@@ -638,7 +666,9 @@ impl RhaiTurnExecutor {
                         if round.interrupted {
                             return Some(StopReason::Interrupted);
                         }
-                        stats.tool_calls += u32::try_from(round.tool_uses.len()).unwrap_or(0);
+                        // Not counted here: a call counts once, when the
+                        // script dispatches it (`RunTools`), as the builtin
+                        // loop counts the calls it executes.
                         let _ = reply.send(LoopReply::Llm(round));
                         None
                     }
@@ -650,7 +680,10 @@ impl RhaiTurnExecutor {
             }
             LoopCall::RunTools { calls } => {
                 stats.tool_calls += u32::try_from(calls.len()).unwrap_or(0);
-                match self.tools_round(history, extension, calls).await {
+                match self
+                    .tools_round(history, extension, calls, loop_guard)
+                    .await
+                {
                     Ok(round) => {
                         let _ = reply.send(LoopReply::Tools(round));
                         None
@@ -922,88 +955,95 @@ impl RhaiTurnExecutor {
         let _tools: Arc<ToolSet> = self.host.tool_set();
         let callback = self.host.callback_handle();
         let request_model = self.host.request_model_name();
-        let system = self.host.refresh_system_prompt_for(base);
-
-        let api_tools = self.host.api_tools_for(history);
-        let frozen_prefix =
-            codesmith_session::zones::PinnedPrefix::new(system.as_ref(), api_tools.clone())
-                .freeze();
-        self.host.observe_prefix_stability(&frozen_prefix).await;
-        if let Some(runner) = extension {
-            let headers: serde_json::Map<String, serde_json::Value> = client
-                .request_headers()
-                .into_iter()
-                .map(|(name, value)| {
-                    let masked = codesmith_agent::extension::mask_sensitive_header(&name, &value);
-                    (name, serde_json::Value::String(masked))
-                })
-                .collect();
-            let _ = runner
-                .emit_scoped(
-                    self.host.dispatch_scope().clone(),
-                    codesmith_agent::extension::ExtensionEvent::BeforeProviderHeaders(
-                        codesmith_agent::extension::BeforeProviderHeadersEvent {
-                            headers: serde_json::Value::Object(headers),
-                        },
-                    ),
-                )
-                .await;
-        }
-
-        let mut request = codesmith_session::zones::ThreeZoneRequest {
-            prefix: &frozen_prefix,
-            log: &history.messages(),
-            scratch: codesmith_session::zones::TurnScratch::new(),
-            model: request_model,
-            max_tokens: self.host.max_tokens(),
-            system: system.clone(),
-            tools: if api_tools.is_empty() {
-                None
-            } else {
-                Some(api_tools)
-            },
-            tool_choice: None,
-            metadata: None,
-            thinking: None,
-            reasoning_effort: self.host.reasoning_effort(),
-            stream: Some(true),
-            temperature: self.host.temperature(),
-            top_p: None,
-        }
-        .into_message_request();
-
-        if let Some(runner) = extension {
-            let out = runner
-                .emit_scoped(
-                    self.host.dispatch_scope().clone(),
-                    codesmith_agent::extension::ExtensionEvent::BeforeProviderRequest(
-                        codesmith_agent::extension::BeforeProviderRequestEvent {
-                            messages: serde_json::to_value(&request.messages)
-                                .unwrap_or(serde_json::Value::Null),
-                        },
-                    ),
-                )
-                .await;
-            if let codesmith_agent::extension::ExtensionEvent::BeforeProviderRequest(e) = out.event
-                && let Ok(rewritten) = serde_json::from_value::<Vec<Message>>(e.messages)
-            {
-                request.messages = rewritten;
-            }
-        }
-
-        history.record_request(&request);
-        callback.on_llm_start(&request).await;
 
         let mut early_tasks: HashMap<String, EarlyToolTask> = HashMap::new();
         let mut pending_steers: Vec<SteerInput> = Vec::new();
-        // RecoveredContextOverflow restarts the round with the compacted
-        // transcript, exactly as run_inner restarts the step.
+        // One attempt assembles a request from the transcript as it stands
+        // and streams it. `RecoveredContextOverflow` means the host compacted
+        // the transcript mid-stream: the next attempt assembles again, from
+        // the compacted transcript — re-sending this attempt's request would
+        // be rejected the same way until the recovery budget runs out
+        // (run_inner restarts its step for the same reason).
         let (content, stop_reason, usage) = loop {
+            let system = self.host.refresh_system_prompt_for(base);
+
+            let api_tools = self.host.api_tools_for(history);
+            let frozen_prefix =
+                codesmith_session::zones::PinnedPrefix::new(system.as_ref(), api_tools.clone())
+                    .freeze();
+            self.host.observe_prefix_stability(&frozen_prefix).await;
+            if let Some(runner) = extension {
+                let headers: serde_json::Map<String, serde_json::Value> = client
+                    .request_headers()
+                    .into_iter()
+                    .map(|(name, value)| {
+                        let masked =
+                            codesmith_agent::extension::mask_sensitive_header(&name, &value);
+                        (name, serde_json::Value::String(masked))
+                    })
+                    .collect();
+                let _ = runner
+                    .emit_scoped(
+                        self.host.dispatch_scope().clone(),
+                        codesmith_agent::extension::ExtensionEvent::BeforeProviderHeaders(
+                            codesmith_agent::extension::BeforeProviderHeadersEvent {
+                                headers: serde_json::Value::Object(headers),
+                            },
+                        ),
+                    )
+                    .await;
+            }
+
+            let mut request = codesmith_session::zones::ThreeZoneRequest {
+                prefix: &frozen_prefix,
+                log: &history.messages(),
+                scratch: codesmith_session::zones::TurnScratch::new(),
+                model: request_model.clone(),
+                max_tokens: self.host.max_tokens(),
+                system: system.clone(),
+                tools: if api_tools.is_empty() {
+                    None
+                } else {
+                    Some(api_tools)
+                },
+                tool_choice: None,
+                metadata: None,
+                thinking: None,
+                reasoning_effort: self.host.reasoning_effort(),
+                stream: Some(true),
+                temperature: self.host.temperature(),
+                top_p: None,
+            }
+            .into_message_request();
+
+            if let Some(runner) = extension {
+                let out = runner
+                    .emit_scoped(
+                        self.host.dispatch_scope().clone(),
+                        codesmith_agent::extension::ExtensionEvent::BeforeProviderRequest(
+                            codesmith_agent::extension::BeforeProviderRequestEvent {
+                                messages: serde_json::to_value(&request.messages)
+                                    .unwrap_or(serde_json::Value::Null),
+                            },
+                        ),
+                    )
+                    .await;
+                if let codesmith_agent::extension::ExtensionEvent::BeforeProviderRequest(e) =
+                    out.event
+                    && let Ok(rewritten) = serde_json::from_value::<Vec<Message>>(e.messages)
+                {
+                    request.messages = rewritten;
+                }
+            }
+
+            history.record_request(&request);
+            callback.on_llm_start(&request).await;
+
             match self
                 .host
                 .stream_with_transparent_retry(
                     &client,
-                    request.clone(),
+                    request,
                     stream_retry_attempts,
                     context_recovery_attempts,
                     history,
@@ -1019,9 +1059,7 @@ impl RhaiTurnExecutor {
                     stop_reason,
                     usage,
                 }) => break (content, stop_reason, usage),
-                Ok(super::turn::stream::StreamRoundOutcome::RecoveredContextOverflow) => {
-                    continue;
-                }
+                Ok(super::turn::stream::StreamRoundOutcome::RecoveredContextOverflow) => continue,
                 Ok(super::turn::stream::StreamRoundOutcome::Interrupted { partial, usage }) => {
                     self.host.accumulate_usage_external(&usage);
                     let shown: String = partial
@@ -1047,6 +1085,34 @@ impl RhaiTurnExecutor {
         };
         callback.on_llm_end(&content).await;
         self.host.accumulate_usage_external(&usage);
+        // §F2b T2 — AfterProviderResponse, the payload the builtin loop
+        // emits after every successful stream (`id` is empty on the
+        // streaming path). Without it a mod handler registered for
+        // `after-provider-response` never fired under a script loop.
+        if let Some(runner) = extension {
+            let response = codesmith_agent::models::MessageResponse {
+                id: String::new(),
+                r#type: "message".to_string(),
+                role: "assistant".to_string(),
+                content: content.clone(),
+                model: request_model.clone(),
+                stop_reason: stop_reason.clone(),
+                stop_sequence: None,
+                container: None,
+                usage: usage.clone(),
+            };
+            let _ = runner
+                .emit_scoped(
+                    self.host.dispatch_scope().clone(),
+                    codesmith_agent::extension::ExtensionEvent::AfterProviderResponse(
+                        codesmith_agent::extension::AfterProviderResponseEvent {
+                            response: serde_json::to_value(&response)
+                                .unwrap_or(serde_json::Value::Null),
+                        },
+                    ),
+                )
+                .await;
+        }
 
         let text: String = content
             .iter()
@@ -1076,6 +1142,13 @@ impl RhaiTurnExecutor {
                 content: content.clone(),
             });
         }
+        // Mid-stream steers were acknowledged as queued while the model
+        // streamed: land them in the transcript now, as the builtin loop
+        // does after the stream.
+        self.host
+            .flush_pending_steers(&mut pending_steers, history)
+            .await;
+
         // Speculatively-started early tasks the script does not dispatch
         // are aborted by `EarlyToolTask`'s own `Drop` — dropping the map is
         // the cleanup.
@@ -1090,17 +1163,17 @@ impl RhaiTurnExecutor {
     }
 
     /// One tool batch — `execute_tool_batches` with the same step locals
-    /// `run_inner` passes, plus the loop guard the script loop owns.
+    /// `run_inner` passes, plus the serve's loop guard.
     async fn tools_round(
         &self,
         history: &mut dyn ChatHistory,
         extension: &Option<Arc<codesmith_extensions::ExtensionRunner>>,
         calls: Vec<(String, String, serde_json::Value)>,
+        loop_guard: &mut LoopGuard,
     ) -> anyhow::Result<ToolsRound> {
         let tools = self.host.tool_set();
         let callback = self.host.callback_handle();
         let mut early_tasks: HashMap<String, EarlyToolTask> = HashMap::new();
-        let mut loop_guard = LoopGuard::default();
         let mut step_error_count: usize = 0;
         let mut step_error_envelopes: Vec<ErrorEnvelope> = Vec::new();
         let intent_summary: Option<String> = None;
@@ -1111,7 +1184,7 @@ impl RhaiTurnExecutor {
                 calls,
                 None,
                 &mut early_tasks,
-                &mut loop_guard,
+                loop_guard,
                 &tools,
                 &callback,
                 extension,
@@ -1453,7 +1526,7 @@ fn stats_like_step(_stream_retry_attempts: &u32) -> u32 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::engine::host_executor::HostAgentExecutor;
+    use crate::engine::host_executor::{HostAgentExecutor, LspProbe};
     use codesmith_agent::executor::AgentExecutorConfig;
     use codesmith_agent::llm_client::{LlmClient, StreamEventBox};
     use codesmith_agent::memory::VecChatHistory;
@@ -1467,16 +1540,23 @@ mod tests {
     use std::pin::Pin;
     use std::sync::Mutex;
 
-    /// Minimal streaming mock: one `Vec<StreamEvent>` per LLM round.
+    /// Minimal streaming mock: one `Vec<StreamEvent>` per LLM round. Every
+    /// request is kept, so a test can read what the model was sent.
     struct MockLlm {
         rounds: Mutex<VecDeque<Vec<StreamEvent>>>,
+        requests: Mutex<Vec<MessageRequest>>,
     }
 
     impl MockLlm {
         fn new(rounds: Vec<Vec<StreamEvent>>) -> Self {
             Self {
                 rounds: Mutex::new(rounds.into_iter().collect()),
+                requests: Mutex::new(Vec::new()),
             }
+        }
+
+        fn requests(&self) -> Vec<MessageRequest> {
+            self.requests.lock().unwrap().clone()
         }
     }
 
@@ -1501,8 +1581,9 @@ mod tests {
         }
         fn create_message_stream(
             &self,
-            _request: MessageRequest,
+            request: MessageRequest,
         ) -> Pin<Box<dyn Future<Output = anyhow::Result<StreamEventBox>> + Send + '_>> {
+            self.requests.lock().unwrap().push(request);
             let next = self.rounds.lock().unwrap().pop_front();
             Box::pin(async move {
                 let events = next.unwrap_or_default();
@@ -1605,10 +1686,7 @@ mod tests {
             "React Minimal",
             "0.1.0",
             source,
-            codesmith_extensions::script::kv::ModKvStore::new(std::env::temp_dir().join(format!(
-                "codesmith-rhai-loop-test-{}.json",
-                std::process::id()
-            ))),
+            codesmith_extensions::script::kv::ModKvStore::ephemeral(),
             std::sync::Arc::new(codesmith_agent::extension::MessageProjectionHub::new()),
         )
         .expect("load react-min");
@@ -1684,11 +1762,7 @@ mod tests {
                 mod_state_set("messages", out.messages);
             }
         "#;
-        let kv =
-            codesmith_extensions::script::kv::ModKvStore::new(std::env::temp_dir().join(format!(
-                "codesmith-rhai-compact-now-test-{}.json",
-                std::process::id()
-            )));
+        let kv = codesmith_extensions::script::kv::ModKvStore::ephemeral();
         let rhai_mod = codesmith_extensions::script::RhaiMod::load_source(
             "compact-probe",
             "Compact Probe",
@@ -1766,9 +1840,7 @@ mod tests {
     /// revision counter in the mod's KV.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn goal_loop_drives_to_complete_with_a_revision() {
-        let kv = codesmith_extensions::script::kv::ModKvStore::new(std::env::temp_dir().join(
-            format!("codesmith-goal-loop-test-{}.json", std::process::id()),
-        ));
+        let kv = codesmith_extensions::script::kv::ModKvStore::ephemeral();
         let rhai_mod = codesmith_extensions::script::RhaiMod::load_source(
             "goal-loop",
             "Goal Loop",
@@ -1825,15 +1897,17 @@ mod tests {
         assert!(rev >= 2, "active → complete bumps the counter: {rev}");
     }
 
-    /// The opt-in `verify-loop` builtin (omp diagnosticsOnWrite): a batch
-    /// that edits files is immediately followed by a `diagnostics` batch
-    /// — same turn, before the next model round.
+    /// The opt-in `verify-loop` builtin: an edit batch is a plain tool
+    /// batch, NOT followed by a script-authored `diagnostics` call. That
+    /// call's result never reached the model (no `tool_use` precedes it, so
+    /// the wire sanitizer drops the orphan `tool_result`) while it left the
+    /// transcript unpaired and tripped the loop guard from the third batch.
+    /// The `diagnostics` tool stays registered here to prove it does not
+    /// run; write-time feedback is the host's LSP flush instead (next test).
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn verify_loop_runs_diagnostics_after_an_edit_batch() {
+    async fn verify_loop_leaves_an_edit_batch_paired() {
         let calls = std::sync::Arc::new(Mutex::new(Vec::<String>::new()));
-        let kv = codesmith_extensions::script::kv::ModKvStore::new(std::env::temp_dir().join(
-            format!("codesmith-verify-loop-test-{}.json", std::process::id()),
-        ));
+        let kv = codesmith_extensions::script::kv::ModKvStore::ephemeral();
         let rhai_mod = codesmith_extensions::script::RhaiMod::load_source(
             "verify-loop",
             "Verify Loop",
@@ -1890,7 +1964,158 @@ mod tests {
             .expect("the scripted turn runs");
         assert_eq!(reason, StopReason::NoToolCalls);
         let ran = calls.lock().unwrap().clone();
-        assert_eq!(ran, vec!["edit_file", "diagnostics"]);
+        assert_eq!(ran, vec!["edit_file"], "no diagnostics batch after an edit");
+        assert!(
+            codesmith_session::transcript::tool_call_pairs_balanced(&history.messages()),
+            "every tool result answers a tool call: {:?}",
+            history.messages()
+        );
+    }
+
+    /// An enabled LSP manager that answers every probe with one ERROR block
+    /// and records the probed files (the `host_executor` tests' `FakeLsp`
+    /// is private to that module).
+    struct FakeLsp {
+        config: crate::lsp_config::LspConfig,
+        probed: Mutex<Vec<std::path::PathBuf>>,
+    }
+
+    #[async_trait::async_trait]
+    impl crate::host_services::LspManagerApi for FakeLsp {
+        fn config(&self) -> &crate::lsp_config::LspConfig {
+            &self.config
+        }
+        async fn diagnostics_for(
+            &self,
+            file: &std::path::Path,
+            _edit_seq: u64,
+        ) -> Option<crate::lsp_diagnostics::DiagnosticBlock> {
+            self.probed.lock().unwrap().push(file.to_path_buf());
+            Some(crate::lsp_diagnostics::DiagnosticBlock {
+                file: file.to_path_buf(),
+                items: vec![crate::lsp_diagnostics::Diagnostic {
+                    line: 12,
+                    column: 8,
+                    severity: crate::lsp_diagnostics::Severity::Error,
+                    message: "missing semicolon".to_string(),
+                }],
+            })
+        }
+        async fn navigation_request(
+            &self,
+            _file: &std::path::Path,
+            _method: crate::host_services::LspNavigationMethod,
+            _params: serde_json::Value,
+        ) -> Option<serde_json::Value> {
+            None
+        }
+    }
+
+    /// `verify-loop` under a host with an LSP probe — the write-time
+    /// verification path: `run_tools` collects diagnostics for the edit
+    /// (inside `execute_tool_batches`) and the next `llm_request()` flushes
+    /// them into the transcript ahead of its request, the builtin loop's
+    /// step-top seam. The model reads real diagnostics on the round right
+    /// after the edit; the script still authors no `diagnostics` call.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn verify_loop_feeds_post_edit_lsp_diagnostics_to_the_next_round() {
+        let calls = std::sync::Arc::new(Mutex::new(Vec::<String>::new()));
+        let rhai_mod = codesmith_extensions::script::RhaiMod::load_source(
+            "verify-loop",
+            "Verify Loop",
+            "0.1.0",
+            include_str!("../../../extensions/src/script/builtin/verify_loop.rhai").to_string(),
+            codesmith_extensions::script::kv::ModKvStore::ephemeral(),
+            std::sync::Arc::new(codesmith_agent::extension::MessageProjectionHub::new()),
+        )
+        .expect("load verify-loop");
+        let entry = rhai_mod.loop_entry().expect("declares a loop").to_string();
+
+        // Call 1: edit_file → tool_use. Call 2: text-only → NoToolCalls.
+        let mut call1 = text_block(0, "editing");
+        call1.extend(tool_use_block(1, "t1", "edit_file", r#"{"path":"a.rs"}"#));
+        call1.extend(finish("tool_use"));
+        let mut call2 = text_block(0, "fixed and done");
+        call2.extend(finish("end_turn"));
+
+        let mut tools = ToolSet::new();
+        tools.register(Arc::new(RecordingTool {
+            name: "edit_file",
+            calls: calls.clone(),
+        }));
+        let lsp = Arc::new(FakeLsp {
+            config: crate::lsp_config::LspConfig {
+                enabled: true,
+                ..crate::lsp_config::LspConfig::default()
+            },
+            probed: Mutex::new(Vec::new()),
+        });
+        let mock = Arc::new(MockLlm::new(vec![call1, call2]));
+        let host = Arc::new(HostAgentExecutor::new(
+            mock.clone(),
+            Arc::new(tools),
+            Arc::new(codesmith_agent::callback::CallbackSet::new()),
+            AgentExecutorConfig::default(),
+            None,
+            Some(LspProbe::new(
+                lsp.clone(),
+                std::path::PathBuf::from("/tmp/ws"),
+            )),
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+        ));
+        let executor = RhaiTurnExecutor {
+            host,
+            rhai_mod: Arc::new(rhai_mod),
+            entry,
+            settings: RhaiLoopSettings::default(),
+            spawn: test_spawn_deps(Arc::new(RoutedMockLlm::new(Vec::new())), None, 0),
+        };
+
+        let mut history = VecChatHistory::new();
+        let reason = executor
+            .run(&mut history, "fix the bug".to_string())
+            .await
+            .expect("the scripted turn runs");
+        assert_eq!(reason, StopReason::NoToolCalls);
+        // The script authored no diagnostics call of its own, and the LSP
+        // was probed once — for the edited file, under the workspace.
+        assert_eq!(calls.lock().unwrap().clone(), vec!["edit_file"]);
+        assert_eq!(
+            lsp.probed.lock().unwrap().clone(),
+            vec![std::path::PathBuf::from("/tmp/ws/a.rs")]
+        );
+        // [user, assistant(tool_use), user(tool_result), user(<diagnostics>), assistant]
+        let messages = history.messages();
+        assert_eq!(messages.len(), 5, "transcript shape: {messages:?}");
+        let diagnostics = match &messages[3].content[..] {
+            [ContentBlock::Text { text, .. }] if messages[3].role == "user" => text.clone(),
+            other => panic!("expected a user diagnostics message, got {other:?}"),
+        };
+        assert!(diagnostics.contains("<diagnostics"), "{diagnostics}");
+        assert!(diagnostics.contains("missing semicolon"), "{diagnostics}");
+        // The model read it on the round after the edit — not before it.
+        let requests = mock.requests();
+        assert_eq!(requests.len(), 2);
+        let carries_diagnostics = |request: &MessageRequest| {
+            request.messages.iter().any(|m| {
+                m.content.iter().any(|b| match b {
+                    ContentBlock::Text { text, .. } => text.contains("<diagnostics"),
+                    _ => false,
+                })
+            })
+        };
+        assert!(!carries_diagnostics(&requests[0]));
+        assert!(carries_diagnostics(&requests[1]));
+        assert!(
+            codesmith_session::transcript::tool_call_pairs_balanced(&messages),
+            "every tool result answers a tool call: {messages:?}"
+        );
     }
 
     struct NoSubAgents;
@@ -2123,15 +2348,22 @@ mod tests {
                 let rb = eval_child(b, 60000);
                 // Best-first pick: the higher embedded score wins the round.
                 let pick = if text_of(rb.final_text) >= text_of(ra.final_text) { "beta" } else { "alpha" };
-                llm_request(#{prompt: "final answer for " + pick});
+                // Both child texts ride the final prompt: the pick only
+                // means something once each child's text reached the script.
+                let both = "[" + text_of(ra.final_text) + "|" + text_of(rb.final_text) + "]";
+                llm_request(#{prompt: "final answer for " + pick + " " + both});
             }
         "#;
         let runner = runner_with(source).await;
         let executor = scripted_executor(
             source,
+            // The higher score sits on alpha — the branch the tie-break
+            // (`>=`) does NOT default to: children that end without a text
+            // tie (`"" >= ""`) and pick beta, so a silent child failure
+            // fails this test instead of passing it.
             vec![
-                ("BRANCH alpha", "score 40"),
-                ("BRANCH beta", "score 90"),
+                ("BRANCH alpha", "score 90"),
+                ("BRANCH beta", "score 40"),
                 ("final answer", "chosen"),
             ],
             Some(runner),
@@ -2157,8 +2389,8 @@ mod tests {
             })
             .expect("a final round prompt");
         assert_eq!(
-            final_prompt, "final answer for beta",
-            "the higher-scoring child wins the final round"
+            final_prompt, "final answer for alpha [score 90|score 40]",
+            "both children's texts reach the script; the higher-scoring child wins the final round"
         );
         let last_text = messages
             .iter()
@@ -2385,6 +2617,447 @@ mod tests {
         assert_eq!(
             outcome.expect("the interrupted turn completes"),
             StopReason::Interrupted
+        );
+    }
+
+    /// A provider context-length rejection mid-script: the recovery compacts
+    /// the transcript, and the next attempt must be assembled from the
+    /// compacted transcript — re-sending the rejected request was rejected
+    /// again until the recovery budget ran out and the turn failed.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn recovered_context_overflow_reassembles_the_request() {
+        /// Rejects the first stream with a context-length error; answers the
+        /// compaction summary call and every later stream; records requests.
+        struct RejectOnceLlm {
+            streams: std::sync::atomic::AtomicUsize,
+            requests: Mutex<Vec<MessageRequest>>,
+        }
+        impl LlmClient for RejectOnceLlm {
+            fn provider_name(&self) -> &'static str {
+                "mock"
+            }
+            fn model(&self) -> &str {
+                "mock-v0"
+            }
+            fn create_message(
+                &self,
+                _request: MessageRequest,
+            ) -> Pin<
+                Box<
+                    dyn Future<Output = anyhow::Result<codesmith_agent::models::MessageResponse>>
+                        + Send
+                        + '_,
+                >,
+            > {
+                Box::pin(async {
+                    Ok(codesmith_agent::models::MessageResponse {
+                        id: "compaction".to_string(),
+                        r#type: "message".to_string(),
+                        role: "assistant".to_string(),
+                        content: vec![ContentBlock::Text {
+                            text: "SUMMARY: the earlier discussion.\n### Decisions & Confirmed \
+                                   Facts\n### Failed Approaches\n### Brief Process\n### Refuted \
+                                   Assumptions & Invariants"
+                                .to_string(),
+                            cache_control: None,
+                        }],
+                        model: "mock-v0".to_string(),
+                        stop_reason: Some("end_turn".to_string()),
+                        stop_sequence: None,
+                        container: None,
+                        usage: Usage::default(),
+                    })
+                })
+            }
+            fn create_message_stream(
+                &self,
+                request: MessageRequest,
+            ) -> Pin<Box<dyn Future<Output = anyhow::Result<StreamEventBox>> + Send + '_>>
+            {
+                self.requests.lock().unwrap().push(request);
+                let first = self.streams.fetch_add(1, Ordering::SeqCst) == 0;
+                Box::pin(async move {
+                    if first {
+                        anyhow::bail!(
+                            "This model's maximum context length is 128000 tokens, however you \
+                             requested 200000 tokens."
+                        );
+                    }
+                    let mut events = text_block(0, "recovered");
+                    events.extend(finish("end_turn"));
+                    Ok(
+                        Box::pin(futures_util::stream::iter(events.into_iter().map(Ok)))
+                            as StreamEventBox,
+                    )
+                })
+            }
+        }
+
+        let client = Arc::new(RejectOnceLlm {
+            streams: Default::default(),
+            requests: Mutex::new(Vec::new()),
+        });
+        let host = Arc::new(HostAgentExecutor::new(
+            client.clone(),
+            Arc::new(ToolSet::new()),
+            Arc::new(codesmith_agent::callback::CallbackSet::new()),
+            AgentExecutorConfig::default(),
+            None,
+            None,
+            None,
+            None,
+            None,
+            Some(crate::engine::host_executor::CapacityProbe::new(
+                crate::config_types::ApiProvider::Ollama,
+                "llama2".to_string(),
+                crate::config_types::effective_context_window(
+                    crate::config_types::ApiProvider::Ollama,
+                    "llama2",
+                    None,
+                ),
+                crate::compaction::CompactionConfig::default(),
+                std::path::PathBuf::from("/tmp/codesmith-rhai-loop-test"),
+            )),
+            None,
+            None,
+            None,
+        ));
+        let source = r#"
+            fn main() {
+                let r = llm_request();
+                note(r.text);
+            }
+        "#;
+        let rhai_mod = codesmith_extensions::script::RhaiMod::load_source(
+            "test-loop-mod",
+            "Test Loop",
+            "0.1.0",
+            format!("register_loop(\"main\");\n{source}"),
+            codesmith_extensions::script::kv::ModKvStore::ephemeral(),
+            std::sync::Arc::new(codesmith_agent::extension::MessageProjectionHub::new()),
+        )
+        .expect("loop mod compiles");
+        let executor = RhaiTurnExecutor {
+            host,
+            rhai_mod: Arc::new(rhai_mod),
+            entry: "main".to_string(),
+            settings: RhaiLoopSettings::default(),
+            spawn: test_spawn_deps(client.clone(), None, 3),
+        };
+
+        // A transcript the forced compaction can shrink.
+        let mut history = VecChatHistory::new();
+        for index in 0..10 {
+            history.push(Message {
+                role: if index % 2 == 0 { "user" } else { "assistant" }.to_string(),
+                content: vec![ContentBlock::Text {
+                    text: format!("{index}: {}", "x".repeat(200)),
+                    cache_control: None,
+                }],
+            });
+        }
+
+        executor
+            .run(&mut history, "hello".to_string())
+            .await
+            .expect("the turn recovers from the context-length rejection");
+
+        let requests = client.requests.lock().unwrap().clone();
+        assert_eq!(
+            requests.len(),
+            2,
+            "the rejected attempt, then one re-assembled"
+        );
+        assert!(
+            requests[1].messages.len() < requests[0].messages.len(),
+            "the second attempt carries the compacted transcript: {} then {}",
+            requests[0].messages.len(),
+            requests[1].messages.len()
+        );
+        // The recovery's summary is folded into the system prompt by the
+        // mid-loop refresh, which the old code computed once per round.
+        assert!(
+            format!("{:?}", requests[1].system).contains("SUMMARY"),
+            "the second attempt carries the compaction summary in its system prompt"
+        );
+    }
+
+    /// A steer typed while the model streams is acknowledged as queued; the
+    /// script loop must land it in the transcript like the builtin loop does
+    /// (it used to drop the buffer when the round returned).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn mid_stream_steer_lands_in_the_transcript() {
+        /// Pushes a steer the moment the stream opens — after the round-top
+        /// drain, so only the mid-stream intake can catch it.
+        struct SteerOnStreamLlm(mpsc::Sender<SteerInput>);
+        impl LlmClient for SteerOnStreamLlm {
+            fn provider_name(&self) -> &'static str {
+                "mock"
+            }
+            fn model(&self) -> &str {
+                "mock-v0"
+            }
+            fn create_message(
+                &self,
+                _request: MessageRequest,
+            ) -> Pin<
+                Box<
+                    dyn Future<Output = anyhow::Result<codesmith_agent::models::MessageResponse>>
+                        + Send
+                        + '_,
+                >,
+            > {
+                Box::pin(async { anyhow::bail!("mock does not implement create_message") })
+            }
+            fn create_message_stream(
+                &self,
+                _request: MessageRequest,
+            ) -> Pin<Box<dyn Future<Output = anyhow::Result<StreamEventBox>> + Send + '_>>
+            {
+                let tx = self.0.clone();
+                Box::pin(async move {
+                    let _ = tx.try_send(SteerInput::from("STEER-ME-MID-STREAM"));
+                    let mut events = text_block(0, "done");
+                    events.extend(finish("end_turn"));
+                    Ok(
+                        Box::pin(futures_util::stream::iter(events.into_iter().map(Ok)))
+                            as StreamEventBox,
+                    )
+                })
+            }
+        }
+
+        let (tx_steer, rx_steer) = mpsc::channel::<SteerInput>(8);
+        let client = Arc::new(SteerOnStreamLlm(tx_steer));
+        let host = Arc::new(HostAgentExecutor::new(
+            client.clone(),
+            Arc::new(ToolSet::new()),
+            Arc::new(codesmith_agent::callback::CallbackSet::new()),
+            AgentExecutorConfig::default(),
+            None,
+            None,
+            Some(Arc::new(tokio::sync::Mutex::new(rx_steer))),
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+        ));
+        let rhai_mod = codesmith_extensions::script::RhaiMod::load_source(
+            "test-loop-mod",
+            "Test Loop",
+            "0.1.0",
+            r#"register_loop("main"); fn main() { let r = llm_request(); }"#.to_string(),
+            codesmith_extensions::script::kv::ModKvStore::ephemeral(),
+            std::sync::Arc::new(codesmith_agent::extension::MessageProjectionHub::new()),
+        )
+        .expect("loop mod compiles");
+        let executor = RhaiTurnExecutor {
+            host,
+            rhai_mod: Arc::new(rhai_mod),
+            entry: "main".to_string(),
+            settings: RhaiLoopSettings::default(),
+            spawn: test_spawn_deps(client, None, 3),
+        };
+
+        let mut history = VecChatHistory::new();
+        executor
+            .run(&mut history, "hello".to_string())
+            .await
+            .expect("the scripted turn runs");
+
+        let landed = history.messages().iter().any(|m| {
+            m.role == "user"
+                && m.content.iter().any(|b| match b {
+                    ContentBlock::Text { text, .. } => text.contains("STEER-ME-MID-STREAM"),
+                    _ => false,
+                })
+        });
+        assert!(
+            landed,
+            "the acknowledged steer reaches the transcript: {:?}",
+            history.messages()
+        );
+    }
+
+    /// Extension-event parity with the builtin loop: a scripted turn emits
+    /// `AfterProviderResponse` after every successful stream and counts each
+    /// model-issued tool call once in `TurnEnd`.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn scripted_turn_emits_provider_response_and_counts_tool_calls_once() {
+        use codesmith_agent::extension::{
+            ExtensionApi, ExtensionContext, ExtensionError, ExtensionEvent, ExtensionMetadata,
+            Handler, HandlerOutcome,
+        };
+        use codesmith_extensions::Extension;
+
+        /// Records `AfterProviderResponse` and `TurnEnd.tool_calls`.
+        struct RecHandler {
+            responses: Arc<std::sync::atomic::AtomicUsize>,
+            tool_calls: Arc<Mutex<Vec<u32>>>,
+        }
+
+        #[async_trait::async_trait]
+        impl Handler for RecHandler {
+            async fn handle(
+                &self,
+                event: &ExtensionEvent,
+                _ctx: &dyn ExtensionContext,
+            ) -> Result<HandlerOutcome, ExtensionError> {
+                match event {
+                    ExtensionEvent::AfterProviderResponse(_) => {
+                        self.responses.fetch_add(1, Ordering::SeqCst);
+                    }
+                    ExtensionEvent::TurnEnd { tool_calls, .. } => {
+                        self.tool_calls.lock().unwrap().push(*tool_calls);
+                    }
+                    _ => {}
+                }
+                Ok(HandlerOutcome::Continue)
+            }
+        }
+
+        struct RecExt {
+            responses: Arc<std::sync::atomic::AtomicUsize>,
+            tool_calls: Arc<Mutex<Vec<u32>>>,
+        }
+
+        #[async_trait::async_trait]
+        impl Extension for RecExt {
+            fn metadata(&self) -> &ExtensionMetadata {
+                static M: ExtensionMetadata = ExtensionMetadata::new("rhai-parity-rec");
+                &M
+            }
+            async fn configure(&self, api: &dyn ExtensionApi) -> Result<(), ExtensionError> {
+                api.on(Arc::new(RecHandler {
+                    responses: Arc::clone(&self.responses),
+                    tool_calls: Arc::clone(&self.tool_calls),
+                }))?;
+                Ok(())
+            }
+        }
+
+        let source = r#"
+            fn main() {
+                let r = llm_request();
+                if r.interrupted { return (); }
+                run_tools(r.tool_uses);
+                llm_request();
+            }
+        "#;
+        // The recorder is loaded BEFORE the core bind: a load takes effect at
+        // the next bind's flush (the order of host_executor's lifecycle test).
+        let runner = Arc::new(codesmith_extensions::ExtensionRunner::new());
+        // A private policy sink: `bind_core` flushes the runner's (empty)
+        // policy set into its sink, and the default sink is the process
+        // store — a concurrent policy test's publish→assert window must not
+        // be wiped by this flush.
+        runner.bind_policy_store(codesmith_agent::policy::PolicyStore::new());
+        let responses = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let tool_calls = Arc::new(Mutex::new(Vec::new()));
+        runner
+            .load(&RecExt {
+                responses: Arc::clone(&responses),
+                tool_calls: Arc::clone(&tool_calls),
+            })
+            .await
+            .expect("load the recorder");
+        runner.bind_core(Arc::new(codesmith_extensions::HostExtensionContext::new(
+            std::path::PathBuf::from("/tmp/codesmith-rhai-loop-test"),
+            codesmith_agent::extension::ExtensionMode::Interactive,
+            Arc::new(std::sync::Mutex::new(true)),
+            Arc::new(std::sync::Mutex::new(CancellationToken::new())),
+            runner.generation_arc(),
+        )));
+
+        let mut tools = ToolSet::new();
+        tools.register(Arc::new(EchoTool));
+        // Call 1: text + tool_use(echo). Call 2: text-only → NoToolCalls.
+        let mut call1 = text_block(0, "let me echo");
+        call1.extend(tool_use_block(1, "t1", "echo", r#"{"text":"world"}"#));
+        call1.extend(finish("tool_use"));
+        let mut call2 = text_block(0, "done");
+        call2.extend(finish("end_turn"));
+        let host = Arc::new(
+            HostAgentExecutor::new(
+                Arc::new(MockLlm::new(vec![call1, call2])),
+                Arc::new(tools),
+                Arc::new(codesmith_agent::callback::CallbackSet::new()),
+                AgentExecutorConfig::default(),
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+            )
+            .with_extension_runner(Some(runner.clone())),
+        );
+        let executor = RhaiTurnExecutor {
+            host,
+            rhai_mod: Arc::new(
+                codesmith_extensions::script::RhaiMod::load_source(
+                    "test-loop-mod",
+                    "Test Loop",
+                    "0.1.0",
+                    format!("register_loop(\"main\");\n{source}"),
+                    codesmith_extensions::script::kv::ModKvStore::ephemeral(),
+                    std::sync::Arc::new(codesmith_agent::extension::MessageProjectionHub::new()),
+                )
+                .expect("loop mod compiles"),
+            ),
+            entry: "main".to_string(),
+            settings: RhaiLoopSettings::default(),
+            spawn: test_spawn_deps(Arc::new(RoutedMockLlm::new(Vec::new())), Some(runner), 3),
+        };
+
+        let mut history = VecChatHistory::new();
+        let reason = executor
+            .run(&mut history, "echo world".to_string())
+            .await
+            .expect("the scripted turn runs");
+        assert_eq!(reason, StopReason::NoToolCalls);
+
+        assert_eq!(
+            responses.load(Ordering::SeqCst),
+            2,
+            "one AfterProviderResponse per successful stream"
+        );
+        assert_eq!(
+            *tool_calls.lock().unwrap(),
+            vec![1],
+            "the model issued one tool call; TurnEnd counts it once"
+        );
+    }
+
+    /// `run_tools` batches of one serve share the turn's loop guard, as the
+    /// builtin loop's steps do: the third identical call of the turn is
+    /// blocked.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn repeated_call_across_batches_hits_the_turn_loop_guard() {
+        let source = r#"
+            fn main() {
+                for i in 0..3 {
+                    let c = #{id: "same", name: "echo", input: #{text: "again"}};
+                    run_tools([c]);
+                }
+            }
+        "#;
+        let executor = scripted_executor(source, vec![], None, 3);
+
+        let mut history = VecChatHistory::new();
+        executor
+            .run(&mut history, "again and again".to_string())
+            .await
+            .expect("the scripted turn runs");
+        assert!(
+            format!("{:?}", history.messages()).contains("has already been made 3 times"),
+            "the third identical call is blocked: {:?}",
+            history.messages()
         );
     }
 }

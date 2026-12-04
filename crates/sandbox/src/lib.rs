@@ -26,8 +26,9 @@ pub mod runtime;
 
 pub mod sanitization;
 pub mod shell_dispatcher;
-// Only the Seatbelt tests mutate HOME / CARGO_HOME today; on the other
-// platforms the lock would be dead code under `-D warnings`.
+// The Seatbelt tests and `child_env`'s tests mutate HOME / CARGO_HOME and
+// share this lock on macOS; the other platforms compile neither and keep a
+// module-private lock (`child_env::tests::env_lock`).
 #[cfg(all(test, target_os = "macos"))]
 mod test_support;
 

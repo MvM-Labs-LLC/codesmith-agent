@@ -486,35 +486,40 @@ fn read_config_or_empty(config_path: &Path) -> std::io::Result<String> {
     }
 }
 
-fn edit_to_json(item: &toml_edit::Item, secret: bool) -> Json {
+/// An item as JSON. `path` is the item's dotted path in the document:
+/// secrets mask by it and nothing else decides; `None` renders everything in
+/// clear — for comparisons only, never for the served file tree.
+fn edit_to_json(item: &toml_edit::Item, path: Option<&str>) -> Json {
     use toml_edit::Item;
     match item {
         Item::None | Item::Table(_) | Item::ArrayOfTables(_) => Json::Null,
-        Item::Value(value) => value_to_json(value, secret),
+        Item::Value(value) => value_to_json(value, path),
     }
 }
 
-fn value_to_json(value: &toml_edit::Value, secret: bool) -> Json {
+/// A value as JSON, masking a string leaf whose dotted path is a secret. An
+/// inline table's members sit under its path — `providers.openai = { api_key
+/// = … }` masks exactly like `[providers.openai]` does; an array's elements
+/// reuse the parent path, the way every `[[providers.custom]]` entry answers
+/// to `providers.custom`.
+fn value_to_json(value: &toml_edit::Value, path: Option<&str>) -> Json {
     use toml_edit::Value;
+    let masked = path.is_some_and(is_secret_path);
     match value {
-        Value::String(s) => {
-            if secret {
-                Json::String("•••".to_string())
-            } else {
-                Json::String(s.value().to_string())
-            }
-        }
+        Value::String(_) if masked => Json::String("•••".to_string()),
+        Value::String(s) => Json::String(s.value().to_string()),
         Value::Integer(i) => Json::Number((*i.value()).into()),
         Value::Float(f) => serde_json::Number::from_f64(*f.value())
             .map(Json::Number)
             .unwrap_or(Json::Null),
         Value::Boolean(b) => Json::Bool(*b.value()),
         Value::Datetime(d) => Json::String(d.to_string()),
-        Value::Array(items) => Json::Array(items.iter().map(|v| value_to_json(v, false)).collect()),
+        Value::Array(items) => Json::Array(items.iter().map(|v| value_to_json(v, path)).collect()),
         Value::InlineTable(table) => {
             let mut map = serde_json::Map::new();
             for (key, val) in table.iter() {
-                map.insert(key.to_string(), value_to_json(val, false));
+                let member = path.map(|path| format!("{path}.{key}"));
+                map.insert(key.to_string(), value_to_json(val, member.as_deref()));
             }
             Json::Object(map)
         }
@@ -566,8 +571,8 @@ fn doc_lookup_json(doc: &DocumentMut, path: &str) -> Option<Json> {
     match doc_walk(doc, path)? {
         Walked::Item(toml_edit::Item::None) => None,
         Walked::Item(toml_edit::Item::Table(table)) => Some(table_to_json(table, path)),
-        Walked::Item(other) => Some(edit_to_json(other, false)),
-        Walked::Inline(value) => Some(value_to_json(value, false)),
+        Walked::Item(other) => Some(edit_to_json(other, None)),
+        Walked::Inline(value) => Some(value_to_json(value, None)),
     }
 }
 
@@ -613,7 +618,7 @@ fn table_to_json(table: &toml_edit::Table, prefix: &str) -> Json {
                     .map(|nested| table_to_json(nested, &path))
                     .collect(),
             ),
-            other => edit_to_json(other, is_secret_path(&path)),
+            other => edit_to_json(other, Some(&path)),
         };
         map.insert(key.to_string(), value);
     }
@@ -680,9 +685,15 @@ fn definition_baseline(definition: &PresetDefinitionToml, path: &str) -> Option<
 }
 
 /// Catalog paths the folded CLI [`Config`] does not carry — file-layer
-/// keys read at load time elsewhere (`ConfigToml` / headless flags). Their
-/// snapshot value comes from the file itself.
-const NON_RUNTIME_KEYS: &[&str] = &["model", "output_mode", "log_level"];
+/// keys read at load time elsewhere (`ConfigToml` / headless flags; the
+/// app-server for the hook sink socket). Their snapshot value comes from the
+/// file itself.
+const NON_RUNTIME_KEYS: &[&str] = &[
+    "model",
+    "output_mode",
+    "log_level",
+    "hook_sinks.unix_socket_path",
+];
 
 /// Effective value of a catalog path in the running (folded) config.
 /// `None` ⇒ key unset (`null` on the wire, `set: false`).
@@ -745,7 +756,6 @@ fn effective_value(config: &Config, path: &str) -> Option<Json> {
             .as_ref()
             .and_then(|l| l.poll_after_edit_ms)
             .map(|n| Json::Number(n.into())),
-        "hook_sinks.unix_socket_path" => s(None),
         "desktop.enabled" => b(config.desktop.as_ref().and_then(|d| d.enabled)),
         "tools.progressive_disclosure" => {
             b(config.tools.as_ref().and_then(|t| t.progressive_disclosure))
@@ -874,10 +884,10 @@ fn effective_value(config: &Config, path: &str) -> Option<Json> {
     }
 }
 
-fn selection_source(config: &Config) -> &'static str {
+fn selection_source(config: &Config, persisted: bool) -> &'static str {
     if config.preset.is_some() || config.mode.is_some() {
         "config"
-    } else if crate::presets::persisted_selection().is_some() {
+    } else if persisted {
         "settings"
     } else {
         "default"
@@ -890,14 +900,22 @@ pub fn snapshot(
     workspace: &Path,
     config_path: &Path,
 ) -> anyhow::Result<PresetSnapshot> {
-    snapshot_with(startup, config_path, &PresetCatalog::load(Some(workspace)))
+    snapshot_with(
+        startup,
+        config_path,
+        &PresetCatalog::load(Some(workspace)),
+        crate::presets::persisted_selection(),
+    )
 }
 
-/// Testable core: [`snapshot`] against a caller-built catalog.
+/// Testable core: [`snapshot`] against a caller-built catalog. `persisted`
+/// is the preset the last `/preset` saved — passed in so tests never read
+/// the developer's settings file.
 fn snapshot_with(
     startup: &Config,
     config_path: &Path,
     preset_catalog: &PresetCatalog,
+    persisted: Option<String>,
 ) -> anyhow::Result<PresetSnapshot> {
     let raw = read_config_or_empty(config_path)
         .map_err(|err| anyhow::anyhow!("read config.toml: {err}"))?;
@@ -914,19 +932,38 @@ fn snapshot_with(
     let selection_raw = file_selection
         .clone()
         .or_else(|| startup.preset_selection().map(str::to_string))
+        // The preset the last `/preset` persisted: the REPL folds it at
+        // startup, and the page presents the same tier.
+        .or_else(|| persisted.clone())
         .unwrap_or_else(|| "middle".to_string());
-    let selection = canonicalize_preset_name(&selection_raw)
-        .map(|(name, _)| name)
-        .unwrap_or_else(|_| "middle".to_string());
-    let loaded = preset_catalog
-        .get_ci(&selection)
-        .cloned()
-        .unwrap_or_else(|| {
+    // What the name could not be resolved to is said here, never dropped:
+    // the page highlights whatever `selected` ends up being.
+    let mut warnings = Vec::new();
+    let selection = match canonicalize_preset_name(&selection_raw) {
+        Ok((name, None)) => name,
+        Ok((name, Some(warning))) => {
+            warnings.push(warning);
+            name
+        }
+        Err(err) => {
+            warnings.push(format!(
+                "preset selection {selection_raw:?} was rejected ({err}); showing the default tier 'middle'"
+            ));
+            "middle".to_string()
+        }
+    };
+    let loaded = match preset_catalog.get_ci(&selection).cloned() {
+        Some(loaded) => loaded,
+        None => {
+            warnings.push(format!(
+                "preset {selection:?} is not in the catalog; showing the default tier 'middle'"
+            ));
             preset_catalog
                 .get_ci("middle")
                 .cloned()
                 .expect("middle is compiled in")
-        });
+        }
+    };
 
     // Present the launch-equivalent view: `codesmith serve` does not fold
     // the preset layer at startup (the REPL path does), so fold the
@@ -956,7 +993,14 @@ fn snapshot_with(
     // restart-pending exactly like a dial whose file value differs from the
     // running fold — the fold above makes `view.preset` equal the file
     // selection, so the per-key comparison below cannot see it on its own.
-    let startup_tier = canonicalize_preset_name(startup.preset_selection().unwrap_or("middle"))
+    // A tier that comes only from the persisted selection is not
+    // restart-pending: `serve` folds nothing on launch for it to pick up.
+    let startup_selection = startup
+        .preset_selection()
+        .map(str::to_string)
+        .or_else(|| persisted.clone())
+        .unwrap_or_else(|| "middle".to_string());
+    let startup_tier = canonicalize_preset_name(&startup_selection)
         .map(|(name, _)| name)
         .unwrap_or_else(|_| "middle".to_string());
     let mut restart_pending = selection != startup_tier;
@@ -1064,7 +1108,7 @@ fn snapshot_with(
             selected_source: if file_selection.is_some() {
                 "config".to_string()
             } else {
-                selection_source(startup).to_string()
+                selection_source(startup, persisted.is_some()).to_string()
             },
             effective,
             deviated,
@@ -1072,7 +1116,12 @@ fn snapshot_with(
         keys,
         file_tree: table_to_json(doc.as_table(), ""),
         restart_pending,
-        warnings: preset_catalog.warnings.clone(),
+        warnings: preset_catalog
+            .warnings
+            .iter()
+            .cloned()
+            .chain(warnings)
+            .collect(),
     })
 }
 
@@ -1298,40 +1347,80 @@ mod tests {
     #[test]
     fn governed_keys_match_apply_to_config() {
         // The catalog's governed set must equal what the preset layer folds
-        // (presets.rs): 19 scalar/section dials + the known feature keys.
-        let mut governed: Vec<String> = catalog()
+        // (presets.rs) — and the fold is the oracle, not a second list. Two
+        // definitions that disagree on every dial are folded onto default
+        // configs: a catalog row differs between the two folds exactly when
+        // the fold writes it. (Against an untouched config the comparison
+        // would also count the keys of a section the fold materializes:
+        // `network.allow` beside a preset's `network.audit`.)
+        let unset = Config::default();
+        let opposite = |path: &str, way: bool| {
+            let current = effective_value(&unset, path)
+                .and_then(|value| value.as_bool())
+                .unwrap_or(false);
+            if way { !current } else { current }
+        };
+        let other = |path: &str, way: bool| match effective_value(&unset, path) {
+            Some(Json::String(current)) => {
+                format!("{current}-{}", if way { "x" } else { "y" })
+            }
+            _ => (if way { "x" } else { "y" }).to_string(),
+        };
+        let fold_all = |way: bool| {
+            let bool_of = |path: &str| Some(opposite(path, way));
+            let str_of = |path: &str| Some(other(path, way));
+            let mut folded = Config::default();
+            let deviated = apply_to_config(
+                &mut folded,
+                &PresetDefinitionToml {
+                    provider: str_of("provider"),
+                    reasoning_effort: str_of("reasoning_effort"),
+                    approval_policy: str_of("approval_policy"),
+                    sandbox_mode: str_of("sandbox_mode"),
+                    max_subagents: Some(if way { 7 } else { 5 }),
+                    tools_progressive_disclosure: bool_of("tools.progressive_disclosure"),
+                    features: Some(
+                        FEATURE_KEYS
+                            .iter()
+                            .map(|key| (key.to_string(), opposite(&format!("features.{key}"), way)))
+                            .collect(),
+                    ),
+                    index_enabled: bool_of("index.enabled"),
+                    lsp_enabled: bool_of("lsp.enabled"),
+                    lsp_include_warnings: bool_of("lsp.include_warnings"),
+                    snapshots_enabled: bool_of("snapshots.enabled"),
+                    sandbox_enabled: bool_of("sandbox.enabled"),
+                    memory_enabled: bool_of("memory.enabled"),
+                    memory_kod_enabled: bool_of("memory.kod_enabled"),
+                    context_enabled: bool_of("context.enabled"),
+                    context_project_pack: bool_of("context.project_pack"),
+                    capacity_enabled: bool_of("capacity.enabled"),
+                    auto_cost_saving: bool_of("auto.cost_saving"),
+                    network_audit: bool_of("network.audit"),
+                    strict_tool_mode: bool_of("strict_tool_mode"),
+                    ..Default::default()
+                },
+            );
+            // Nothing was set before the fold, so nothing can have deviated.
+            assert!(!deviated);
+            folded
+        };
+        let heads = fold_all(true);
+        let tails = fold_all(false);
+
+        let governed: Vec<&str> = catalog()
             .iter()
             .filter(|entry| entry.preset_governed)
-            .map(|entry| entry.path.to_string())
+            .map(|entry| entry.path)
             .collect();
-        let mut expected: Vec<String> = [
-            "provider",
-            "reasoning_effort",
-            "approval_policy",
-            "sandbox_mode",
-            "max_subagents",
-            "tools.progressive_disclosure",
-            "index.enabled",
-            "lsp.enabled",
-            "lsp.include_warnings",
-            "snapshots.enabled",
-            "memory.enabled",
-            "memory.kod_enabled",
-            "context.enabled",
-            "context.project_pack",
-            "capacity.enabled",
-            "auto.cost_saving",
-            "network.audit",
-            "sandbox.enabled",
-            "strict_tool_mode",
-        ]
-        .iter()
-        .map(|path| path.to_string())
-        .chain(FEATURE_KEYS.iter().map(|k| format!("features.{k}")))
-        .collect();
-        governed.sort_unstable();
-        expected.sort_unstable();
-        assert_eq!(governed, expected);
+        let folded_paths: Vec<&str> = catalog()
+            .iter()
+            .filter(|entry| {
+                effective_value(&heads, entry.path) != effective_value(&tails, entry.path)
+            })
+            .map(|entry| entry.path)
+            .collect();
+        assert_eq!(governed, folded_paths);
     }
 
     #[test]
@@ -1361,7 +1450,7 @@ mod tests {
         // layer; the snapshot must still present what a launch folds.
         let (_dir, path) = temp_config("");
         let startup = Config::default();
-        let snap = snapshot_with(&startup, &path, &builtin_catalog()).expect("snapshot");
+        let snap = snapshot_with(&startup, &path, &builtin_catalog(), None).expect("snapshot");
         let index = key_state(&snap, "index.enabled");
         assert_eq!(index.value, Json::Bool(true));
         assert_eq!(index.source, KeySource::Baseline);
@@ -1376,10 +1465,12 @@ mod tests {
         // a differing tier is restart-pending like any deviating dial,
         // re-selecting the startup tier is not.
         let (_dir, path) = temp_config("preset = \"all\"\n");
-        let snap = snapshot_with(&Config::default(), &path, &builtin_catalog()).expect("snapshot");
+        let snap =
+            snapshot_with(&Config::default(), &path, &builtin_catalog(), None).expect("snapshot");
         assert!(snap.restart_pending, "all selected while running middle");
         std::fs::write(&path, "preset = \"middle\"\n").expect("rewrite fixture");
-        let snap = snapshot_with(&Config::default(), &path, &builtin_catalog()).expect("snapshot");
+        let snap =
+            snapshot_with(&Config::default(), &path, &builtin_catalog(), None).expect("snapshot");
         assert!(!snap.restart_pending, "the startup tier re-selected");
     }
 
@@ -1388,7 +1479,7 @@ mod tests {
         let (_dir, path) =
             temp_config("# my comment\nstrict_tool_mode = true\n\n[mystery]\nkeep = \"me\"\n");
         let startup = folded_startup();
-        let snap = snapshot_with(&startup, &path, &builtin_catalog()).expect("snapshot");
+        let snap = snapshot_with(&startup, &path, &builtin_catalog(), None).expect("snapshot");
 
         // File-present governed key that disagrees with middle's baseline:
         // explicit-file, resettable, and reports diy.
@@ -1434,7 +1525,7 @@ mod tests {
         // it here since the test folds the definition directly.
         startup.preset_deviated |= apply_to_config(&mut startup, &middle.definition);
         startup.preset = Some(middle.name.clone());
-        let snap = snapshot_with(&startup, &path, &builtin_catalog()).expect("snapshot");
+        let snap = snapshot_with(&startup, &path, &builtin_catalog(), None).expect("snapshot");
         let dial = key_state(&snap, "max_subagents");
         assert_eq!(dial.source, KeySource::ExplicitOther);
         assert!(!dial.resettable);
@@ -1446,7 +1537,7 @@ mod tests {
         let (_dir, path) = temp_config("api_key = \"sk-secret\"\n");
         let mut startup = folded_startup();
         startup.api_key = Some("sk-secret".to_string());
-        let snap = snapshot_with(&startup, &path, &builtin_catalog()).expect("snapshot");
+        let snap = snapshot_with(&startup, &path, &builtin_catalog(), None).expect("snapshot");
         let key = key_state(&snap, "api_key");
         assert!(key.secret);
         assert_eq!(key.value, Json::Null);
@@ -1467,7 +1558,7 @@ mod tests {
              [[providers.custom]]\nid = \"mine\"\napi_key = \"sk-custom\"\n",
         );
         let startup = folded_startup();
-        let snap = snapshot_with(&startup, &path, &builtin_catalog()).expect("snapshot");
+        let snap = snapshot_with(&startup, &path, &builtin_catalog(), None).expect("snapshot");
         assert_eq!(
             snap.file_tree.pointer("/providers/openai/api_key"),
             Some(&Json::String("•••".to_string()))
@@ -1483,6 +1574,108 @@ mod tests {
         );
     }
 
+    /// A provider written as an inline table is the same data as
+    /// `[providers.openai]`; its credential must mask the same way, and so
+    /// must a secret nested in an array.
+    #[test]
+    fn inline_table_api_keys_are_masked_in_the_file_tree() {
+        let (_dir, path) = temp_config(
+            "providers.openai = { base_url = \"https://x\", api_key = \"sk-live\" }\n\
+             tokens = [\"a\", { api_key = \"sk-nested\", label = \"n\" }]\n",
+        );
+        let snap =
+            snapshot_with(&folded_startup(), &path, &builtin_catalog(), None).expect("snapshot");
+        assert_eq!(
+            snap.file_tree.pointer("/providers/openai/api_key"),
+            Some(&Json::String("•••".to_string()))
+        );
+        assert_eq!(
+            snap.file_tree.pointer("/providers/openai/base_url"),
+            Some(&Json::String("https://x".to_string()))
+        );
+        assert_eq!(
+            snap.file_tree.pointer("/tokens/1/api_key"),
+            Some(&Json::String("•••".to_string()))
+        );
+        assert_eq!(
+            snap.file_tree.pointer("/tokens/1/label"),
+            Some(&Json::String("n".to_string()))
+        );
+    }
+
+    /// `hook_sinks.unix_socket_path` lives only in config.toml (the
+    /// app-server reads it from `ConfigToml`): its snapshot value is the
+    /// file's, and setting it is not restart-pending against nothing.
+    #[test]
+    fn file_layer_hook_socket_path_reads_from_the_file() {
+        let (_dir, path) = temp_config("[hook_sinks]\nunix_socket_path = \"/tmp/hooks.sock\"\n");
+        let snap =
+            snapshot_with(&Config::default(), &path, &builtin_catalog(), None).expect("snapshot");
+        assert_eq!(
+            key_state(&snap, "hook_sinks.unix_socket_path").value,
+            Json::String("/tmp/hooks.sock".to_string())
+        );
+        assert!(
+            !snap.restart_pending,
+            "nothing is pending for the process to pick up"
+        );
+    }
+
+    /// A `preset` the catalog cannot resolve is said, not silently shown as
+    /// `middle`; a deprecated alias keeps its warning.
+    #[test]
+    fn unresolved_preset_selection_is_warned_about() {
+        let (_dir, path) = temp_config("preset = \"nope\"\n");
+        let snap =
+            snapshot_with(&Config::default(), &path, &builtin_catalog(), None).expect("snapshot");
+        assert_eq!(snap.selection.selected, "middle");
+        assert!(
+            snap.warnings.iter().any(|warning| warning.contains("nope")),
+            "{:?}",
+            snap.warnings
+        );
+
+        std::fs::write(&path, "preset = \"balanced\"\n").expect("rewrite fixture");
+        let snap =
+            snapshot_with(&Config::default(), &path, &builtin_catalog(), None).expect("snapshot");
+        assert!(
+            snap.warnings
+                .iter()
+                .any(|warning| warning.contains("deprecated")),
+            "{:?}",
+            snap.warnings
+        );
+    }
+
+    /// The tier the REPL's `/preset` persisted is the selection when neither
+    /// the file nor the CLI chose one — the documented precedence — and it is
+    /// not restart-pending; the file still wins over it.
+    #[test]
+    fn persisted_selection_is_the_selection_when_the_file_has_none() {
+        let (_dir, path) = temp_config("");
+        let snap = snapshot_with(
+            &Config::default(),
+            &path,
+            &builtin_catalog(),
+            Some("simple".to_string()),
+        )
+        .expect("snapshot");
+        assert_eq!(snap.selection.selected, "simple");
+        assert_eq!(snap.selection.selected_source, "settings");
+        assert!(!snap.restart_pending);
+
+        std::fs::write(&path, "preset = \"all\"\n").expect("rewrite fixture");
+        let snap = snapshot_with(
+            &Config::default(),
+            &path,
+            &builtin_catalog(),
+            Some("simple".to_string()),
+        )
+        .expect("snapshot");
+        assert_eq!(snap.selection.selected, "all");
+        assert_eq!(snap.selection.selected_source, "config");
+    }
+
     #[test]
     fn unreadable_config_fails_loud_not_as_empty() {
         // A directory at the config path reads as an IO error, not NotFound:
@@ -1493,7 +1686,7 @@ mod tests {
         let bogus = dir.path().join("config.toml");
         std::fs::create_dir_all(&bogus).expect("make dir at config path");
         let startup = folded_startup();
-        assert!(snapshot_with(&startup, &bogus, &builtin_catalog()).is_err());
+        assert!(snapshot_with(&startup, &bogus, &builtin_catalog(), None).is_err());
         let err = apply(
             &[PresetOp::Set {
                 path: "model".to_string(),

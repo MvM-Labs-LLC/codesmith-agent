@@ -273,7 +273,7 @@
       "default": null
     },
     "sandbox_backend": {
-      "description": "External sandbox backend: `\"none\"` or `\"opensandbox\"`.\nWhen set, exec_shell routes commands through the backend's HTTP API\ninstead of spawning a local process.",
+      "description": "External sandbox backend: `\"none\"`, `\"docker\"`, `\"gvisor\"`,\n`\"firecracker\"` (alias `\"kata-fc\"`), `\"gondolin\"` or `\"opensandbox\"`.\nWhen set, exec_shell routes commands through the backend's HTTP API\ninstead of spawning a local process.",
       "type": [
         "string",
         "null"
@@ -489,7 +489,7 @@
       "default": null
     },
     "search": {
-      "description": "Web search provider configuration. When absent, defaults to DuckDuckGo.\nSet `provider` to `bing`, `tavily`, or `bocha` to use those services\ninstead; Tavily and Bocha also require an `api_key`.",
+      "description": "Web search provider configuration. When absent, defaults to DuckDuckGo.\n`provider` is one of `bing`, `duckduckgo`, `tavily`, `bocha`, `metaso`,\n`baidu`, `volcengine`, `provider_native` (see `SearchConfig`); every\none but Bing and DuckDuckGo requires an `api_key`.",
       "anyOf": [
         {
           "$ref": "#/$defs/SearchConfig"
@@ -513,7 +513,7 @@
       "default": null
     },
     "memory": {
-      "description": "User-level memory file (#489). Default behaviour is **opt-in**:\nloading + injection happens only when `[memory] enabled = true` or\n`CODESMITH_MEMORY=on` is set.",
+      "description": "User-level memory file (#489). On by default: the cascade in\n`Config::memory_enabled` turns it off for bare/simple sessions and\nfor sessions without a persistent memory directory, and\n`[memory] enabled = false` / `CODESMITH_MEMORY=off` disable it\nexplicitly.",
       "anyOf": [
         {
           "$ref": "#/$defs/MemoryConfig"
@@ -910,6 +910,15 @@
           ],
           "format": "uint32",
           "minimum": 0
+        },
+        "max_run_record_bytes": {
+          "description": "Ceiling in bytes on the run records kept per automation (the summed\nsize of its run-record files). After a record is written past the\nceiling, the automation's oldest finished records are deleted until\nit fits. Defaults to [`AUTOMATION_DEFAULT_MAX_RUN_RECORD_BYTES`];\n`0` keeps every record.",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint64",
+          "minimum": 0
         }
       }
     },
@@ -1173,6 +1182,14 @@
           "format": "double"
         },
         "exponential_base": {
+          "type": [
+            "number",
+            "null"
+          ],
+          "format": "double"
+        },
+        "total_timeout": {
+          "description": "Wall-clock cap on one call's whole retry process (seconds). `0` or\nunset means no cap; a negative or NaN value is rejected at load.",
           "type": [
             "number",
             "null"
@@ -2112,7 +2129,7 @@
           "default": null
         },
         "api_key": {
-          "description": "API key for Tavily, Bocha, Metaso, Baidu, or Volcengine. Not required for Bing or DuckDuckGo.\nMetaso also falls back to `METASO_API_KEY` env var, then a built-in default.\nBaidu also falls back to `BAIDU_SEARCH_API_KEY` env var.\nVolcengine also falls back to `VOLCENGINE_API_KEY` / `VOLCENGINE_ARK_API_KEY` / `ARK_API_KEY` env vars.",
+          "description": "API key for Tavily, Bocha, Metaso, Baidu, or Volcengine. Not required for Bing or DuckDuckGo.\nMetaso also falls back to `METASO_API_KEY` env var (no built-in default key exists).\nBaidu also falls back to `BAIDU_SEARCH_API_KEY` env var.\nVolcengine also falls back to `VOLCENGINE_API_KEY` / `VOLCENGINE_ARK_API_KEY` / `ARK_API_KEY` env vars.",
           "type": [
             "string",
             "null"
@@ -3222,7 +3239,7 @@
           "default": null
         },
         "sandbox_backend": {
-          "description": "External sandbox backend: `\"none\"` or `\"opensandbox\"`.\nWhen set, exec_shell routes commands through the backend's HTTP API\ninstead of spawning a local process.",
+          "description": "External sandbox backend: `\"none\"`, `\"docker\"`, `\"gvisor\"`,\n`\"firecracker\"` (alias `\"kata-fc\"`), `\"gondolin\"` or `\"opensandbox\"`.\nWhen set, exec_shell routes commands through the backend's HTTP API\ninstead of spawning a local process.",
           "type": [
             "string",
             "null"
@@ -3438,7 +3455,7 @@
           "default": null
         },
         "search": {
-          "description": "Web search provider configuration. When absent, defaults to DuckDuckGo.\nSet `provider` to `bing`, `tavily`, or `bocha` to use those services\ninstead; Tavily and Bocha also require an `api_key`.",
+          "description": "Web search provider configuration. When absent, defaults to DuckDuckGo.\n`provider` is one of `bing`, `duckduckgo`, `tavily`, `bocha`, `metaso`,\n`baidu`, `volcengine`, `provider_native` (see `SearchConfig`); every\none but Bing and DuckDuckGo requires an `api_key`.",
           "anyOf": [
             {
               "$ref": "#/$defs/SearchConfig"
@@ -3462,7 +3479,7 @@
           "default": null
         },
         "memory": {
-          "description": "User-level memory file (#489). Default behaviour is **opt-in**:\nloading + injection happens only when `[memory] enabled = true` or\n`CODESMITH_MEMORY=on` is set.",
+          "description": "User-level memory file (#489). On by default: the cascade in\n`Config::memory_enabled` turns it off for bare/simple sessions and\nfor sessions without a persistent memory directory, and\n`[memory] enabled = false` / `CODESMITH_MEMORY=off` disable it\nexplicitly.",
           "anyOf": [
             {
               "$ref": "#/$defs/MemoryConfig"

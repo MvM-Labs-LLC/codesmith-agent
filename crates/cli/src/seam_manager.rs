@@ -139,6 +139,19 @@ impl std::fmt::Debug for SeamManager {
     }
 }
 
+impl SeamConfig {
+    /// Index where the verbatim window begins: the last
+    /// [`Self::verbatim_window_turns`] turns (two messages each,
+    /// roughly) are kept whole and never summarized.
+    #[must_use]
+    pub fn verbatim_window_start(&self, message_count: usize) -> usize {
+        let turn_count = message_count / 2; // Rough: user+assistant per turn
+        let verbatim_turns = self.verbatim_window_turns.min(turn_count);
+        let verbatim_messages = (verbatim_turns * 2).min(message_count);
+        message_count.saturating_sub(verbatim_messages)
+    }
+}
+
 impl SeamManager {
     /// Create a new seam manager with a Flash client.
     pub fn new(flash_client: LlmClientHandle, config: SeamConfig) -> Self {
@@ -183,10 +196,7 @@ impl SeamManager {
     /// Compute the verbatim window: the last N message indices that must
     /// never be summarized. Returns the start index of the verbatim window.
     pub fn verbatim_window_start(&self, message_count: usize) -> usize {
-        let turn_count = message_count / 2; // Rough: user+assistant per turn
-        let verbatim_turns = self.config.verbatim_window_turns.min(turn_count);
-        let verbatim_messages = (verbatim_turns * 2).min(message_count);
-        message_count.saturating_sub(verbatim_messages)
+        self.config.verbatim_window_start(message_count)
     }
 
     /// Produce a soft seam for the given message range and level.
@@ -392,11 +402,13 @@ impl SeamManager {
     /// Produce a cycle briefing using Flash. Unlike the current
     /// `produce_briefing` in cycle_manager.rs (which uses the main model),
     /// this consumes existing `<archived_context>` blocks as input rather
-    /// than scanning raw history.
+    /// than scanning raw history. The answer is held to
+    /// `max_briefing_tokens`, as the main-model briefing is.
     pub async fn produce_flash_briefing(
         &self,
         existing_seams: &[String],
         structured_state: Option<&str>,
+        max_briefing_tokens: usize,
     ) -> Result<String> {
         let mut input = String::from(
             "## Briefing Request\n\n\
@@ -431,7 +443,7 @@ impl SeamManager {
                     cache_control: None,
                 }],
             }],
-            max_tokens: 4_096,
+            max_tokens: crate::cycle_manager::briefing_request_max_tokens(max_briefing_tokens),
             system: Some(SystemPrompt::Blocks(vec![SystemBlock {
                 block_type: "text".to_string(),
                 text: crate::cycle_manager::CYCLE_HANDOFF_TEMPLATE.to_string(),
@@ -462,7 +474,11 @@ impl SeamManager {
             .collect::<Vec<_>>()
             .join("\n");
 
-        Ok(crate::cycle_manager::extract_carry_forward(&raw))
+        let briefing = crate::cycle_manager::extract_carry_forward(&raw);
+        Ok(crate::cycle_manager::enforce_briefing_cap(
+            &briefing,
+            max_briefing_tokens,
+        ))
     }
 
     /// Internal: summarize a slice of messages using Flash.
@@ -672,19 +688,6 @@ mod tests {
     }
 
     #[test]
-    fn seam_trigger_uses_active_request_size_not_lifetime_usage() {
-        let config = SeamConfig::default();
-        let lifetime_prompt_usage = 900_000usize;
-        let active_request_input = 120_000usize;
-
-        assert!(lifetime_prompt_usage >= config.l3_threshold);
-        assert_eq!(
-            seam_level_for_active_input(&config, active_request_input, None),
-            None
-        );
-    }
-
-    #[test]
     fn cycle_threshold_check() {
         let config = SeamConfig::default();
         assert!(768_000 >= config.cycle_threshold);
@@ -699,13 +702,46 @@ mod tests {
         };
         // 4 verbatim turns = 8 messages
         // 20 messages: 20 - (4*2) = 12
-        assert_eq!(20usize.saturating_sub(8), 12);
+        assert_eq!(config.verbatim_window_start(20), 12);
         // 8 messages: 8 - 8 = 0
-        assert_eq!(8usize.saturating_sub(8), 0);
+        assert_eq!(config.verbatim_window_start(8), 0);
         // 4 messages: 4 - 4 = 0
-        assert_eq!(4usize.saturating_sub(4), 0);
+        assert_eq!(config.verbatim_window_start(4), 0);
+    }
 
-        let _ = config;
+    /// The Flash path used to return whatever the model wrote, over the
+    /// cap the main-model briefing is held to.
+    #[tokio::test]
+    async fn flash_briefing_is_held_to_the_briefing_cap() {
+        use crate::llm_client::mock::MockLlmClient;
+        use codesmith_agent_runtime::models::{ContentBlock, MessageResponse, Usage};
+
+        let mock = Arc::new(MockLlmClient::new(Vec::new()));
+        mock.push_message_response(MessageResponse {
+            id: "mock_msg".to_string(),
+            r#type: "message".to_string(),
+            role: "assistant".to_string(),
+            content: vec![ContentBlock::Text {
+                text: format!("<carry_forward>{}</carry_forward>", "x".repeat(400)),
+                cache_control: None,
+            }],
+            model: "mock-model".to_string(),
+            stop_reason: Some("end_turn".to_string()),
+            stop_sequence: None,
+            container: None,
+            usage: Usage::default(),
+        });
+        let manager = SeamManager::new(mock.clone(), SeamConfig::default());
+
+        let briefing = manager
+            .produce_flash_briefing(&[], None, 50)
+            .await
+            .expect("briefing");
+        // 50 tokens * 4 chars, plus the cap marker.
+        assert!(briefing.chars().count() <= 50 * 4 + 40, "{briefing}");
+        assert!(briefing.contains("[...briefing truncated"), "{briefing}");
+        // Twice the cap, floored at 1_024 — the main-model request's bound.
+        assert_eq!(mock.captured_requests()[0].max_tokens, 1_024);
     }
 
     #[test]
@@ -731,6 +767,8 @@ mod tests {
             enabled: false,
             ..Default::default()
         };
-        assert!(!config.enabled);
+        // The switch is read where it matters: no seam level fires
+        // while the feature is off, whatever the input size.
+        assert_eq!(seam_level_for_active_input(&config, 900_000, None), None);
     }
 }

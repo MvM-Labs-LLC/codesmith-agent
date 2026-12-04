@@ -258,9 +258,11 @@ URL。传入 `--host 127.0.0.1` 可将移动页限制为仅环回访问。如果
   `width`/`height` 会回显到 user item 的 `metadata.attachments`，供客户端渲染），
   内联文本类型折叠进消息正文，其余二进制追加一行持久的“路径 + 大小 +
   媒体类型”引用行，模型可按需用 `read_file` 读取。限额：单文件 10MB、每条
-  消息 8 个附件、音频/视频拒绝——任一附件被拒则整个请求失败（绝不半发送）。
+  消息 8 个附件、每条消息附件合计 16 MiB（因此单个文件到不了整条消息的
+  预算）、音频/视频拒绝——任一附件被拒则整个请求失败（绝不半发送）。
   携带附件时 prompt 可为空（纯图片 turn 保留 `[image]` 占位文本）。请求体
-  上限 16MB（10MB 文件上限之上的 base64 膨胀）。
+  上限 24 MiB（16 MiB 预算的 base64 再加 JSON 与 prompt 的余量）；超过上限的
+  请求体只会得到一个裸 413，调用方应先自行检查预算。
 - `POST /v1/threads/{id}/turns/{turn_id}/steer` —— 请求体
   `{ "prompt": "…", "attachments": [...], "rpc_id": "…" }`（`attachments` 同
   `/turns`，走同一摄取——图片以原生 image block 随 steer 上 wire，文本/二进制

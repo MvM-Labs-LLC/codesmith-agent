@@ -281,7 +281,8 @@ pub fn open_url(url: &str) -> Result<()> {
 ///
 /// Wraps the future in `AssertUnwindSafe` + `catch_unwind`. On panic:
 /// 1. Logs the panic with the task name and caller location via `tracing::error!`.
-/// 2. Writes a crash dump to `~/.codesmith/crashes/<timestamp>-<name>.log`.
+/// 2. Writes a crash dump to `<CODESMITH_HOME>/crashes/<timestamp>-<name>.log`
+///    (`~/.codesmith/crashes/` unless that variable is set).
 ///
 /// The returned `JoinHandle` resolves to `()` — the panic is caught and
 /// handled internally so the parent process stays alive.
@@ -315,7 +316,7 @@ where
     })
 }
 
-/// Write a panic dump file to `~/.codesmith/crashes/`.
+/// Write a panic dump file to `<CODESMITH_HOME>/crashes/`.
 ///
 /// Creates the directory if needed and writes a timestamped log
 /// with the task name, caller location, and panic message.
@@ -360,7 +361,7 @@ fn write_panic_dump_to(
 /// CPU-bound or blocking-I/O task must run off the async runtime and its
 /// completion is *not* awaited — for example a post-turn disk snapshot or a
 /// file-tree build polled later via a shared data structure.  If the closure
-/// panics, a crash dump is written to `~/.codesmith/crashes/` and the panic
+/// panics, a crash dump is written to `<CODESMITH_HOME>/crashes/` and the panic
 /// is logged at ERROR level rather than being silently swallowed.
 #[track_caller]
 pub fn spawn_blocking_supervised<F>(name: &'static str, f: F) -> tokio::task::JoinHandle<()>
@@ -906,14 +907,30 @@ mod spawn_supervised_tests {
     use std::sync::Arc;
     use std::sync::atomic::{AtomicBool, Ordering};
 
+    /// The crash dump a panicking supervised task wrote: exactly one, under
+    /// the scoped `CODESMITH_HOME`'s `crashes/`, resolved the way production
+    /// resolves it (`codesmith_home()` reads that variable on every platform).
+    fn assert_single_crash_dump(task: &str) {
+        let home = codesmith_config::codesmith_home().expect("scoped CODESMITH_HOME");
+        let dumps: Vec<String> = std::fs::read_dir(home.join("crashes"))
+            .expect("the panic wrote a crash dump under the scoped home")
+            .flatten()
+            .map(|entry| std::fs::read_to_string(entry.path()).expect("read dump"))
+            .collect();
+        assert_eq!(dumps.len(), 1, "exactly one crash dump expected: {dumps:?}");
+        assert!(
+            dumps[0].contains(&format!("Task: {task}\n")),
+            "dump must name the task; got: {}",
+            dumps[0]
+        );
+    }
+
     /// A spawned task that panics does not propagate the panic to the
-    /// parent task — `spawn_supervised` catches it. Verified in isolation
-    /// from the on-disk crash-dump path so the test is portable across
-    /// macOS / Linux / Windows (where `dirs::home_dir()` reads
-    /// `USERPROFILE`, not `HOME`, so env-mutation tricks don't redirect
-    /// the dump on Windows).
+    /// parent task — `spawn_supervised` catches it and answers with a crash
+    /// dump under the scoped `CODESMITH_HOME`, never the user's real one.
     #[tokio::test]
     async fn panicking_task_does_not_propagate_to_parent() {
+        let _env = crate::test_support::HermeticEnv::new();
         let parent_alive = Arc::new(AtomicBool::new(false));
         let parent_alive_clone = parent_alive.clone();
 
@@ -935,10 +952,12 @@ mod spawn_supervised_tests {
             parent_alive.load(Ordering::SeqCst),
             "fixture task must have run before panicking"
         );
+        assert_single_crash_dump("panic-test-fixture");
     }
 
     #[tokio::test]
     async fn panicking_blocking_task_does_not_propagate_to_parent() {
+        let _env = crate::test_support::HermeticEnv::new();
         let parent_alive = Arc::new(AtomicBool::new(false));
         let parent_alive_clone = parent_alive.clone();
 
@@ -956,12 +975,12 @@ mod spawn_supervised_tests {
             parent_alive.load(Ordering::SeqCst),
             "fixture blocking task must have run before panicking"
         );
+        assert_single_crash_dump("blocking-panic-test-fixture");
     }
 
     /// `write_panic_dump_to` writes a properly-formatted crash log into
-    /// the supplied directory. Tested separately from `spawn_supervised`
-    /// because env-mutation redirection of `dirs::home_dir()` doesn't
-    /// work on Windows.
+    /// the supplied directory — the dump's format on its own, with no task
+    /// and no `CODESMITH_HOME` involved (the two tests above cover that path).
     #[test]
     fn write_panic_dump_writes_named_log() {
         let tmp = tempfile::tempdir().expect("tempdir");
@@ -1128,23 +1147,11 @@ mod project_mapping_tests {
     }
 
     #[test]
-    fn open_url_rejects_empty_url_gracefully() {
-        // An empty URL should fail with a clear error, not panic.
-        let result = super::open_url("");
-        match result {
-            Ok(()) => {} // some openers might accept empty string
-            Err(e) => {
-                let msg = e.to_string();
-                assert!(!msg.is_empty(), "error message must not be empty");
-            }
-        }
-    }
-
-    #[test]
     fn open_url_rejects_non_http_schemes_and_malformed_urls() {
         // A URL derived from untrusted content must never reach the system
         // opener unless it is a plain http(s) URL.
         for url in [
+            "",
             "file:///etc/passwd",
             "ssh://user@host",
             "javascript:alert(1)",

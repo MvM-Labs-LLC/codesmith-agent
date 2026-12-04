@@ -48,6 +48,7 @@ use crate::tools::spec::{ApprovalRequirement, ToolError, ToolResult};
 use crate::utils::spawn_supervised;
 use codesmith_session::zones::RebuildReason;
 
+use self::idle_wake::rebind_posture;
 use super::capacity::{
     CapacityController, CapacityDecision, CapacityObservationInput, CapacitySnapshot,
     GuardrailAction, ReplayOutcome, RiskBand, TargetedRefreshOutcome,
@@ -58,7 +59,7 @@ use super::capacity_memory::{
 };
 use super::coherence::{CoherenceSignal, CoherenceState, next_coherence_state};
 use super::events::{Event, TurnOutcomeStatus};
-use super::ops::Op;
+use super::ops::{Op, TurnPosture};
 use super::session::Session;
 use super::turn::{TurnContext, TurnToolCall, post_turn_snapshot, pre_turn_snapshot};
 
@@ -250,6 +251,13 @@ pub struct Engine {
     /// sentinels into the parent's transcript before deciding to end the turn.
     pub(crate) rx_subagent_completion: Arc<AsyncMutex<mpsc::UnboundedReceiver<SubAgentCompletion>>>,
     pub cancel_token: CancellationToken,
+    /// Cancelled when the op loop ends — it returns or its future is dropped.
+    /// Rides the engine-lifetime pollers (shell-job watcher, background-task
+    /// poller, team watcher) and the result verifier's detached replay: none
+    /// of them belongs to a turn, so none may hold a turn's token (the
+    /// turn token is swapped at every turn start, and the construction-time
+    /// one is never cancelled).
+    pub(crate) lifetime_cancel: CancellationToken,
     pub(crate) shared_cancel_token: Arc<StdMutex<CancellationToken>>,
     /// Latched reason for the current cancellation, mirrored to
     /// `EngineHandle::cancel_reason`. Read by the turn-boundary commit
@@ -273,10 +281,12 @@ pub struct Engine {
     /// silently re-dispatch with the full Agent surface.
     pub(crate) last_dispatched_mode: Option<AppMode>,
     /// Snapshot of the most recent real `Op::SendMessage` (round 10
-    /// TODO-69). An idle-wake turn reuses its parameters (mode, model,
-    /// approval posture, …) so a synthesized turn runs under exactly the
-    /// session's current settings; only the content is replaced with the
-    /// wake notice. `None` until the first user-driven turn.
+    /// TODO-69). A synthesized turn reuses its parameters (mode, approval
+    /// posture, tool lists, …) with the session's current model; only the
+    /// content is replaced with the wake notice. `None` until the first
+    /// user-driven turn. A host-side switch made without sending a turn
+    /// reaches it through `Op::ChangeMode`, which folds its
+    /// [`TurnPosture`] into the snapshot (see `engine::idle_wake`).
     pub(crate) last_send_op: Option<Op>,
     /// The next `Op::SendMessage` the op loop runs is engine-synthesized
     /// (idle wake / goal round). Set on the op-loop task immediately before
@@ -293,8 +303,10 @@ pub struct Engine {
     /// another turn (queued behind a synthesized one) is already running.
     /// Surfaced through `EngineHandle::turn_in_flight`.
     pub(crate) turn_in_flight: Arc<AtomicBool>,
-    /// Diagnostics collected during the current step's tool calls. Drained
-    /// and forwarded as a synthetic user message before the next API call.
+    /// Diagnostics collected by [`Engine::run_post_edit_lsp_hook`] (engine-
+    /// level tests only: a turn's live flush is the executor's `LspProbe`).
+    /// Drained by `flush_pending_lsp_diagnostics` into one synthetic user
+    /// message.
     pub pending_lsp_blocks: Vec<crate::lsp_diagnostics::DiagnosticBlock>,
     /// P3-8 result claim verifier: verdicts produced by the post-turn
     /// background check ("model claimed tests pass — re-run says exit 1").
@@ -597,6 +609,10 @@ impl Engine {
     /// scope.
     #[allow(clippy::too_many_lines)]
     async fn run_inner(mut self) {
+        // However the loop exits — a return or a dropped (aborted) future —
+        // the engine lifetime ends with it: the pollers and any detached
+        // replay observe the cancel.
+        let _lifetime = EngineLifetimeGuard(self.lifetime_cancel.clone());
         // Round 10 TODO-70 — bridge background shell-job completions onto
         // the same drain seam as sub-agent completions (see
         // `engine::shell_bridge`). Runs for every host; without shell jobs
@@ -604,14 +620,14 @@ impl Engine {
         crate::engine::shell_bridge::spawn_shell_job_watcher(
             std::sync::Arc::clone(&self.host),
             self.tx_subagent_completion.clone(),
-            self.cancel_token.clone(),
+            self.lifetime_cancel.clone(),
         );
         // Spawn background task poller — polls registry every 2s for status
         // changes and completion notifications.
         {
             let bg_registry = self.host.bg_registry();
             let tx_event = self.tx_event.clone();
-            let cancel_token = self.cancel_token.clone();
+            let cancel_token = self.lifetime_cancel.clone();
             spawn_supervised(
                 "bg-task-poller",
                 std::panic::Location::caller(),
@@ -643,7 +659,7 @@ impl Engine {
             && let Some(team_context) = self.config.team_context.clone()
         {
             let tx_op = self.tx_op.clone();
-            let cancel_token = self.cancel_token.clone();
+            let cancel_token = self.lifetime_cancel.clone();
             let host = self.host.clone();
             spawn_supervised(
                 "team-lifecycle-watcher",
@@ -892,11 +908,25 @@ impl Engine {
                         }
                     }
                 }
-                Op::ChangeMode { mode } => {
-                    let _ = self
-                        .tx_event
-                        .send(Event::status(format!("Mode changed to: {mode:?}")))
-                        .await;
+                Op::ChangeMode { posture } => {
+                    // A switch the host made between turns — a `/mode`, a
+                    // trust or approval toggle, a runtime-API `PATCH`. The
+                    // same bookkeeping a real turn does at
+                    // `handle_send_message`, plus the snapshot a synthesized
+                    // turn reuses (`engine::idle_wake`). Starts no turn: ops
+                    // are claimed here, between turns, so a turn that was
+                    // already running kept its own posture.
+                    rebind_posture(self.last_send_op.as_mut(), &posture);
+                    self.adopt_posture(&posture);
+                    tracing::debug!(
+                        target: "codesmith::engine",
+                        "host posture recorded between turns: mode={:?} allow_shell={} \
+                         trust_mode={} auto_approve={}",
+                        posture.mode,
+                        posture.allow_shell,
+                        posture.trust_mode,
+                        posture.auto_approve
+                    );
                 }
                 Op::SetModel { model } => {
                     self.session.auto_model = model.trim().eq_ignore_ascii_case("auto");
@@ -995,8 +1025,8 @@ impl Engine {
                     } else {
                         None
                     };
-                    self.session.rebuild_working_set();
-                    self.rehydrate_latest_canonical_state();
+                    self.session.rebuild_working_set().await;
+                    self.rehydrate_latest_canonical_state_offloaded().await;
                     self.emit_session_updated().await;
                     let _ = self
                         .tx_event
@@ -1459,6 +1489,28 @@ impl Engine {
         msg
     }
 
+    /// Make `posture` the posture the next turn is assembled under. Every
+    /// real `Op::SendMessage` runs this at `handle_send_message`; between
+    /// turns the op loop runs it for `Op::ChangeMode` alone, so
+    /// `Op::EditLastTurn` — which reads these fields, not the snapshot —
+    /// and a synthesized turn find the host's switch here instead of
+    /// waiting for the next user message.
+    fn adopt_posture(&mut self, posture: &TurnPosture) {
+        self.last_dispatched_mode = Some(posture.mode);
+        self.config.allowed_tools.clone_from(&posture.allowed_tools);
+        self.config.blocked_tools.clone_from(&posture.blocked_tools);
+        self.session.allow_shell = posture.allow_shell;
+        self.config.allow_shell = posture.allow_shell;
+        self.session.trust_mode = posture.trust_mode;
+        self.config.trust_mode = posture.trust_mode;
+        self.session.auto_approve = posture.auto_approve;
+        self.session.approval_mode = if posture.auto_approve {
+            crate::mode::ApprovalMode::Auto
+        } else {
+            posture.approval_mode
+        };
+    }
+
     /// Handle a send message operation
     #[allow(clippy::too_many_arguments)]
     async fn handle_send_message(
@@ -1485,7 +1537,6 @@ impl Engine {
         let synthesized = std::mem::take(&mut self.synthesizing);
         // Reset cancel token for fresh turn (in case previous was cancelled)
         self.reset_cancel_token();
-        self.last_dispatched_mode = Some(mode);
         // Round 10 TODO-69 — a turn is executing from here until the final
         // `TurnComplete` (cleared just before it is sent). Frontends use this
         // to keep pumping when their own turn queues behind a synthesized
@@ -1584,11 +1635,21 @@ impl Engine {
             content,
         )
         .await;
-        self.session
-            .working_set
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .observe_user_message(&content, &self.session.workspace);
+        {
+            // The probe stats every path-like token of the message: keep it
+            // off the op loop (it stalls on slow mounts).
+            let working_set = std::sync::Arc::clone(&self.session.working_set);
+            let workspace = self.session.workspace.clone();
+            let observed = content.clone();
+            tokio::task::spawn_blocking(move || {
+                working_set
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .observe_user_message(&observed, &workspace);
+            })
+            .await
+            .expect("the working-set probe does not panic");
+        }
         let _force_update_plan_first = should_force_update_plan_first(mode, &content);
 
         // Three-zone contract (#2264 Phase 2): stage this turn's composition
@@ -1657,24 +1718,21 @@ impl Engine {
                 false,
             );
         }
-        self.config.allowed_tools = allowed_tools;
-        self.config.blocked_tools = blocked_tools;
+        self.adopt_posture(&TurnPosture {
+            mode,
+            allow_shell,
+            trust_mode,
+            auto_approve,
+            approval_mode,
+            allowed_tools,
+            blocked_tools,
+        });
         self.session.reasoning_effort = reasoning_effort;
         self.session.reasoning_effort_auto = reasoning_effort_auto;
         self.session.auto_model = auto_model;
-        self.session.allow_shell = allow_shell;
-        self.config.allow_shell = allow_shell;
-        self.session.trust_mode = trust_mode;
-        self.config.trust_mode = trust_mode;
         self.config.translation_enabled = translation_enabled;
         self.config.show_thinking = show_thinking;
         self.config.is_simple = is_simple;
-        self.session.auto_approve = auto_approve;
-        self.session.approval_mode = if auto_approve {
-            crate::mode::ApprovalMode::Auto
-        } else {
-            approval_mode
-        };
 
         // Update system prompt to match current mode and include persisted compaction context.
         self.refresh_system_prompt_offloaded(mode).await;
@@ -1855,6 +1913,9 @@ impl Engine {
             reinject: Some(reinject_probe),
             deliverables: self.deliverables_probe.clone(),
             open_tickets_note: self.config.open_tickets_note.clone(),
+            // The main turn persists delivered steers with its transcript;
+            // only the child journal needs the announcement.
+            steer_delivered: None,
             context: Some(executor_composition::TurnContextSources {
                 compaction: self.config.compaction.clone(),
                 workspace: self.session.workspace.clone(),
@@ -2172,6 +2233,7 @@ impl Engine {
                             snapshot.as_ref(),
                             &decision.reason,
                             true,
+                            built.harvest.take_pending_replan_before_tokens(),
                         )
                         .await;
                 }
@@ -2334,9 +2396,10 @@ impl Engine {
                 // The replay must pass the same gates the turn's own
                 // dispatch would: a dedicated callback bridge (hooks +
                 // UI events bracket the re-run — `verify_claim` emits
-                // on_tool_start/on_tool_end through it) and the session
-                // cancel token, so a detached re-run dies with the
-                // session instead of outliving Esc.
+                // on_tool_start/on_tool_end through it) and the cancel
+                // token of the turn that produced the claim (an Esc on it
+                // stops the replay); the engine-lifetime token stops it at
+                // shutdown. An Esc on a LATER turn does not reach it.
                 let hook_host = plan.tool_registry().and_then(|r| r.hook_host());
                 let replay_callback: Arc<dyn Callback> = Arc::new(
                     CallbackBridge::new(
@@ -2349,19 +2412,24 @@ impl Engine {
                     .with_extension_runner_if_some(self.extension_runner.clone()),
                 );
                 let cancel_token = self.cancel_token.clone();
+                let lifetime_cancel = self.lifetime_cancel.clone();
                 let extension_runner = self.extension_runner.clone();
                 spawn_supervised(
                     "result-verifier",
                     std::panic::Location::caller(),
                     async move {
-                        let block = result_verifier::verify_claim(
-                            dispatcher,
-                            Some(replay_callback),
-                            cancel_token,
-                            claim,
-                            command,
-                        )
-                        .await;
+                        // Dropping the replay future kills the process it
+                        // re-ran (the foreground wait's drop guard).
+                        let block = tokio::select! {
+                            block = result_verifier::verify_claim(
+                                dispatcher,
+                                Some(replay_callback),
+                                cancel_token,
+                                claim,
+                                command,
+                            ) => block,
+                            () = lifetime_cancel.cancelled() => return,
+                        };
                         pending
                             .lock()
                             .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -3190,7 +3258,14 @@ impl Engine {
         if let Some(pool) = self.mcp_pool.as_ref() {
             return Ok(Arc::clone(pool));
         }
-        let mut pool = McpPool::from_config_path(&self.session.mcp_config_path)
+        // The load reads and stats the config file: keep it off the op
+        // loop (it stalls on slow mounts).
+        let config_path = self.session.mcp_config_path.clone();
+        let mut pool = tokio::task::spawn_blocking(move || McpPool::from_config_path(&config_path))
+            .await
+            .map_err(|join| {
+                ToolError::execution_failed(format!("MCP config load task failed: {join}"))
+            })?
             .map_err(|e| ToolError::execution_failed(format!("Failed to load MCP config: {e}")))?;
         if let Some(decider) = self.config.network_policy.as_ref() {
             pool = pool.with_network_policy(decider.clone());
@@ -3534,7 +3609,8 @@ impl Engine {
     /// Produce the model-curated `<carry_forward>` briefing for a cycle
     /// handoff. Prefers the Flash seam manager (#159) for cost and speed; falls
     /// back to the main model (legacy [`produce_briefing`]) when the seam
-    /// manager isn't available or its call fails.
+    /// manager isn't available, holds no seam (nothing of the conversation
+    /// would reach the briefing), or its call fails.
     async fn produce_cycle_briefing(
         &self,
         client: &LlmClientHandle,
@@ -3543,38 +3619,46 @@ impl Engine {
     ) -> Result<String> {
         if let Some(seam_mgr) = self.host.seam() {
             let seams = seam_mgr.collect_seam_texts(&self.session.messages).await;
-            let state_text = {
-                // Snapshot the working set out of the lock —
-                // `capture_structured_state` is async and a `std::sync::Mutex`
-                // guard isn't `Send`, so it can't cross the `.await`. The clone
-                // is a correct point-in-time snapshot (this is the cycle-restart
-                // path, rare).
-                let ws_snapshot = self
-                    .session
-                    .working_set
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .clone();
-                self.host
-                    .capture_structured_state(StructuredStateRequest {
-                        mode_label: mode.label(),
-                        workspace: self.config.workspace.clone(),
-                        // Session cwd, not the process launch directory —
-                        // the briefing text is model-visible state.
-                        cwd: Some(self.session.cwd.clone()),
-                        working_set: &ws_snapshot,
-                        todos: &self.config.todos,
-                        plan_state: &self.config.plan_state,
-                    })
+            // The Flash path briefs from the archived seams plus the
+            // structured state. With no seam there is nothing of the
+            // conversation in it — and the only seam producer
+            // (`layered_context_checkpoint`) has no caller — so the
+            // legacy main-model briefing, which reads the transcript,
+            // stays the path.
+            if !seams.is_empty() {
+                let state_text = {
+                    // Snapshot the working set out of the lock —
+                    // `capture_structured_state` is async and a `std::sync::Mutex`
+                    // guard isn't `Send`, so it can't cross the `.await`. The clone
+                    // is a correct point-in-time snapshot (this is the cycle-restart
+                    // path, rare).
+                    let ws_snapshot = self
+                        .session
+                        .working_set
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .clone();
+                    self.host
+                        .capture_structured_state(StructuredStateRequest {
+                            mode_label: mode.label(),
+                            workspace: self.config.workspace.clone(),
+                            // Session cwd, not the process launch directory —
+                            // the briefing text is model-visible state.
+                            cwd: Some(self.session.cwd.clone()),
+                            working_set: &ws_snapshot,
+                            todos: &self.config.todos,
+                            plan_state: &self.config.plan_state,
+                        })
+                        .await
+                };
+                match seam_mgr
+                    .produce_flash_briefing(&seams, state_text.as_deref(), max_briefing_tokens)
                     .await
-            };
-            match seam_mgr
-                .produce_flash_briefing(&seams, state_text.as_deref())
-                .await
-            {
-                Ok(text) => return Ok(text),
-                Err(err) => {
-                    tracing::warn!("Flash briefing failed, falling back to main model: {err}");
+                {
+                    Ok(text) => return Ok(text),
+                    Err(err) => {
+                        tracing::warn!("Flash briefing failed, falling back to main model: {err}");
+                    }
                 }
             }
         }
@@ -3716,72 +3800,90 @@ impl Engine {
     /// use [`Self::refresh_system_prompt_offloaded`].
     pub fn refresh_system_prompt(&mut self, mode: AppMode) {
         let inputs = self.gather_prompt_fs_inputs_blocking();
-        self.apply_system_prompt_refresh(mode, inputs);
+        let build = self.prompt_build_inputs(inputs);
+        let (base, gate_block) = build_base_prompt(mode, self.session.approval_mode, build);
+        self.apply_system_prompt_refresh(gate_block, base);
     }
 
-    /// Async variant of [`Self::refresh_system_prompt`] whose I/O gather
-    /// runs on the blocking pool.
+    /// Async variant of [`Self::refresh_system_prompt`] whose I/O — the
+    /// input gather and the bundle build alike — runs on the blocking pool.
     pub async fn refresh_system_prompt_offloaded(&mut self, mode: AppMode) {
         let inputs = self.gather_prompt_fs_inputs().await;
-        self.apply_system_prompt_refresh(mode, inputs);
+        // The bundle build does its own filesystem work (the project
+        // context pack walk, the tier lookup, `instructions`, handoff and
+        // appended prompt files): it used to run inline on the engine's
+        // task after only the three inputs above were offloaded.
+        let build = self.prompt_build_inputs(inputs);
+        let approval_mode = self.session.approval_mode;
+        let (base, gate_block) = match tokio::task::spawn_blocking(move || {
+            build_base_prompt(mode, approval_mode, build)
+        })
+        .await
+        {
+            Ok(built) => built,
+            // Inline, a panic in the build unwound the caller: same here.
+            Err(err) => match err.try_into_panic() {
+                Ok(panic) => std::panic::resume_unwind(panic),
+                Err(err) => unreachable!("a blocking task fails only by panicking: {err}"),
+            },
+        };
+        self.apply_system_prompt_refresh(gate_block, base);
     }
 
-    fn apply_system_prompt_refresh(&mut self, mode: AppMode, inputs: PromptFsInputs) {
+    /// Everything the bundle build reads, owned: the build can run on the
+    /// blocking pool.
+    fn prompt_build_inputs(&self, inputs: PromptFsInputs) -> PromptBuildInputs {
         let PromptFsInputs {
             user_memory_block,
             knowledge_prompt_block,
             skills_block,
             slop_gate_block: gate_block,
         } = inputs;
-        let prompt_goal_objective = goal_objective_for_prompt(
-            self.config.goal_objective.as_deref(),
-            &self.config.goal_state,
-        );
-        let runtime_context = prompts::PromptSessionContext {
-            user_memory_block: user_memory_block.as_deref(),
-            knowledge_prompt_block: knowledge_prompt_block.as_deref(),
-            goal_objective: prompt_goal_objective.as_deref(),
+        PromptBuildInputs {
+            user_memory_block,
+            knowledge_prompt_block,
+            skills_block,
+            gate_block,
+            goal_objective: goal_objective_for_prompt(
+                self.config.goal_objective.as_deref(),
+                &self.config.goal_state,
+            ),
+            workspace: self.config.workspace.clone(),
+            skills_dir: self.config.skills_dir.clone(),
+            instructions: self.config.instructions.clone(),
+            override_system_prompt: self.config.override_system_prompt.clone(),
+            custom_system_prompt: self.config.custom_system_prompt.clone(),
+            coordinator_system_prompt: self.config.coordinator_system_prompt.clone(),
+            agent_system_prompt: self.config.agent_system_prompt.clone(),
+            append_system_prompts: self.config.append_system_prompts.clone(),
+            cache_breaker: self.config.cache_breaker.clone(),
             project_context_pack_enabled: self.config.project_context_pack_enabled,
-            locale_tag: &self.config.locale_tag,
+            locale_tag: self.config.locale_tag.clone(),
             translation_enabled: self.config.translation_enabled,
-            model_id: &self.config.model,
+            model: self.config.model.clone(),
             show_thinking: self.config.show_thinking,
             is_simple: self.config.is_simple,
             personality: self.config.personality,
-            skills_block,
         }
-        .runtime();
-        let base = prompts::effective_prompt_bundle_for_mode_with_runtime_context_and_approval(
-            mode,
-            &self.config.workspace,
-            None,
-            Some(&self.config.skills_dir),
-            Some(&self.config.instructions),
-            prompts::PromptRuntimeContext {
-                override_system_prompt: self.config.override_system_prompt.as_deref(),
-                custom_system_prompt: self.config.custom_system_prompt.as_deref(),
-                coordinator_system_prompt: self.config.coordinator_system_prompt.as_deref(),
-                agent_system_prompt: self.config.agent_system_prompt.as_deref(),
-                append_system_prompts: &self.config.append_system_prompts,
-                cache_breaker: self.config.cache_breaker.as_deref(),
-                ..runtime_context
-            },
-            self.session.approval_mode,
-        )
-        .render_system_prompt();
-        let mut stable_prompt =
-            merge_system_prompts(Some(&base), self.session.compaction_summary_prompt.clone());
+    }
 
+    fn apply_system_prompt_refresh(&mut self, gate_block: Option<String>, base: SystemPrompt) {
         // SlopLedger completion-gate: inject unresolved slop entries into the
         // system prompt so the agent can autonomously review them before
         // claiming the task is done (#2127). The block itself was gathered
-        // with the other fs inputs.
+        // with the other fs inputs. Appended to the BASE prompt, before the
+        // compaction summary is merged: the merge turns a `Text` prompt into
+        // `Blocks`, and a gate appended after it was dropped at the first
+        // compaction — for the rest of the session.
+        let mut base = base;
         if let Some(ref block) = gate_block
-            && let Some(SystemPrompt::Text(prompt_text)) = &mut stable_prompt
+            && let SystemPrompt::Text(prompt_text) = &mut base
         {
             prompt_text.push_str("\n\n");
             prompt_text.push_str(block);
         }
+        let stable_prompt =
+            merge_system_prompts(Some(&base), self.session.compaction_summary_prompt.clone());
 
         let stable_hash = system_prompt_hash(stable_prompt.as_ref());
         if self.session.system_prompt_override {
@@ -3893,7 +3995,8 @@ impl Engine {
         if let Some(todo_summary) = todo_summary {
             candidates.push(
                 crate::compaction::attachment_reinject::compaction_reinject_message(format!(
-                    "Active todos resumed after context compaction:\n\n{todo_summary}"
+                    "{}\n\n{todo_summary}",
+                    crate::compaction::attachment_reinject::TODO_REINJECT_PREFIX
                 )),
             );
         }
@@ -4060,6 +4163,7 @@ impl Engine {
             pending_round: None,
             turn_in_flight: Arc::new(AtomicBool::new(false)),
             cancel_token,
+            lifetime_cancel: CancellationToken::new(),
             shared_cancel_token,
             cancel_reason,
             journal_failure_reported: false,
@@ -4152,6 +4256,109 @@ struct PromptFsInputs {
     slop_gate_block: Option<String>,
 }
 
+/// Everything the base-prompt build reads, owned, so the build can run on
+/// the blocking pool.
+struct PromptBuildInputs {
+    user_memory_block: Option<String>,
+    knowledge_prompt_block: Option<String>,
+    skills_block: Option<String>,
+    gate_block: Option<String>,
+    goal_objective: Option<String>,
+    workspace: PathBuf,
+    skills_dir: PathBuf,
+    instructions: Vec<prompts::InstructionSource>,
+    override_system_prompt: Option<String>,
+    custom_system_prompt: Option<String>,
+    coordinator_system_prompt: Option<String>,
+    agent_system_prompt: Option<String>,
+    append_system_prompts: Vec<prompts::PromptAppendSource>,
+    cache_breaker: Option<String>,
+    project_context_pack_enabled: bool,
+    locale_tag: String,
+    translation_enabled: bool,
+    model: String,
+    show_thinking: bool,
+    is_simple: bool,
+    personality: prompts::Personality,
+}
+
+/// Build the base system prompt, before the slop gate and the compaction
+/// summary are merged, and hand back the gate block it carried. Reads
+/// workspace files: inline for embeds, on the blocking pool for the engine
+/// loop.
+fn build_base_prompt(
+    mode: AppMode,
+    approval_mode: crate::mode::ApprovalMode,
+    build: PromptBuildInputs,
+) -> (SystemPrompt, Option<String>) {
+    let PromptBuildInputs {
+        user_memory_block,
+        knowledge_prompt_block,
+        skills_block,
+        gate_block,
+        goal_objective,
+        workspace,
+        skills_dir,
+        instructions,
+        override_system_prompt,
+        custom_system_prompt,
+        coordinator_system_prompt,
+        agent_system_prompt,
+        append_system_prompts,
+        cache_breaker,
+        project_context_pack_enabled,
+        locale_tag,
+        translation_enabled,
+        model,
+        show_thinking,
+        is_simple,
+        personality,
+    } = build;
+    let runtime_context = prompts::PromptSessionContext {
+        user_memory_block: user_memory_block.as_deref(),
+        knowledge_prompt_block: knowledge_prompt_block.as_deref(),
+        goal_objective: goal_objective.as_deref(),
+        project_context_pack_enabled,
+        locale_tag: &locale_tag,
+        translation_enabled,
+        model_id: &model,
+        show_thinking,
+        is_simple,
+        personality,
+        skills_block,
+    }
+    .runtime();
+    let base = prompts::effective_prompt_bundle_for_mode_with_runtime_context_and_approval(
+        mode,
+        &workspace,
+        None,
+        Some(&skills_dir),
+        Some(&instructions),
+        prompts::PromptRuntimeContext {
+            override_system_prompt: override_system_prompt.as_deref(),
+            custom_system_prompt: custom_system_prompt.as_deref(),
+            coordinator_system_prompt: coordinator_system_prompt.as_deref(),
+            agent_system_prompt: agent_system_prompt.as_deref(),
+            append_system_prompts: &append_system_prompts,
+            cache_breaker: cache_breaker.as_deref(),
+            ..runtime_context
+        },
+        approval_mode,
+    )
+    .render_system_prompt();
+    (base, gate_block)
+}
+
+/// Cancels the engine-lifetime token when dropped — however `run_inner`
+/// exits (see [`Engine::lifetime_cancel`]).
+struct EngineLifetimeGuard(CancellationToken);
+
+impl Drop for EngineLifetimeGuard {
+    fn drop(&mut self) {
+        self.0.cancel();
+    }
+}
+
 pub fn system_prompt_hash(prompt: Option<&SystemPrompt>) -> u64 {
     let mut hasher = DefaultHasher::new();
     match prompt {
@@ -4217,6 +4424,10 @@ pub fn goal_objective_for_prompt(
 
 mod approval;
 mod capacity_flow;
+// Re-exported for one consumer: the cli's engine tests, which drive the
+// error-escalation checkpoint the executor loop runs. The probe is an
+// executor-internal type, not part of this crate's public contract.
+pub use self::capacity_flow::CapacityGateProbe;
 mod context;
 pub use context::compact_tool_result_for_context;
 pub use context::{

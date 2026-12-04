@@ -27,14 +27,17 @@ use std::sync::Mutex;
 
 static LOG_MUTEX: Mutex<()> = Mutex::new(());
 
-/// Mask credential-shaped runs (`API_KEY=…`, `--token …`, `Bearer …`) before
-/// a command line reaches the dispatcher log. Over-masking is the safe
-/// direction; a false negative persists for the file's lifetime.
+/// Mask credential-shaped runs (`API_KEY=…`, `GITHUB_TOKEN=…`, `--token …`,
+/// `Bearer …`) before a command line reaches the dispatcher log. The keyword
+/// is a `_`/`-`-separated segment of the name (a `\b` before it never
+/// matched `OPENAI_API_KEY=`), and the value may follow after `=`/`:` or a
+/// space. Over-masking is the safe direction; a false negative persists for
+/// the file's lifetime.
 fn redact_command_credentials(command: &str) -> String {
     static RE: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
     let re = RE.get_or_init(|| {
         regex::Regex::new(
-            r#"(?i)\b(?:api[\s_-]?keys?|access[\s_-]?tokens?|refresh[\s_-]?tokens?|client[\s_-]?secrets?|auth|tokens?|secrets?|passwords?|passwd|pwd)["']?\s*[=:]\s*\S+|\bbearer\s+\S+"#,
+            r#"(?i)\b(?:[a-z0-9_-]*[_-])?(?:api[\s_-]?keys?|access[\s_-]?keys?|tokens?|secrets?|passwords?|passwd|pwd|auth)(?:[_-][a-z0-9_-]*)?["']?\s*(?:[=:]\s*|\s)\S+|\bbearer\s+\S+"#,
         )
         .expect("credential redaction regex compiles")
     });
@@ -264,16 +267,6 @@ impl ShellDispatcher {
         (program, args)
     }
 
-    /// Build a `Command` from separate program + args (bypasses the shell).
-    /// Used when the caller already has a resolved executable and argument
-    /// vector — e.g. `ExecEnv` from the sandbox.
-    #[cfg(test)]
-    pub fn build_direct(&self, program: &str, args: &[String]) -> Command {
-        let mut cmd = Command::new(program);
-        cmd.args(args);
-        cmd
-    }
-
     // -- Detection --------------------------------------------------------
 
     fn detect_shell() -> ShellKind {
@@ -312,8 +305,11 @@ impl ShellDispatcher {
 
         #[cfg(not(windows))]
         {
-            // 1. $SHELL environment variable (Unix)
-            if let Ok(shell) = std::env::var("SHELL") {
+            // 1. $SHELL environment variable (Unix). A blank value counts
+            // as unset: it would otherwise become the program name itself.
+            if let Ok(shell) = std::env::var("SHELL")
+                && !shell.trim().is_empty()
+            {
                 let lower = shell.to_lowercase();
                 if lower.contains("bash") {
                     return ShellKind::Bash;
@@ -429,9 +425,52 @@ mod tests {
     }
 
     #[test]
-    fn detect_returns_some_shell() {
-        let dispatcher = global_dispatcher();
-        let _kind = dispatcher.kind();
+    fn detected_kind_has_a_binary_and_a_command_flag() {
+        // The detected kind must be able to spawn: a non-empty program and
+        // a non-empty command flag. The variant follows $SHELL, so it is
+        // not pinned — the old test discarded the kind it asked for.
+        let kind = global_dispatcher().kind();
+        assert!(!kind.binary().is_empty(), "detected {kind:?}");
+        assert!(!kind.command_flag().is_empty(), "detected {kind:?}");
+    }
+
+    /// A blank `$SHELL` counts as unset: it used to become the program
+    /// name itself, and every shell spawn failed on the empty name.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_blank_shell_variable_falls_back_to_the_default_shell() {
+        let _env = crate::test_support::lock_test_env();
+        let previous = std::env::var_os("SHELL");
+        let set = |value: Option<&str>| unsafe {
+            // SAFETY: under the crate's test env lock; restored below.
+            match value {
+                Some(value) => std::env::set_var("SHELL", value),
+                None => std::env::remove_var("SHELL"),
+            }
+        };
+
+        let kinds = ["", "   "].map(|blank| {
+            set(Some(blank));
+            ShellDispatcher::detect_shell()
+        });
+        // SAFETY: under the crate's test env lock.
+        unsafe {
+            match previous.as_deref() {
+                Some(value) => std::env::set_var("SHELL", value),
+                None => std::env::remove_var("SHELL"),
+            }
+        }
+
+        for kind in kinds {
+            assert!(
+                !matches!(&kind, ShellKind::Custom { binary, .. } if binary.trim().is_empty()),
+                "a blank $SHELL became the program name: {kind:?}"
+            );
+            assert!(
+                !kind.binary().is_empty(),
+                "the detected kind must be able to spawn: {kind:?}"
+            );
+        }
     }
 
     #[test]
@@ -451,6 +490,15 @@ mod tests {
             redact_command_credentials("cargo build --release"),
             "cargo build --release"
         );
+        // Prefixed names and a space-separated flag: a `\b` before the
+        // keyword never matched `OPENAI_API_KEY=`, and `--token abc` had no
+        // `=`/`:` at all.
+        let exports = redact_command_credentials(
+            "export OPENAI_API_KEY=sk-abc123 GITHUB_TOKEN=ghp_abc123; curl --token abc123 https://x",
+        );
+        for secret in ["sk-abc123", "ghp_abc123", "abc123"] {
+            assert!(!exports.contains(secret), "{secret} survived: {exports}");
+        }
     }
 
     #[test]
@@ -485,18 +533,6 @@ mod tests {
         let args: Vec<&str> = cmd.get_args().map(|a| a.to_str().unwrap()).collect();
         assert!(args.contains(&"-c"));
         assert!(args.contains(&"echo hello"));
-    }
-
-    #[cfg(test)]
-    #[test]
-    fn build_direct_preserves_args() {
-        let dispatcher = ShellDispatcher {
-            kind: ShellKind::Cmd,
-        };
-        let args = vec!["-m".to_string(), "commit message".to_string()];
-        let cmd = dispatcher.build_direct("git", &args);
-        let cmd_args: Vec<&str> = cmd.get_args().map(|a| a.to_str().unwrap()).collect();
-        assert_eq!(cmd_args, vec!["-m", "commit message"]);
     }
 
     #[cfg(test)]
@@ -547,17 +583,6 @@ mod tests {
         assert!(args[2].contains("msg with spaces"));
     }
 
-    #[cfg(test)]
-    #[test]
-    fn build_direct_handles_empty_args() {
-        let dispatcher = ShellDispatcher {
-            kind: ShellKind::Sh,
-        };
-        let cmd = dispatcher.build_direct("echo", &[]);
-        let args: Vec<&str> = cmd.get_args().map(|a| a.to_str().unwrap()).collect();
-        assert!(args.is_empty());
-    }
-
     #[cfg(windows)]
     #[test]
     fn find_exe_finds_cmd_on_path() {
@@ -573,11 +598,14 @@ mod tests {
 
     #[cfg(windows)]
     #[test]
-    fn find_exe_falls_back_to_known_dirs() {
-        // Verify the known-dirs fallback path actually exists on this system.
+    fn find_exe_locates_powershell() {
+        // PATH first: a default Windows install has System32's PowerShell
+        // on the machine PATH, so this run never reaches the known-dirs
+        // fallback. That fallback is not pinned: reaching it needs a PATH
+        // without the binary, mutated only under a lock every PATH-mutating
+        // test in this crate shares.
         let ps_path = r"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe";
         if std::path::Path::new(ps_path).is_file() {
-            // The fallback directory exists — find_exe should locate it.
             assert!(ShellDispatcher::find_exe("powershell.exe"));
         } else {
             eprintln!("Skipping: {ps_path} not present on this system");

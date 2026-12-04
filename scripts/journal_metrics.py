@@ -23,8 +23,9 @@ journal; sub-agent transcripts are replay-level records and are not read
 here; compaction and utility LLM calls are absent; sessions carry no
 ground-truth success flag, so `clean_session_rate` measures "no observed
 failure pattern", not success. The workspace filter applies to snapshot
-metadata — journal-only sessions (no snapshot) match only when
-`--workspace` is omitted or the id is given explicitly via `--session`.
+metadata — journal-only sessions (no snapshot) match only when the filter is
+disabled (`--workspace ""`) or the id is given explicitly via `--session`;
+it is active by default (`--workspace` defaults to the working directory).
 """
 
 from __future__ import annotations
@@ -85,10 +86,13 @@ def load_pair(snapshot: Path, journal: Path) -> dict:
     the snapshot is a cache stamped with the journal size it covers, so a
     journal that has grown past the stamp (a crash between journal append
     and snapshot write) is folded for the transcript — the snapshot then
-    contributes only its metadata."""
+    contributes only its metadata. A snapshot that carries no stamp was
+    written by a build without journals and stays authoritative, as in
+    `recover_from_journal`: a downgrade-then-upgrade never rolls a session
+    back to the journal's older transcript."""
     session = load_snapshot(snapshot)
     stamped = session.pop("journal_bytes", None)
-    if stamped is None or journal.stat().st_size > stamped:
+    if stamped is not None and journal.stat().st_size > stamped:
         folded = fold_journal(journal)
         folded["id"] = session["id"]
         folded["metadata"] = session["metadata"]
@@ -97,33 +101,45 @@ def load_pair(snapshot: Path, journal: Path) -> dict:
 
 
 def fold_journal(path: Path) -> dict:
-    """Fold a journal into a transcript; unknown kinds fail loud."""
+    """Fold a journal into a transcript; unknown kinds fail loud.
+
+    A torn tail is read the way `read_journal` (crates/session/src/journal.rs)
+    reads it: the bytes decode lossily (a crash mid-write can cut the last
+    line inside a multi-byte character) and a final line that does not parse
+    is dropped when the file does not end in a newline. Any other unreadable
+    line still fails loud."""
     transcript: list[dict] = []
     session_id, requests, failed_rounds = path.stem, 0, 0
-    with open(path, encoding="utf-8") as fh:
-        for lineno, line in enumerate(fh, 1):
-            line = line.strip()
-            if not line:
+    torn_tail_allowed = not path.read_bytes().endswith(b"\n")
+    with open(path, encoding="utf-8", errors="replace") as fh:
+        lines = [(lineno, line) for lineno, line in enumerate(fh, 1) if line.strip()]
+    for index, (lineno, raw) in enumerate(lines):
+        line = raw.strip()
+        try:
+            rec = json.loads(line)
+        except json.JSONDecodeError as exc:
+            if torn_tail_allowed and index + 1 == len(lines):
+                print(
+                    f"journal_metrics: {path}:{lineno}: dropping a torn final journal line ({exc})",
+                    file=sys.stderr,
+                )
                 continue
-            try:
-                rec = json.loads(line)
-            except json.JSONDecodeError as exc:
-                raise ValueError(f"{path}:{lineno}: malformed JSON ({exc})") from exc
-            kind = rec.get("kind")
-            if kind == "header":
-                session_id = rec.get("session_id", session_id)
-            elif kind == "append":
-                transcript.extend(rec.get("messages", []))
-            elif kind == "rebuild":
-                transcript = rec.get("messages", [])
-            elif kind == "resume":
-                pass  # transcript already equals the journal's fold
-            elif kind == "request":
-                requests += 1
-            elif kind == "attempt":
-                failed_rounds += 1
-            else:
-                raise ValueError(f"{path}:{lineno}: unknown journal kind {kind!r}")
+            raise ValueError(f"{path}:{lineno}: malformed JSON ({exc})") from exc
+        kind = rec.get("kind")
+        if kind == "header":
+            session_id = rec.get("session_id", session_id)
+        elif kind == "append":
+            transcript.extend(rec.get("messages", []))
+        elif kind == "rebuild":
+            transcript = rec.get("messages", [])
+        elif kind == "resume":
+            pass  # transcript already equals the journal's fold
+        elif kind == "request":
+            requests += 1
+        elif kind == "attempt":
+            failed_rounds += 1
+        else:
+            raise ValueError(f"{path}:{lineno}: unknown journal kind {kind!r}")
     return {
         "id": session_id,
         "messages": transcript,
@@ -243,7 +259,6 @@ def json_meta_field(path: Path, field: str) -> str:
 
 def analyze(session: dict) -> dict:
     calls: list[str] = []  # tool names in call order
-    call_ids: list[str] = []
     results: list[tuple[str, bool]] = []  # (tool name, is_error) in result order
     id_to_name: dict[str, str] = {}
     assistant_text = 0
@@ -255,7 +270,6 @@ def analyze(session: dict) -> dict:
             btype = block.get("type")
             if role == "assistant" and btype == "tool_use":
                 calls.append(block.get("name", "?"))
-                call_ids.append(block.get("id", ""))
                 id_to_name[block.get("id", "")] = block.get("name", "?")
             elif btype == "tool_result":
                 results.append(
@@ -320,7 +334,6 @@ def metric(num: int, den: int) -> dict:
 
 def aggregate(rows: list[dict]) -> dict:
     tool_sessions = [r for r in rows if r["tool_calls"]]
-    with_text = [r for r in rows if r["assistant_text_messages"]]
     return {
         "loop_rate": metric(
             sum(1 for r in tool_sessions if "loop" in r["fired"]), len(tool_sessions)

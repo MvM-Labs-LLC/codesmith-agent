@@ -5,7 +5,8 @@
 //! so both in-crate unit tests and cross-crate integration tests can
 //! mock at the `LlmClient` trait boundary.
 //!
-//! This client implements the [`LlmClient`](super::LlmClient) trait by replaying a
+//! This client implements the
+//! [`LlmClient`](codesmith_agent::llm_client::LlmClient) trait by replaying a
 //! pre-loaded queue of canned responses (one per turn). It captures every
 //! request the runtime sends so tests can assert on the outgoing payload —
 //! e.g. confirming that prior `reasoning_content` is replayed in DeepSeek V4
@@ -20,9 +21,12 @@
 //!
 //! # Example
 //!
+//! Illustrative only — the request and the stream draining are elided — so
+//! the block is neither compiled nor run:
+//!
 //! ```ignore
-//! use crate::llm_client::mock::{MockLlmClient, canned};
-//! use crate::llm_client::LlmClient;
+//! use codesmith_agent::llm_client::LlmClient;
+//! use codesmith_agent_runtime::test_support::mock_llm::{MockLlmClient, canned};
 //!
 //! // One canned turn that emits "hello world" as two text deltas, then
 //! // finishes with stop_reason = "end_turn".
@@ -131,14 +135,6 @@ impl MockLlmClient {
     pub fn with_model(mut self, model: impl Into<String>) -> Self {
         self.model = model.into();
         self
-    }
-
-    /// Push a canned turn onto the back of the queue.
-    pub fn push_turn(&self, turn: CannedTurn) {
-        self.canned
-            .lock()
-            .expect("MockLlmClient.canned mutex poisoned")
-            .push_back(FauxStep::Canned(turn));
     }
 
     /// Push a factory step onto the back of the queue.

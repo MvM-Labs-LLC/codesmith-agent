@@ -390,7 +390,12 @@ impl SkillRegistry {
                                 i += 1;
                                 continue;
                             }
-                            let line_indent = raw_line.len() - raw_line.trim_start().len();
+                            // Counted in characters, like the strip below: a
+                            // byte offset taken on one line does not
+                            // necessarily fall on a boundary of another (a
+                            // full-width space is three bytes).
+                            let line_indent =
+                                raw_line.chars().take_while(|ch| ch.is_whitespace()).count();
                             if line_indent > base_indent {
                                 // Track content indent from the first non-empty
                                 // line so we strip only that one level of
@@ -414,9 +419,15 @@ impl SkillRegistry {
                                 if raw.is_empty() {
                                     ""
                                 } else {
-                                    let indent = raw.len() - raw.trim_start().len();
+                                    let indent =
+                                        raw.chars().take_while(|ch| ch.is_whitespace()).count();
                                     let strip = std::cmp::min(indent, content_indent);
-                                    &raw[strip..]
+                                    let cut = raw
+                                        .char_indices()
+                                        .map(|(index, _)| index)
+                                        .nth(strip)
+                                        .unwrap_or(raw.len());
+                                    &raw[cut..]
                                 }
                             })
                             .collect();
@@ -608,7 +619,10 @@ impl SkillRegistry {
     }
 }
 
-fn strip_yaml_quotes(value: &str) -> &str {
+/// One matching pair of `'` / `"` around a frontmatter value, if present.
+/// Shared with the installer, so a skill installs under the name discovery
+/// reports.
+pub(super) fn strip_yaml_quotes(value: &str) -> &str {
     let trimmed = value.trim();
     if ((trimmed.starts_with('"') && trimmed.ends_with('"'))
         || (trimmed.starts_with('\'') && trimmed.ends_with('\'')))
@@ -814,9 +828,6 @@ fn segment_matches(pattern: &str, text: &str) -> bool {
     pi == p.len()
 }
 
-/// Render a compact model-visible skills block.
-///
-/// The full `SKILL.md` body is intentionally not included here. This mirrors
 /// Resolve the active skills directory given a workspace, mirroring the
 /// hierarchy `App::new` walks: `<workspace>/.agents/skills` →
 /// `<workspace>/skills` → [`agents_global_skills_dir`] (`~/.agents/skills`,
@@ -895,7 +906,10 @@ pub fn skills_directories(workspace: &Path) -> Vec<PathBuf> {
 /// deterministic without process-env locking; moving the `.codesmith`
 /// push out to the public entry instead was rejected because the
 /// `#[cfg(test)]` discovery helper would then have to re-derive it.
-fn skills_directories_with_home(
+/// Unfiltered — no filesystem access here — so the rule in
+/// [`skills_directories`] against the `/tmp` fallback is observable on
+/// any host; [`skills_directories_with_home`] applies the existence filter.
+fn skills_directory_candidates(
     workspace: &Path,
     home_dir: Option<&Path>,
     codesmith_home_dir: Option<&Path>,
@@ -915,7 +929,20 @@ fn skills_directories_with_home(
     if let Some(codesmith_home) = codesmith_home_dir {
         candidates.push(codesmith_home.join("skills"));
     }
-    existing_skill_dirs(candidates)
+    candidates
+}
+
+/// [`skills_directory_candidates`] reduced to the directories that exist.
+fn skills_directories_with_home(
+    workspace: &Path,
+    home_dir: Option<&Path>,
+    codesmith_home_dir: Option<&Path>,
+) -> Vec<PathBuf> {
+    existing_skill_dirs(skills_directory_candidates(
+        workspace,
+        home_dir,
+        codesmith_home_dir,
+    ))
 }
 
 fn existing_skill_dirs(candidates: impl IntoIterator<Item = PathBuf>) -> Vec<PathBuf> {
@@ -1294,12 +1321,20 @@ mod tests {
         // The candidate set feeds the system-prompt catalogue: with no home
         // directory at all (neither third-party nor CodeSmith root),
         // /tmp/codesmith/skills must NOT appear — any local user could
-        // plant a SKILL.md (and a .trusted marker) there.
+        // plant a SKILL.md (and a .trusted marker) there. Asserted before
+        // the existence filter: the filtered list is empty on every host
+        // without that directory, so it cannot see a fallback that is
+        // re-added.
         let workspace = std::path::Path::new("/nonexistent-workspace-for-test");
-        let dirs = super::skills_directories_with_home(workspace, None, None);
+        let candidates = super::skills_directory_candidates(workspace, None, None);
+        assert_eq!(
+            candidates.len(),
+            6,
+            "the workspace set only when no home resolves: {candidates:?}"
+        );
         assert!(
-            !dirs.iter().any(|d| d.starts_with("/tmp")),
-            "/tmp must never feed discovery, got {dirs:?}"
+            candidates.iter().all(|dir| dir.starts_with(workspace)),
+            "no host-rooted fallback: {candidates:?}"
         );
     }
 
@@ -2072,8 +2107,15 @@ mod tests {
         let link_path = skills_root.join("agent-browser");
 
         if let Err(err) = create_dir_symlink(&source_root.join("agent-browser"), &link_path) {
-            eprintln!("skipping symlink discovery assertion: {err}");
+            // Only Windows gates directory symlinks behind a privilege
+            // (SeCreateSymbolicLinkPrivilege); elsewhere a failure is real
+            // and must not pass as a skip.
+            #[cfg(not(unix))]
+            eprintln!("skipping symlink discovery assertion (symlink privilege not held): {err}");
+            #[cfg(not(unix))]
             return;
+            #[cfg(unix)]
+            panic!("symlink creation failed: {err}");
         }
 
         let registry = super::SkillRegistry::discover(&skills_root);
@@ -2094,8 +2136,14 @@ mod tests {
         std::fs::create_dir_all(&loop_parent).unwrap();
 
         if let Err(err) = create_dir_symlink(&root, &loop_parent.join("loop")) {
-            eprintln!("skipping symlink cycle assertion: {err}");
+            // A link that cannot be created is a real failure on unix;
+            // only Windows may skip.
+            #[cfg(not(unix))]
+            eprintln!("skipping symlink cycle assertion (symlink privilege not held): {err}");
+            #[cfg(not(unix))]
             return;
+            #[cfg(unix)]
+            panic!("symlink creation failed: {err}");
         }
 
         let registry = super::SkillRegistry::discover(&root);
@@ -2552,5 +2600,18 @@ mod tests {
             skill.description,
             "See also:   the config file   the env var"
         );
+    }
+
+    /// Lines of one block may be indented with whitespace of different byte
+    /// widths (an ASCII space, then a full-width one): stripping by bytes cut
+    /// inside the character and panicked on every catalogue render.
+    #[test]
+    fn parse_skill_block_scalar_with_mixed_width_indentation() {
+        let skill = super::SkillRegistry::parse_skill(
+            std::path::Path::new(""),
+            "---\nname: s\ndescription: >\n  line one\n\u{3000}line two\n---\nbody",
+        )
+        .expect("mixed-width indentation must parse");
+        assert_eq!(skill.description, "line one line two");
     }
 }

@@ -850,7 +850,10 @@ impl WorkingSet {
         entries.sort_by(|a, b| {
             let sb = score_entry(b, self.turn);
             let sa = score_entry(a, self.turn);
-            sb.cmp(&sa).then_with(|| a.path.cmp(&b.path))
+            b.exists
+                .cmp(&a.exists)
+                .then_with(|| sb.cmp(&sa))
+                .then_with(|| a.path.cmp(&b.path))
         });
         entries
     }
@@ -863,7 +866,16 @@ impl WorkingSet {
     /// `sorted_entries`; only the prompt-facing surface is stabilised here.
     fn sorted_for_prompt(&self) -> Vec<&WorkingSetEntry> {
         let mut entries: Vec<&WorkingSetEntry> = self.entries.values().collect();
-        entries.sort_by(|a, b| b.touches.cmp(&a.touches).then_with(|| a.path.cmp(&b.path)));
+        // Paths that exist rank first: prose `word/word` tokens (`and/or`,
+        // `login/logout`, a diff header's `a/src/lib.rs`) become candidates
+        // that do not exist on disk and used to tie with real paths, sorting
+        // ahead of them by name and taking their prompt slots.
+        entries.sort_by(|a, b| {
+            b.exists
+                .cmp(&a.exists)
+                .then_with(|| b.touches.cmp(&a.touches))
+                .then_with(|| a.path.cmp(&b.path))
+        });
         entries
     }
 }
@@ -1365,6 +1377,28 @@ mod tests {
         assert!(block.contains("Cargo.toml"));
         assert!(block.contains("src"));
         assert!(block.contains("src/lib.rs"));
+    }
+
+    /// Prose `word/word` tokens (`and/or`, `login/logout`) become candidates
+    /// that do not exist on disk. They used to tie with real paths and sort
+    /// ahead of them by name, taking their prompt slots.
+    #[test]
+    fn summary_block_ranks_paths_that_exist_ahead_of_nonexistent_candidates() {
+        let tmp = TempDir::new().expect("tempdir");
+        let src = tmp.path().join("src");
+        fs::create_dir_all(&src).expect("mkdir");
+        fs::write(src.join("lib.rs"), "pub fn x() {}").expect("write");
+
+        let mut ws = WorkingSet::default();
+        ws.config.max_prompt_entries = 1;
+        ws.observe_user_message("fix login/logout and/or src/lib.rs", tmp.path());
+        let block = ws.summary_block(tmp.path()).expect("block");
+
+        assert!(block.contains("- src/lib.rs (file)"), "{block}");
+        assert!(!block.contains("and/or"), "{block}");
+        assert!(!block.contains("login/logout"), "{block}");
+        assert_eq!(ws.top_paths(3)[0], "src/lib.rs");
+        assert_eq!(ws.prompt_paths()[0], "src/lib.rs");
     }
 
     /// #280 regression: `summary_block` must produce byte-identical output
@@ -1917,35 +1951,30 @@ mod tests {
     }
 
     /// Regression for #1921 — `completions("/", N)` must return without
-    /// invoking `local_reference_paths`, even on a workspace large enough
-    /// to expose the original 4096-path walk. We can't assert "doesn't
-    /// touch the disk", but we can assert the call completes promptly and
-    /// stays within the requested limit.
+    /// invoking `local_reference_paths`, which scans up to
+    /// `LOCAL_REFERENCE_SCAN_LIMIT` paths on the UI thread. The walk is the
+    /// only source of hidden entries outside the AI-tool dot-dirs (the main
+    /// walk is `hidden(true)`), so one hidden file makes a run observable in
+    /// the result — 40 flat files and a 2 s bound could not tell a held gate
+    /// from a removed one.
     #[test]
     fn completions_for_bare_slash_does_not_trigger_local_reference_walk() {
         let tmp = TempDir::new().unwrap();
         let root = tmp.path();
-        // Lay out enough files that a runaway walk would be visibly slow,
-        // but the bounded path returns near-instantly. Depth-1 entries are
-        // enough; we don't need to stress the filesystem.
-        for i in 0..40 {
-            std::fs::write(root.join(format!("file_{i}.txt")), "x").unwrap();
-        }
+        std::fs::create_dir_all(root.join(".generated")).unwrap();
+        std::fs::write(root.join(".generated/x.md"), "x").unwrap();
         let ws = Workspace::with_cwd(root.to_path_buf(), None);
 
-        let start = std::time::Instant::now();
+        // Held gate: no walk, and the main walk skips hidden entries. A run
+        // lists `.generated/x.md` (hidden filter and gitignore off), where
+        // `/` is a substring hit.
         let entries = ws.completions("/", 64);
-        let elapsed = start.elapsed();
-
-        // Behavioral assertions:
-        // 1. The call returns within a generous bound. Real freezes on
-        //    WSL2 were tens of seconds; a 2s budget is comfortable for a
-        //    40-file tmp dir on any CI host.
         assert!(
-            elapsed < std::time::Duration::from_secs(2),
-            "completions(\"/\") took too long: {elapsed:?} (likely re-introduced #1921)"
+            entries.is_empty(),
+            "a bare `/` must not surface hidden entries (re-introduced #1921): {entries:?}"
         );
-        // 2. Results stay within the requested cap.
-        assert!(entries.len() <= 64);
+        // Control: the same entry is surfaced once the needle is actionable
+        // (a leading dot passes the gate), so only the walk could produce it.
+        assert_eq!(ws.completions(".generated/x.md", 64), [".generated/x.md"]);
     }
 }

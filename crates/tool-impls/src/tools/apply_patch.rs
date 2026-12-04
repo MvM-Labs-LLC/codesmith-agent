@@ -252,8 +252,18 @@ impl ToolSpec for ApplyPatchTool {
         let preflight = preflight_apply_patch_plan(&input)?;
 
         if let Some(changes_value) = input.get("changes") {
-            let (mut pending, stats) = build_pending_writes_from_changes(changes_value, context)?;
-            let gate_notes = gate_pending_writes(&mut pending, context)?;
+            // Reading each target and running the parse gate (a rustfmt
+            // subprocess, a syn parse) is blocking work: like the write
+            // below, it runs on the blocking pool.
+            let changes = changes_value.clone();
+            let (mut pending, stats) = offload_patch_work(context, move |context| {
+                build_pending_writes_from_changes(&changes, context)
+            })
+            .await?;
+            let (pending, gate_notes) = offload_patch_work(context, move |context| {
+                gate_pending_writes(&mut pending, context).map(|notes| (pending, notes))
+            })
+            .await?;
             apply_pending_writes(&pending).await?;
             // Resolve absolute paths for LSP diagnostics query.
             let abs_paths: Vec<PathBuf> = pending.iter().map(|p| p.path.clone()).collect();
@@ -299,10 +309,15 @@ impl ToolSpec for ApplyPatchTool {
             ApplyPatchPreflightKind::FilePatches(file_patches) => file_patches,
         };
 
-        let (mut pending, mut stats) =
-            build_pending_writes_from_patches(file_patches, context, fuzz)?;
+        let (mut pending, mut stats) = offload_patch_work(context, move |context| {
+            build_pending_writes_from_patches(file_patches, context, fuzz)
+        })
+        .await?;
         stats.header_path_mismatch = preflight.summary.header_path_mismatch.clone();
-        let gate_notes = gate_pending_writes(&mut pending, context)?;
+        let (pending, gate_notes) = offload_patch_work(context, move |context| {
+            gate_pending_writes(&mut pending, context).map(|notes| (pending, notes))
+        })
+        .await?;
         apply_pending_writes(&pending).await?;
         // Resolve absolute paths for LSP diagnostics query.
         let abs_paths: Vec<PathBuf> = pending
@@ -622,6 +637,12 @@ where
     // Parse hunk lines
     let mut hunk_lines = Vec::new();
     let expected_lines = old_count.max(new_count) + old_count.min(new_count);
+    // What the header still owes. A section boundary counts as one only
+    // once the budget is spent: before that, `--- ` is a removed line that
+    // starts at column 0 with `-- ` (a top-level comment in SQL, Lua,
+    // Haskell, Elm). Taking it for the next file's header dropped it and
+    // every hunk line after it — and the hunk was still reported applied.
+    let (mut old_seen, mut new_seen) = (0usize, 0usize);
 
     for _ in 0..expected_lines * 2 {
         // Allow for more lines than expected
@@ -633,23 +654,29 @@ where
             // the next file's hunks to this section in a concatenated
             // `diff -u` without `diff --git` separators.
             Some(line)
-                if line.starts_with("diff ")
+                if (line.starts_with("diff ")
                     || line.starts_with("--- ")
-                    || line.starts_with("+++ ") =>
+                    || line.starts_with("+++ "))
+                    && old_seen >= old_count
+                    && new_seen >= new_count =>
             {
                 break;
             }
             Some(line) if line.starts_with('-') => {
                 hunk_lines.push(HunkLine::Remove(line[1..].to_string()));
+                old_seen += 1;
                 lines.next();
             }
             Some(line) if line.starts_with('+') => {
                 hunk_lines.push(HunkLine::Add(line[1..].to_string()));
+                new_seen += 1;
                 lines.next();
             }
             Some(line) if line.starts_with(' ') || line.is_empty() => {
                 let content = if line.is_empty() { "" } else { &line[1..] };
                 hunk_lines.push(HunkLine::Context(content.to_string()));
+                old_seen += 1;
+                new_seen += 1;
                 lines.next();
             }
             Some(line) if !line.starts_with('\\') => {
@@ -928,21 +955,22 @@ fn build_pending_writes_from_patches(
 
         let base_content = original.clone().unwrap_or_default();
         // `str::lines()` drops the final `\n` and strips `\r`, so the
-        // rebuild below restores the file's own terminator style and its
+        // rebuild below restores the file's own terminators and its
         // trailing newline: bytes the hunks never touched must not change
         // (spurious "No newline at end of file" diffs, CRLF files silently
         // normalized to LF).
-        let eol = if base_content.contains("\r\n") {
-            "\r\n"
-        } else {
-            "\n"
-        };
         let had_trailing_newline = base_content.ends_with('\n');
         let mut lines: Vec<String> = if base_content.is_empty() {
             Vec::new()
         } else {
             base_content.lines().map(String::from).collect()
         };
+        // Each line's own terminator; the terminator added lines take is
+        // the file's majority. One CRLF line in an otherwise LF file used
+        // to turn the whole file CRLF.
+        let terminators = line_terminators(&base_content, lines.len());
+        let eol = majority_terminator(terminators.as_deref());
+        let base_lines = lines.clone();
 
         let apply_stats =
             apply_hunks_to_lines(&mut lines, &file_patch.hunks, fuzz, &file_patch.path)?;
@@ -971,10 +999,22 @@ fn build_pending_writes_from_patches(
                 original,
             });
         } else {
-            let mut new_content = lines.join(eol);
-            if had_trailing_newline && !new_content.is_empty() {
-                new_content.push_str(eol);
-            }
+            let new_content = match &terminators {
+                Some(terminators) => join_with_own_terminators(
+                    &lines,
+                    &base_lines,
+                    terminators,
+                    eol,
+                    had_trailing_newline,
+                ),
+                None => {
+                    let mut joined = lines.join(eol);
+                    if had_trailing_newline && !joined.is_empty() {
+                        joined.push_str(eol);
+                    }
+                    joined
+                }
+            };
             pending.push(PendingWrite {
                 path: resolved,
                 content: Some(new_content),
@@ -986,7 +1026,112 @@ fn build_pending_writes_from_patches(
     Ok((pending, stats))
 }
 
-/// P0-1 parse gate for the whole pending batch: every write is checked
+/// Each line's own terminator, in order: `"\r\n"`, `"\n"`, or `""` for a
+/// final line without one. `None` when the content does not split into
+/// exactly `line_count` pieces on `'\n'` (a lone `'\r'` terminator): there
+/// `str::lines()` and the split disagree, and the caller falls back to one
+/// terminator style.
+fn line_terminators(content: &str, line_count: usize) -> Option<Vec<&'static str>> {
+    if content.is_empty() {
+        return Some(Vec::new());
+    }
+    let pieces: Vec<&str> = content.split('\n').collect();
+    let trailing = content.ends_with('\n');
+    let body = if trailing {
+        &pieces[..pieces.len() - 1]
+    } else {
+        &pieces[..]
+    };
+    if body.len() != line_count {
+        return None;
+    }
+    Some(
+        body.iter()
+            .enumerate()
+            .map(|(index, piece)| {
+                if !trailing && index + 1 == body.len() {
+                    ""
+                } else if piece.ends_with('\r') {
+                    "\r\n"
+                } else {
+                    "\n"
+                }
+            })
+            .collect(),
+    )
+}
+
+/// The terminator added lines take: the file's majority (`"\n"` when even
+/// or unknown).
+fn majority_terminator(terminators: Option<&[&'static str]>) -> &'static str {
+    let Some(terminators) = terminators else {
+        return "\n";
+    };
+    let crlf = terminators.iter().filter(|term| **term == "\r\n").count();
+    let lf = terminators.iter().filter(|term| **term == "\n").count();
+    if crlf > lf { "\r\n" } else { "\n" }
+}
+
+/// Rebuild the file with each surviving line keeping the terminator it had.
+/// `originals` and `terminators` describe the pre-patch file; a line the
+/// patch added takes `default_eol`. The two lists are walked in order: an
+/// equal line pairs up, and a different one is matched against the next
+/// original line that equals it (the lines in between were replaced).
+fn join_with_own_terminators(
+    lines: &[String],
+    originals: &[String],
+    terminators: &[&str],
+    default_eol: &str,
+    had_trailing_newline: bool,
+) -> String {
+    let mut out = String::new();
+    let mut next_original = 0usize;
+    for (index, line) in lines.iter().enumerate() {
+        let paired = if originals.get(next_original) == Some(line) {
+            Some(next_original)
+        } else {
+            (next_original..originals.len()).find(|&at| {
+                originals[at] == *line
+                    && lines
+                        .get(index + 1)
+                        .is_none_or(|following| originals.get(at + 1) == Some(following))
+            })
+        };
+        let term = match paired {
+            // A last line that had no terminator keeps none — unless the
+            // patch added lines after it.
+            Some(at) => {
+                next_original = at + 1;
+                if terminators[at].is_empty() && index + 1 < lines.len() {
+                    default_eol
+                } else {
+                    terminators[at]
+                }
+            }
+            None => default_eol,
+        };
+        out.push_str(line);
+        out.push_str(term);
+    }
+    if !lines.is_empty() && had_trailing_newline && !out.ends_with('\n') {
+        out.push_str(default_eol);
+    }
+    out
+}
+
+/// Run one blocking step of the patch preparation on the blocking pool.
+async fn offload_patch_work<T, F>(context: &ToolContext, call: F) -> Result<T, ToolError>
+where
+    F: FnOnce(&ToolContext) -> Result<T, ToolError> + Send + 'static,
+    T: Send + 'static,
+{
+    let context = context.clone();
+    tokio::task::spawn_blocking(move || call(&context))
+        .await
+        .map_err(|err| ToolError::execution_failed(format!("apply-patch task failed: {err}")))?
+}
+
+/// Each line's own terminator, in order:
 /// before any file is touched, so a rejected patch leaves the workspace
 /// unmodified. Rust files that were rustfmt-clean are re-normalized in
 /// place (`entry.content` is replaced with the formatted output). Returns
@@ -1229,7 +1374,12 @@ fn apply_hunk(
 
     // Try to find the location with fuzzy matching
     // Apply cumulative offset from previous hunks
-    let base_idx = if hunk.old_start > 0 {
+    // A zero-length old range names the line AFTER which the new lines go
+    // (`@@ -2,0 +3 @@` inserts after line 2): it is anchored on that line,
+    // not on the one before it.
+    let base_idx = if hunk.old_count == 0 {
+        hunk.old_start
+    } else if hunk.old_start > 0 {
         hunk.old_start - 1
     } else {
         0
@@ -2200,6 +2350,93 @@ diff --git a/b.txt b/b.txt
         assert_eq!(
             fs::read_to_string(tmp.path().join("crlf.txt")).expect("read"),
             "a\r\nB\r\nc\r\n"
+        );
+    }
+
+    /// A removed line that starts at column 0 with `-- ` reads as the next
+    /// file's `--- ` header. The hunk parser used to stop there, silently
+    /// dropping it and every hunk line after it.
+    #[test]
+    fn removed_column_zero_dash_dash_comment_is_a_hunk_line() {
+        let patch = "--- a/query.sql\n+++ b/query.sql\n@@ -1,3 +1,3 @@\n select 1;\n--- old comment\n+-- new comment\n select 2;\n";
+        let files = parse_unified_diff_files(patch, false).expect("parse");
+        let lines = &files[0].hunks[0].lines;
+        assert!(
+            lines
+                .iter()
+                .any(|line| matches!(line, HunkLine::Remove(text) if text == "-- old comment")),
+            "{lines:?}"
+        );
+        assert!(
+            lines
+                .iter()
+                .any(|line| matches!(line, HunkLine::Add(text) if text == "-- new comment")),
+            "{lines:?}"
+        );
+    }
+
+    /// Through the tool: the comment line is replaced, not skipped with the
+    /// hunk still reported as applied.
+    #[tokio::test]
+    async fn patch_replaces_a_column_zero_dash_dash_comment() {
+        let tmp = tempdir().expect("tempdir");
+        let ctx = ToolContext::new(tmp.path().to_path_buf());
+        fs::write(
+            tmp.path().join("q.sql"),
+            "select 1;\n-- old comment\nselect 2;\n",
+        )
+        .expect("write");
+        let patch = "@@ -1,3 +1,3 @@\n select 1;\n--- old comment\n+-- new comment\n select 2;\n";
+        ApplyPatchTool
+            .execute(json!({"path": "q.sql", "patch": patch}), &ctx)
+            .await
+            .expect("patch");
+        assert_eq!(
+            fs::read_to_string(tmp.path().join("q.sql")).expect("read"),
+            "select 1;\n-- new comment\nselect 2;\n"
+        );
+    }
+
+    /// A context-less insertion hunk (what `diff -U0` emits) names the old
+    /// line after which the new lines go. It used to land one line early.
+    #[tokio::test]
+    async fn pure_insertion_hunk_lands_after_the_named_line() {
+        for (header, expected) in [
+            ("@@ -0,0 +1 @@", "X\na\nb\nc\n"),
+            ("@@ -2,0 +3 @@", "a\nb\nX\nc\n"),
+            ("@@ -3,0 +4 @@", "a\nb\nc\nX\n"),
+        ] {
+            let tmp = tempdir().expect("tempdir");
+            let ctx = ToolContext::new(tmp.path().to_path_buf());
+            fs::write(tmp.path().join("f.txt"), "a\nb\nc\n").expect("write");
+            let patch = format!("{header}\n+X\n");
+            ApplyPatchTool
+                .execute(json!({"path": "f.txt", "patch": patch}), &ctx)
+                .await
+                .expect("patch");
+            assert_eq!(
+                fs::read_to_string(tmp.path().join("f.txt")).expect("read"),
+                expected,
+                "{header}"
+            );
+        }
+    }
+
+    /// A file with both CRLF and LF lines keeps each line's own terminator.
+    /// One CRLF line used to turn the whole file CRLF.
+    #[tokio::test]
+    async fn mixed_line_endings_keep_each_lines_own_terminator() {
+        let tmp = tempdir().expect("tempdir");
+        let ctx = ToolContext::new(tmp.path().to_path_buf());
+        fs::write(tmp.path().join("mixed.txt"), "a\r\nb\nc\n").expect("write");
+        let patch = "@@ -1,3 +1,4 @@\n a\n b\n-c\n+C\n+added\n";
+        ApplyPatchTool
+            .execute(json!({"path": "mixed.txt", "patch": patch}), &ctx)
+            .await
+            .expect("patch");
+        assert_eq!(
+            fs::read_to_string(tmp.path().join("mixed.txt")).expect("read"),
+            "a\r\nb\nC\nadded\n"
         );
     }
 }

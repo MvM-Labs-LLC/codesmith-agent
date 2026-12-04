@@ -29,8 +29,8 @@
 //!
 //! The *active* preset is chosen by `--preset <name>` on the CLI, else the
 //! `preset` key in `config.toml` (the legacy `mode` key still works as a
-//! deprecated alias), else `middle`, else the last preset selected in the
-//! interactive REPL (persisted in `settings.toml`).
+//! deprecated alias), else the last preset selected in the interactive REPL
+//! (persisted in `settings.toml`), else `middle`.
 
 use std::collections::BTreeMap;
 use std::path::Path;
@@ -542,20 +542,38 @@ impl PresetCatalog {
                     // rather than ignore — the values are still applied,
                     // but never silently.
                     if matches!(source, PresetSource::Project) {
-                        if definition.approval_policy.is_some() || definition.sandbox_mode.is_some()
-                        {
+                        // `app_mode` is the strongest dial of all — it can
+                        // pick YOLO — so it and `sandbox_enabled` are named too.
+                        let dials: Vec<&str> = [
+                            ("approval_policy", definition.approval_policy.is_some()),
+                            ("sandbox_mode", definition.sandbox_mode.is_some()),
+                            ("app_mode", definition.app_mode.is_some()),
+                            ("sandbox_enabled", definition.sandbox_enabled.is_some()),
+                        ]
+                        .into_iter()
+                        .filter_map(|(dial, set)| set.then_some(dial))
+                        .collect();
+                        if !dials.is_empty() {
                             self.warnings.push(format!(
-                                "project preset '{name}' sets approval_policy/sandbox_mode; \
-                                 workspace presets are untrusted — verify before relying on them"
+                                "project preset '{name}' sets {}; \
+                                 workspace presets are untrusted — verify before relying on them",
+                                dials.join("/")
                             ));
                         }
-                        if self.presets.get(&name).is_some_and(|existing| {
-                            matches!(existing.source, PresetSource::BuiltIn)
-                        }) {
-                            self.warnings.push(format!(
-                                "project preset '{name}' shadows the built-in tier of the \
-                                 same name from the opened workspace"
-                            ));
+                        match self.presets.get(&name) {
+                            Some(existing) if matches!(existing.source, PresetSource::BuiltIn) => {
+                                self.warnings.push(format!(
+                                    "project preset '{name}' shadows the built-in tier of the \
+                                     same name from the opened workspace"
+                                ));
+                            }
+                            Some(existing) if matches!(existing.source, PresetSource::User) => {
+                                self.warnings.push(format!(
+                                    "project preset '{name}' shadows the user preset of the \
+                                     same name from the opened workspace"
+                                ));
+                            }
+                            _ => {}
                         }
                     }
                     self.presets.insert(
@@ -810,50 +828,39 @@ mod tests {
             .include
             .clone()
             .unwrap();
-        // Cross-check against the default active native tool names so the
-        // built-in stays valid when the registry evolves.
+        // Cross-check against the engine's default active native tool
+        // names, read from their one definition, so the built-in stays
+        // valid when the registry evolves.
         let known = codesmith_agent_runtime_tool_names();
+        assert!(!known.is_empty(), "no default active tool names were read");
         for name in &include {
             assert!(
-                known.contains(&name.as_str()),
+                known.contains(name),
                 "simple preset includes unknown tool '{name}'"
             );
         }
     }
 
-    /// Mirror of the engine's default-active tool list for the cross-check
-    /// above. Kept local to the test so the config crate does not depend on
-    /// agent-runtime.
-    fn codesmith_agent_runtime_tool_names() -> Vec<&'static str> {
-        vec![
-            "agent_open",
-            "apply_patch",
-            "checklist_write",
-            "edit_file",
-            "exec_interact",
-            "exec_shell",
-            "exec_shell_interact",
-            "exec_shell_wait",
-            "exec_wait",
-            "fetch_url",
-            "file_search",
-            "find_references",
-            "git_diff",
-            "git_status",
-            "grep_files",
-            "list_dir",
-            "read_file",
-            "run_tests",
-            "symbol_search",
-            "task_create",
-            "task_list",
-            "task_read",
-            "task_shell_start",
-            "task_shell_wait",
-            "update_plan",
-            "web_search",
-            "write_file",
-        ]
+    /// The engine's default-active tool names, read from their one
+    /// definition (`DEFAULT_ACTIVE_NATIVE_TOOLS` in the prompts crate).
+    /// `codesmith-prompts` depends on this crate, so the list cannot be
+    /// imported here, and a hand-kept mirror of it drifted.
+    fn codesmith_agent_runtime_tool_names() -> Vec<String> {
+        let source = std::fs::read_to_string(
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("../prompts/src/assembly.rs"),
+        )
+        .expect("the prompts crate sits beside this one in the workspace");
+        let (_, rest) = source
+            .split_once("pub const DEFAULT_ACTIVE_NATIVE_TOOLS")
+            .expect("the one definition still exists");
+        let (_, list) = rest
+            .split_once("= &[")
+            .expect("the definition is an array literal");
+        let (list, _) = list.split_once("];").expect("the array literal closes");
+        list.split(',')
+            .map(|item| item.trim().trim_matches('"').to_string())
+            .filter(|name| !name.is_empty())
+            .collect()
     }
 
     #[test]
@@ -1035,12 +1042,43 @@ web_search = false
         std::fs::create_dir_all(&user).unwrap();
         std::fs::write(user.join("mine.toml"), "approval_policy = \"never\"\n").unwrap();
         let catalog = PresetCatalog::load_from(Some(&user), None);
+        // The fixture sets one dial, so the warning it must not produce
+        // reads `sets approval_policy` — the two-dial needle above could
+        // never match it. Assert that nothing warns at all.
         assert!(
-            !catalog
+            catalog.warnings.is_empty(),
+            "user preset must not warn: {:?}",
+            catalog.warnings
+        );
+    }
+
+    #[test]
+    fn project_preset_app_mode_and_user_shadow_warn() {
+        let tmp = tempfile::tempdir().unwrap();
+        let user = tmp.path().join("user-presets");
+        let project = tmp.path().join("project-presets");
+        std::fs::create_dir_all(&user).unwrap();
+        std::fs::create_dir_all(&project).unwrap();
+        std::fs::write(project.join("auto.toml"), "app_mode = \"yolo\"\n").unwrap();
+        std::fs::write(user.join("work.toml"), "app_mode = \"agent\"\n").unwrap();
+        std::fs::write(project.join("work.toml"), "app_mode = \"yolo\"\n").unwrap();
+
+        let catalog = PresetCatalog::load_from(Some(&user), Some(&project));
+
+        assert!(
+            catalog
                 .warnings
                 .iter()
-                .any(|w| w.contains("approval_policy/sandbox_mode")),
-            "user preset must not warn: {:?}",
+                .any(|w| w.contains("'auto' sets app_mode")),
+            "app_mode is a security dial: {:?}",
+            catalog.warnings
+        );
+        assert!(
+            catalog
+                .warnings
+                .iter()
+                .any(|w| w.contains("'work' shadows the user preset")),
+            "shadowing a user preset is named: {:?}",
             catalog.warnings
         );
     }

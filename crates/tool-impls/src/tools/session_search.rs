@@ -421,8 +421,14 @@ fn index_search(
         };
         index.upsert_session(&projection).ok()?;
     }
-    let live_refs: Vec<&str> = live_ids.iter().map(String::as_str).collect();
-    let _pruned = index.prune_missing(&live_refs).unwrap_or(0);
+    // Only a complete listing may prune: the capped candidate set never
+    // names the sessions past the cap, and pruning against it deleted
+    // their rows on every refresh — the rows the module doc promises they
+    // keep.
+    if !candidates.truncated {
+        let live_refs: Vec<&str> = live_ids.iter().map(String::as_str).collect();
+        let _pruned = index.prune_missing(&live_refs).unwrap_or(0);
+    }
 
     let fts_query = fts_query_from_terms(query);
     if fts_query.is_empty() {
@@ -812,21 +818,29 @@ mod tests {
             .unwrap_err();
         assert!(matches!(err, ToolError::InvalidInput { .. }));
 
-        save_session(&home, "sess-cap", ws.path(), &[("user", "zebra content")]);
+        // More matching messages than the hard cap — one hit could never
+        // show the cap binds.
+        let notes: Vec<String> = (0..20).map(|i| format!("zebra note {i}")).collect();
+        let msgs: Vec<(&str, &str)> = notes.iter().map(|note| ("user", note.as_str())).collect();
+        save_session(&home, "sess-cap", ws.path(), &msgs);
         let result = tool
             .execute(json!({"query": "zebra", "max_results": 999}), &ctx)
             .await
             .expect("search runs");
         let payload = payload_of(&result);
-        assert!(
-            payload["hits"].as_array().expect("hits").len() <= HARD_MAX_RESULTS,
-            "{payload}"
+        assert_eq!(
+            payload["hits"].as_array().expect("hits").len(),
+            HARD_MAX_RESULTS,
+            "the cap binds: {payload}"
         );
     }
 
-    /// The workspace comparison survives a symlinked path (macOS `/var` →
-    /// `/private/var`): a session saved via the canonical path is found
-    /// when queried via the symlinked path, and vice versa.
+    /// The workspace comparison survives a symlinked path: a session saved
+    /// via one spelling is found when queried via another. The symlink is
+    /// made here — leaning on the platform's spelling of its temp dir left
+    /// this test returning without an assertion wherever that is a real
+    /// directory (Linux `/tmp`).
+    #[cfg(unix)]
     #[tokio::test]
     async fn workspace_match_ignores_symlink_spelling() {
         let home = HomeGuard::new();
@@ -837,21 +851,25 @@ mod tests {
             ws.path(),
             &[("user", "symlink probe content")],
         );
+        let links = TempDir::new().expect("link dir");
+        let linked = links.path().join("ws");
+        std::os::unix::fs::symlink(ws.path(), &linked).expect("symlink");
+        let canonical = std::fs::canonicalize(&linked).expect("canonical");
+        assert_ne!(canonical, linked, "the query path is behind a symlink");
+        assert_eq!(
+            canonical,
+            std::fs::canonicalize(ws.path()).expect("canonical workspace"),
+            "and resolves to the workspace"
+        );
 
-        // `canonicalize` resolves the tempdir symlink chain on macOS.
-        let canonical = std::fs::canonicalize(ws.path()).expect("canonical");
-        if canonical == ws.path() {
-            // No symlink in play on this platform — the comparison already
-            // agrees by equality; nothing extra to pin.
-            return;
-        }
         let tool = SessionSearchTool;
         let result = tool
-            .execute(json!({"query": "symlink probe"}), &ctx_for(&canonical))
+            .execute(json!({"query": "symlink probe"}), &ctx_for(&linked))
             .await
             .expect("search runs");
         let payload = payload_of(&result);
         assert_eq!(payload["sessions_in_workspace"], 1, "{payload}");
+        assert_eq!(payload["skipped_other_workspace"], 0, "{payload}");
         assert!(!payload["hits"].as_array().expect("hits").is_empty());
     }
 

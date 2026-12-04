@@ -162,7 +162,7 @@ file, `/preset off` drops the preset layer and keeps the current dials).
 - **YOLO**: enables shell + trust mode and auto-approves all tools. Use only in trusted repos.
 - **Coordinator** (experimental): the Router/Worker stance — the session routes and synthesizes while background workers execute; every worker gets a ticket with a status board (see `docs/SUBAGENTS.md`). Auto-entering this mode requires the `coordinator_mode` feature (the `experiment` preset enables the flag and adds the mode to the Shift+Tab ring, but sessions still start in Agent — enter with `/mode coordinator`).
 
-All action-capable modes have access to persistent RLM sessions through `rlm_open`, `rlm_eval`, `rlm_configure`, and `rlm_close`. Inside an RLM Python REPL, `sub_query_batch` fans out 1-16 cheap parallel child calls pinned to `deepseek-v4-flash`. The model reaches for it when work is too large or repetitive for the parent transcript.
+All action-capable modes have access to persistent RLM sessions through `rlm_open`, `rlm_eval`, `rlm_configure`, and `rlm_close`. Inside an RLM Python REPL, `sub_query_batch` fans out 1-16 cheap parallel child calls on the provider's light-tier model (`deepseek-v4-flash` on DeepSeek). The model reaches for it when work is too large or repetitive for the parent transcript.
 
 The fast light-tier path (`deepseek-v4-flash` on DeepSeek endpoints) with
 thinking off is called Fin in the product language. Fin is a seam for quick
@@ -224,14 +224,22 @@ You can override approval behavior at runtime:
 
 - `suggest` (default): uses the per-mode rules above.
 - `auto`: auto-approves all tools (similar to YOLO approval behavior, but without forcing YOLO mode).
+  It does not turn the sandbox off. A command the sandbox refuses comes back
+  for one decision: a catastrophic command (`rm -rf /`, a fork bomb, shell
+  `eval`, pipe-to-shell) is refused outright and never re-run, and any other
+  command is re-run with a wider sandbox only with the trust / YOLO opt-in —
+  otherwise the refusal stands and the model reads it. The check is reactive:
+  a dangerous command the sandbox does *not* refuse still runs unreviewed,
+  because under `auto` the shell tools skip their own dangerous-command block.
 - `never`: blocks any tool that isn't considered safe/read-only.
 
 ## Status Line Behavior
 
 The REPL status line is one fixed line — running state, preset tier,
 context-window occupancy, mode, sub-agent count, model, reasoning-effort tier
-(`reasoning_effort`), and version — so it does not adapt to terminal height. `/queue` prints a notice that the offline
-queue is a composer feature with no line-mode equivalent yet.
+(`reasoning_effort`), and version — so it does not adapt to terminal height. `/queue` lists the
+messages a finished turn left waiting at the prompt: press `Up` on an empty prompt to take the
+newest back into the composer, and the next submission sends the rest first.
 
 ## Workspace Boundary and Trust Mode
 
@@ -283,7 +291,7 @@ Run `codesmith --help` for the canonical list. Common flags:
 - `--profile <NAME>`: select config profile
 - `--preset <NAME>`: select a configuration preset (simple | middle | all | experiment | plan | custom); see [Configuration Presets](#configuration-presets-preset-name). The pre-rename `--mode` spelling still works.
 - `--config <PATH>`: config file path
-- `-v, --verbose`: verbose logging
+- `-v, --verbose`: verbose logging; `--verbose` also raises this run's file log (`~/.codesmith/logs/codesmith.log`) to `debug`
 
 ## Branching and Rollback
 

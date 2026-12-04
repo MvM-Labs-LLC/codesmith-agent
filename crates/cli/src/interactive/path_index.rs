@@ -1,9 +1,9 @@
 //! Bounded, cached workspace index behind `@path` completion.
 //!
 //! rustyline calls completion synchronously on the render thread, so the walk
-//! is capped on both ends: at most `limit` candidate paths are kept, at most
-//! [`MAX_VISITED`] entries are visited, and one walk runs at most
-//! [`MAX_WALK_TIME`]. A rebuild happens at most once
+//! is capped on both ends: at most [`MAX_VISITED`] entries are visited and
+//! one walk runs at most [`MAX_WALK_TIME`]; a query returns at most `limit`
+//! candidates. A rebuild happens at most once
 //! per [`TTL`], and only when the user actually asks for a path completion.
 //!
 //! Known limitations (recorded beside the behaviour it owns):
@@ -173,6 +173,17 @@ fn starts_with_ci(path: &str, partial: &str) -> bool {
 mod tests {
     use super::*;
 
+    /// Restore a directory's mode. Windows has no mode bits, and the umask
+    /// workaround below does not apply there, so the shim is a no-op.
+    #[cfg(unix)]
+    fn chmod(path: &Path, mode: u32) {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap();
+    }
+
+    #[cfg(not(unix))]
+    fn chmod(_path: &Path, _mode: u32) {}
+
     #[test]
     fn prefix_match_is_case_insensitive() {
         assert!(starts_with_ci("README.md", "readme"));
@@ -193,14 +204,28 @@ mod tests {
     fn fixture() -> tempfile::TempDir {
         let dir = tempfile::tempdir().expect("temp workspace");
         let root = dir.path();
-        std::fs::create_dir_all(root.join("src/nested")).unwrap();
-        std::fs::create_dir_all(root.join("target/debug")).unwrap();
+        chmod(root, 0o700);
+        mkdir(&root.join("src"));
+        mkdir(&root.join("src/nested"));
+        mkdir(&root.join("target"));
+        mkdir(&root.join("target/debug"));
         std::fs::write(root.join("src/main.rs"), "fn main() {}").unwrap();
         std::fs::write(root.join("src/nested/deep.rs"), "").unwrap();
         std::fs::write(root.join("target/debug/artifact"), "").unwrap();
         std::fs::write(root.join("README.md"), "").unwrap();
         std::fs::write(root.join(".gitignore"), "target/\n").unwrap();
         dir
+    }
+
+    /// `mkdir` takes the process umask at creation, and rustyline's history
+    /// save narrows it to 0o177 process-wide for an instant (the neighbouring
+    /// `coverage_tests::history_*` tests): a directory created in that window
+    /// is 0o600 — no `x`, unenterable — and the next step fails with EACCES.
+    /// A chmod is the one step umask cannot narrow, so every level is
+    /// chmod'ed right after it is created.
+    fn mkdir(path: &Path) {
+        std::fs::create_dir(path).unwrap();
+        chmod(path, 0o755);
     }
 
     #[test]

@@ -11,7 +11,8 @@ use serde::{Deserialize, Serialize};
 use crate::config::normalize_model_name;
 use crate::localization::normalize_configured_locale;
 /// Normalize a theme name to its canonical form (moved from the retired
-/// ratatui palette; settings validation is the surviving consumer).
+/// ratatui palette; settings validation is the surviving consumer). Every
+/// canonical name is one the renderer implements (`theme::THEME_NAMES`).
 pub(crate) fn normalize_theme_name(value: &str) -> Option<&'static str> {
     match value.trim().to_ascii_lowercase().as_str() {
         "" | "auto" | "system" | "default" => Some("system"),
@@ -24,9 +25,6 @@ pub(crate) fn normalize_theme_name(value: &str) -> Option<&'static str> {
         "tokyo-night" | "tokyonight" | "tokyo" => Some("tokyo-night"),
         "dracula" => Some("dracula"),
         "gruvbox-dark" | "gruvbox" => Some("gruvbox-dark"),
-        "claude" => Some("claude"),
-        "matrix" | "hacker" => Some("matrix"),
-        "solarized-light" | "solarized" => Some("solarized-light"),
         _ => None,
     }
 }
@@ -253,6 +251,14 @@ impl Settings {
         Ok(s)
     }
 
+    /// [`Self::load`] off the runtime worker: the read hits the file
+    /// system synchronously.
+    pub async fn load_off_runtime() -> Result<Self> {
+        tokio::task::spawn_blocking(Self::load)
+            .await
+            .map_err(|err| anyhow::anyhow!("settings load task failed: {err}"))?
+    }
+
     /// Save settings to disk
     pub fn save(&self) -> Result<()> {
         let path = Self::path()?;
@@ -299,7 +305,7 @@ impl Settings {
             self.prefer_external_pdftotext
         ));
         lines.push(format!("  default_mode:       {}", self.default_mode));
-        lines.push(format!("  max_history:        {}", self.max_input_history));
+        lines.push(format!("  max_input_history:  {}", self.max_input_history));
         lines.push(format!(
             "  default_model:      {}",
             self.default_model.as_deref().unwrap_or("(default)")
@@ -426,10 +432,27 @@ mod tests {
     }
 
     #[test]
+    fn theme_names_without_a_renderer_are_unrecognized() {
+        // Three entries of the retired ratatui palette survived the move
+        // with no accent behind them: they used to be accepted and then
+        // silently rendered in the default colour.
+        for name in ["claude", "matrix", "hacker", "solarized", "solarized-light"] {
+            assert_eq!(normalize_theme_name(name), None, "{name}");
+        }
+        // Every theme the renderer implements is still accepted, verbatim.
+        for name in crate::interactive::theme::THEME_NAMES {
+            assert_eq!(normalize_theme_name(name), Some(*name), "{name}");
+        }
+    }
+
+    #[test]
     fn display_localizes_header_and_config_file_label() {
         let settings = Settings::default();
         let en = settings.display(crate::localization::Locale::En);
         assert!(en.contains("Settings:"), "english header missing:\n{en}");
+        // The listing names the key a user can actually set.
+        assert!(en.contains("max_input_history:"), "{en}");
+        assert!(!en.contains("max_history:"), "{en}");
         assert!(
             en.contains("Config file:"),
             "english config label missing:\n{en}"

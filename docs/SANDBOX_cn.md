@@ -210,7 +210,8 @@ microVM 会话——某形状的第一条命令支付 VM 启动开销（数秒�
 第一次运行还会下载约 200MB 的 guest 资产，由 gondolin 自理）。命令以
 `gondolin exec --sock` 子进程运行，输出流与退出码即该子进程自身的。
 其已知限制：不支持交互/TTY/stdin；被杀命令在 guest 侧是否随之终止
-取决于 gondolin 的 socket 模式行为（VM 在引擎关停时停止）；网络"开"
+取决于 gondolin 的 socket 模式行为（CLI 正常退出、后端被释放时 VM 停止；被 SIGKILL 的
+CLI 会让它继续运行）；网络"开"
 映射为 `--allow-host '*'`（CodeSmith 的词汇只有开/关——把
 `[sandbox.network] allow` 映射到 gondolin 的逐主机白名单是后续工作）。
 安装：`npm install -g @earendil-works/gondolin`（需要 QEMU）。
@@ -227,6 +228,14 @@ microVM 会话——某形状的第一条命令支付 VM 启动开销（数秒�
   在其上重挂只读，`danger-full-access` 则去掉 `--read-only`（容器
   文件系统仍是临时的）。挂载在两侧使用同一路径，宿主文件工具与
   容器视图一致。
+- **大小写不敏感主机上的受保护文件是被拒绝，而非被承诺。** 受保护
+  控制面文件（`AGENTS.md` 等）的只读重挂只保护其名字的一种精确拼写。
+  在折叠大小写的文件系统上（APFS、NTFS、exFAT 的默认值，即 macOS 开箱
+  的状态），`agents.md` 经可写的工作区挂载到达同一个宿主文件。容器家族
+  （`docker`、`gvisor`、`firecracker`）与 `gondolin` 会探测宿主文件系统，
+  并在任何东西启动之前以 `SANDBOX_UNAVAILABLE` 拒绝这样的
+  `workspace-write` 运行，而不是声称挂载并未兑现的保护。拒绝信息点名的
+  替代方案：本地沙箱后端，或大小写敏感的卷。
 - **后台任务并入常规机制。** 容器后端实现沙箱任务平面：task id、
   `exec_shell_wait` 轮询、输出 spill、kill 与前台轮询循环全部照常
   工作（输出经 `docker logs -f` 流式传输，被杀任务退出码 137）。
@@ -237,9 +246,9 @@ microVM 会话——某形状的第一条命令支付 VM 启动开销（数秒�
   会约束时授予 Auto；即使配置了后端，`danger-full-access` 策略也
   绝不搭沙箱免审批的车。
 - **孤儿清理。** 任务容器携带逐引擎的 `codesmith.engine` 标签和一个
-  稳定的 `codesmith.sandbox` 产品标签。引擎关闭时清扫本实例自己的
-  容器（含运行中的任务）；`prepare()` 清除崩溃 CLI 留下的、带产品
-  标签且已退出的容器——只按已退出过滤，绝不触碰其他运行中实例的
+  稳定的 `codesmith.sandbox` 产品标签。管理器释放时会结束仍在运行的任务；
+  `prepare()` 清除崩溃 CLI 留下的、带产品标签且已退出的容器——
+  只按已退出过滤，绝不触碰其他运行中实例的
   活任务；已死 CLI 仍在运行的任务在其结束后由下次启动清除。
 
 容器家族的已知限制：网络只有全开/全关（`--network none`；无逐主机

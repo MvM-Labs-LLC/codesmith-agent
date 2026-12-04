@@ -27,7 +27,8 @@
 //! scrolled-off history as plain text (vt100's viewport cannot walk its
 //! scrollback, so the host keeps its own stripped-text ring — no colors past
 //! the visible screen, and the ring may duplicate lines still visible);
-//! close signals the shell's process group with TERM then KILL but a
+//! close signals the shell itself with TERM then KILL — never a tab whose
+//! shell already exited: that pid may be an unrelated process by now — but a
 //! grandchild that holds the PTY open only loses its output stream, not its
 //! life; `shellPath` accepts any existing executable path, not only
 //! discovered shells (this host has no sandboxed subprocess provider to
@@ -507,19 +508,6 @@ impl Terminal {
     }
 }
 
-/// Split the longest valid UTF-8 prefix of a PTY chunk — multibyte sequences
-/// can split across reads (upstream decodes with a streaming TextDecoder).
-fn split_utf8_prefix(buf: &[u8]) -> (&str, &[u8]) {
-    match std::str::from_utf8(buf) {
-        Ok(text) => (text, &[]),
-        Err(err) => {
-            let valid = err.valid_up_to();
-            let text = std::str::from_utf8(&buf[..valid]).unwrap_or("");
-            (text, &buf[valid..])
-        }
-    }
-}
-
 /// The reader thread: pumps the PTY into the mirrored screen until EOF, then
 /// waits on the child (it owns the `Child`) and publishes the exit state.
 /// A read error (EIO once the child dies) is the EOF.
@@ -536,10 +524,8 @@ fn reader_loop(
             match reader.read(&mut buf) {
                 Ok(0) | Err(_) => break,
                 Ok(read) => {
-                    carry.extend_from_slice(&buf[..read]);
-                    let (text, rest) = split_utf8_prefix(&carry);
-                    terminal.emit_output(text);
-                    carry = rest.to_vec();
+                    // The trailing incomplete sequence stays in the carry.
+                    terminal.emit_output(&super::decode_utf8_prefix(&mut carry, &buf[..read]));
                 }
             }
         }
@@ -707,7 +693,12 @@ pub async fn shells(_host: &HostState, args: &Value) -> Value {
     if str_arg(args, "agentId").is_none() {
         return rpc_error("gateway/arguments-invalid", "terminal/shells: no session");
     }
-    rpc_ok(json!(discover_shells()
+    // Resolving the shells stats the PATH: blocking work, kept off the
+    // async worker the way the spawn path does.
+    let shells = tokio::task::spawn_blocking(discover_shells)
+        .await
+        .unwrap_or_default();
+    rpc_ok(json!(shells
         .iter()
         .map(ShellProfile::json)
         .collect::<Vec<_>>()))
@@ -1009,11 +1000,20 @@ async fn close_terminal(id: &str, terminal: &Terminal) -> anyhow::Result<()> {
         shared.closing = true;
         terminal.broadcast_state(id, &mut shared);
     }
-    // TERM to the process group, then KILL; the reader thread publishes the
-    // exit state and drains whatever the shell printed while dying.
+    // A shell that already left the running state was reaped by the reader
+    // thread: its pid number is free and may be an unrelated process by now,
+    // so it is never signalled (found in the desktop: closing a long-exited
+    // tab sent TERM to a recycled pid).
+    if terminal.exited() {
+        terminal.finish_followers();
+        return Ok(());
+    }
+    // TERM to the shell, then KILL; the reader thread publishes the exit
+    // state and drains whatever the shell printed while dying.
     #[cfg(unix)]
     if let Some(pgid) = terminal.process_group {
-        // SAFETY: a plain kill(2) to the shell's own process group.
+        // SAFETY: a plain kill(2) to the shell itself (a positive id
+        // addresses that one process, not its group).
         unsafe { libc::kill(pgid, libc::SIGTERM) };
     }
     let exited = tokio::time::timeout(CLOSE_GRACE, async {
@@ -1024,6 +1024,18 @@ async fn close_terminal(id: &str, terminal: &Terminal) -> anyhow::Result<()> {
     .await
     .is_ok();
     if !exited {
+        // KILL, as documented: the pty killer's escalation is only a HUP on
+        // unix (portable-pty sends SIGHUP), which a shell started under nohup
+        // ignores — it then outlived its tab with no way left to close it.
+        // Without a known pid only the killer remains.
+        #[cfg(unix)]
+        if let Some(pgid) = terminal.process_group {
+            // SAFETY: a plain kill(2) to the shell itself.
+            unsafe { libc::kill(pgid, libc::SIGKILL) };
+        } else {
+            terminal.killer.lock().unwrap().kill()?;
+        }
+        #[cfg(not(unix))]
         terminal.killer.lock().unwrap().kill()?;
     }
     let _ = tokio::time::timeout(CLOSE_DRAIN_TIMEOUT, terminal.drained.notified()).await;
@@ -1287,15 +1299,18 @@ mod tests {
     fn utf8_prefix_split_survives_multibyte_boundaries() {
         let bytes = "héllo".as_bytes(); // é is two bytes
         let split = 2; // 'h' plus the incomplete lead byte of é
-        let (text, rest) = split_utf8_prefix(&bytes[..split]);
-        assert_eq!(text, "h");
+        let mut carry = Vec::new();
+        assert_eq!(
+            crate::host::decode_utf8_prefix(&mut carry, &bytes[..split]),
+            "h"
+        );
         // The carry retains the incomplete lead byte for the next chunk.
-        assert_eq!(rest, &bytes[split - 1..split]);
-        let mut carry = rest.to_vec();
-        carry.extend_from_slice(&bytes[split..]);
-        let (text, rest) = split_utf8_prefix(&carry);
-        assert_eq!(text, "éllo");
-        assert!(rest.is_empty());
+        assert_eq!(carry, bytes[split - 1..split]);
+        assert_eq!(
+            crate::host::decode_utf8_prefix(&mut carry, &bytes[split..]),
+            "éllo"
+        );
+        assert!(carry.is_empty());
     }
 
     /// Upstream's `profile()` derives the interactive flags from the shell

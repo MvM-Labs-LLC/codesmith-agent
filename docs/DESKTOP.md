@@ -65,8 +65,10 @@ anchor on the stamped literals, so an upstream rebuild fails loud in
 VENDOR_PATCHES until they are updated.
 
 `desktop/scripts/gen_boot_graph.mjs` then generates the boot graph
-(`ui/src/boot-graph.generated.ts`) and stages the classic-script bundles
-under `ui/public/plugins/`. `desktop/scripts/check_brand.py` enforces the
+(`ui/src/boot-graph.generated.ts`) and stages the classic-script bundles —
+with their compiled `assets/` — under `ui/public/plugins/`; a bundle that
+addresses an asset which is not staged fails the stage.
+`desktop/scripts/check_brand.py` enforces the
 no-upstream-brand rule (exit 1 on any brand hit; only
 `THIRD_PARTY_NOTICES.md` copyright lines and `VENDOR.json` provenance are
 exempt). Run it after any vendor refresh:
@@ -780,8 +782,10 @@ Known limitations of the current implementation:
   answering — non-image files and directories become `@path` reference
   chips, and an in-cap image (magic-sniffed png/jpeg/gif/webp) fetches its
   one-shot staged bytes (`api/host/dropBytes`) into the ordinary upload
-  pipeline. Limits and gaps: 10MB per file, 8 per message, audio/video
-  refused (at attach time, with a business error); receipts are in-memory —
+  pipeline. Limits and gaps: 10MB per file, 8 per message, 16 MiB of files
+  per message in total (an over-budget message is refused at send time with
+  a business error naming the budget), audio/video refused (at attach time,
+  with a business error); receipts are in-memory —
   a desktop restart drops staged-not-yet-sent uploads, which must be
   attached again; no upload progress
   bar; no EXIF orientation or image normalization (bytes travel untouched);

@@ -218,9 +218,9 @@ mod tests {
     #[test]
     #[ignore = "opt-in: requires a local tokenizer.json (CODESMITH_TEST_TOKENIZER)"]
     fn hf_counter_encodes_a_real_tokenizer_file() {
-        let Ok(path) = std::env::var("CODESMITH_TEST_TOKENIZER") else {
-            return;
-        };
+        let path = std::env::var("CODESMITH_TEST_TOKENIZER").expect(
+            "CODESMITH_TEST_TOKENIZER must point at a tokenizer.json: the #[ignore] is the opt-in gate",
+        );
         let counter = TokenCounter::from_file(std::path::Path::new(&path)).expect("load");
         let tokens = counter.count_text("hello world");
         assert!(tokens > 0 && tokens < 20, "unexpected count: {tokens}");

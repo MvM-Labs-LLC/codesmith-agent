@@ -6,9 +6,9 @@
 //!
 //! # How it works
 //!
-//! When `/usr/bin/bwrap` is present and either the legacy `prefer_bwrap = true`
-//! key or `[sandbox] prefer_bwrap = true` is set, exec_shell commands are routed
-//! through bwrap instead of relying solely on Landlock. The bwrap invocation
+//! Whenever `/usr/bin/bwrap` is present, exec_shell commands are routed
+//! through bwrap instead of Landlock; the `prefer_bwrap` key is deprecated
+//! and ignored. The bwrap invocation
 //! looks like:
 //!
 //! ```text
@@ -111,7 +111,12 @@ pub fn build_bwrap_command(
 
         // Re-bind protected control-plane subpaths read-only after the parent
         // bind so bubblewrap's later mount wins for the narrower path.
+        // Protected entries are listed whether or not they exist; a bind
+        // needs a source, so a missing one is skipped.
         for read_only in writable_root.read_only_subpaths {
+            if !read_only.exists() {
+                continue;
+            }
             let path = read_only.to_string_lossy().to_string();
             cmd.push("--ro-bind".to_string());
             cmd.push(path.clone());

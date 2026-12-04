@@ -229,7 +229,23 @@ fn marker_prefix_suffix_len(text: &str, markers: &[&str]) -> usize {
 
 #[cfg(test)]
 mod split_marker_tests {
-    use super::ToolCallDeltaFilter;
+    use super::{TOOL_CALL_END_MARKERS, TOOL_CALL_START_MARKERS, ToolCallDeltaFilter};
+
+    /// The filter toggles on any member of either list and pairs nothing by
+    /// index, so a start marker with no end marker of its own keeps it in
+    /// tool-call mode until an unrelated one arrives. Equal lengths are what
+    /// the protocol-recovery contract names; they do not prove the pairing
+    /// itself. Asserted here, where both lists are in scope:
+    /// `tests/protocol_recovery.rs` can read only the start-marker list and
+    /// used to compare two hand-copied mirrors.
+    #[test]
+    fn start_and_end_marker_counts_stay_paired() {
+        assert_eq!(
+            TOOL_CALL_START_MARKERS.len(),
+            TOOL_CALL_END_MARKERS.len(),
+            "a start marker with no end marker leaves the filter in tool-call mode"
+        );
+    }
 
     #[test]
     fn start_marker_split_across_chunks_is_still_scrubbed() {
@@ -274,10 +290,15 @@ mod split_marker_tests {
     #[test]
     fn clean_text_passes_through_and_flush_releases_carry() {
         let mut filter = ToolCallDeltaFilter::new();
-        let out = filter.push("plain text with [ bracket");
-        assert!(out.contains("plain text"));
-        let rest = filter.flush();
-        let all = format!("{out}{rest}");
-        assert!(all.contains("[ bracket"), "held-back tail lost: {all:?}");
+        // Clean text comes back whole and holds nothing back for `flush`.
+        assert_eq!(
+            filter.push("plain text with [ bracket"),
+            "plain text with [ bracket"
+        );
+        assert_eq!(filter.flush(), "");
+        // Text ending inside a marker prefix holds that tail back — and
+        // `flush` is what releases it.
+        assert_eq!(filter.push("plain text with [TOOL"), "plain text with ");
+        assert_eq!(filter.flush(), "[TOOL", "held-back tail lost");
     }
 }

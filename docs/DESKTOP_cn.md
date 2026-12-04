@@ -59,8 +59,9 @@ Tauri App (desktop/)
 后会在 VENDOR_PATCHES 处 fail-loud，需要随之更新。
 
 随后 `desktop/scripts/gen_boot_graph.mjs` 生成 boot 图
-（`ui/src/boot-graph.generated.ts`）并把 classic-script bundle 暂存到
-`ui/public/plugins/`。`desktop/scripts/check_brand.py` 强制"无上游品牌"
+（`ui/src/boot-graph.generated.ts`）并把 classic-script bundle（连同其编译产物
+`assets/`）暂存到 `ui/public/plugins/`；bundle 引用了未暂存的资源时直接失败。
+`desktop/scripts/check_brand.py` 强制"无上游品牌"
 规则（出现品牌命中即退出码 1；仅 `THIRD_PARTY_NOTICES.md` 的版权行与
 `VENDOR.json` 的来源记录豁免）。每次刷新 vendor 后运行：
 
@@ -610,7 +611,8 @@ fail-loud 并附构建指引；`[desktop] enabled = false` 显式退出。被拉
   自己的 paste 摄取管道并让 `__CODESMITH_HOST_PATHS__` 应答——非图片文件
   与目录变成 `@path` 引用条，限额内的图片（魔数嗅探 png/jpeg/gif/webp）
   取一次性暂存字节（`api/host/dropBytes`）走常规上传管线。限额与缺口：
-  单文件 10MB、每条消息 8 个、音频/视频拒绝（在上传时以业务错误呈现）；
+  单文件 10MB、每条消息 8 个、每条消息文件合计 16 MiB（超出预算的消息在
+  发送时以点名预算的业务错误拒绝）、音频/视频拒绝（在上传时以业务错误呈现）；
   回执是内存态——桌面重启丢弃已暂存未发送的上传，需重新附上；无上传进度
   条；无 EXIF 方向修正或图片归一化（字节原样传输）；超出限额、或字节
   未能送达的拖入图片退化为路径引用而非上传；拖放需要打开且空闲的

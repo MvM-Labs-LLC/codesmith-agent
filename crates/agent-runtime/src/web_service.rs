@@ -425,7 +425,14 @@ mod tests {
             WebErrorKind::Transport,
             "Web search request failed: dns stub",
         ));
-        assert!(format!("{err}").contains("dns stub"));
+        // The variant, not only the message: every `ToolError` that carries
+        // a message renders it verbatim, so the substring alone also held
+        // for an input, permission or rejection error.
+        let message = match err {
+            ToolError::ExecutionFailed { message } => message,
+            other => panic!("transport failures must stay on the execution-failure path: {other}"),
+        };
+        assert_eq!(message, "Web search request failed: dns stub");
     }
 
     #[test]

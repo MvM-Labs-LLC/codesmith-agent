@@ -46,6 +46,21 @@ pub(crate) fn stop_reason_indicates_output_truncation(
     stop_reason: Option<&str>,
     provider: Option<&str>,
 ) -> bool {
+    classifies_as_truncated(
+        stop_reason,
+        provider,
+        PROVIDERS_REPORTING_LENGTH_AT_NORMAL_COMPLETION,
+    )
+}
+
+/// [`stop_reason_indicates_output_truncation`] with the exemption table as
+/// a parameter: the production table is empty, so a sample table is the
+/// only way a test can run the exemption branch.
+fn classifies_as_truncated(
+    stop_reason: Option<&str>,
+    provider: Option<&str>,
+    exempt_providers: &[&str],
+) -> bool {
     let Some(reason) = stop_reason.map(str::trim).filter(|r| !r.is_empty()) else {
         return false;
     };
@@ -56,7 +71,7 @@ pub(crate) fn stop_reason_indicates_output_truncation(
     match provider {
         Some(provider) => {
             let provider = provider.to_ascii_lowercase();
-            !PROVIDERS_REPORTING_LENGTH_AT_NORMAL_COMPLETION.contains(&provider.as_str())
+            !exempt_providers.contains(&provider.as_str())
         }
         None => true,
     }
@@ -99,19 +114,21 @@ mod tests {
 
     #[test]
     fn exempt_providers_override_the_length_signal() {
-        // The exemption mechanism is pinned even while the table is empty:
-        // every entry must neutralize the gate, case-insensitively.
-        for provider in PROVIDERS_REPORTING_LENGTH_AT_NORMAL_COMPLETION {
+        // The production table is empty, so the exemption branch runs here
+        // on a sample table: a listed provider neutralizes the gate — its
+        // name matched case-insensitively — and an unlisted one still
+        // trips it.
+        let table = ["flakygateway"];
+        for name in ["flakygateway", "FlakyGateway", "FLAKYGATEWAY"] {
             assert!(
-                !stop_reason_indicates_output_truncation(Some("length"), Some(provider)),
-                "exempt provider {provider:?} must not classify as truncated"
-            );
-            let upper = provider.to_ascii_uppercase();
-            assert!(
-                !stop_reason_indicates_output_truncation(Some("length"), Some(&upper)),
-                "exemption must match provider names case-insensitively"
+                !classifies_as_truncated(Some("length"), Some(name), &table),
+                "exempt provider {name:?} must not classify as truncated"
             );
         }
+        assert!(
+            classifies_as_truncated(Some("length"), Some("deepseek"), &table),
+            "an unlisted provider still classifies as truncated"
+        );
     }
 
     #[test]

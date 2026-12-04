@@ -150,6 +150,7 @@ export function create(load: Load): { inject: string[]; apply: (ctx: PluginConte
     inject: ['slots', 'locale'],
     apply(ctx) {
       const React = load('react') as any
+      const { createPortal } = load('react-dom') as any
       const primitives = load('@codesmith/client-ui-primitives') as any
       const {
         MenuSurface,
@@ -258,7 +259,7 @@ export function create(load: Load): { inject: string[]; apply: (ctx: PluginConte
           ),
         )
 
-        const panel = open
+        const surface = open
           ? React.createElement(
               MenuSurface,
               {
@@ -289,7 +290,11 @@ export function create(load: Load): { inject: string[]; apply: (ctx: PluginConte
                         type: 'button',
                         className: 'cds-ticket-row',
                         'aria-expanded': isOpen,
-                        'aria-label': isOpen ? t('collapse') : t('expand'),
+                        // No `aria-label`: it would override the content, and
+                        // the content IS the name — the task subject plus the
+                        // visually-hidden status. The show/hide hint rides
+                        // `title` (the description), not the name.
+                        title: isOpen ? t('collapse') : t('expand'),
                         onClick: () => setExpanded(isOpen ? null : task.id),
                       },
                       React.createElement(StateDot, { state: dotState(task), size: 10 }),
@@ -320,6 +325,11 @@ export function create(load: Load): { inject: string[]; apply: (ctx: PluginConte
               ),
             )
           : null
+        // The panel portals to the document body: the trigger sits in the
+        // session header's title cluster, which clips and masks everything
+        // it paints — an in-place popover is cut off there (the slot's own
+        // contract says overlays must portal).
+        const panel = surface === null ? null : createPortal(surface, document.body)
 
         return React.createElement(React.Fragment, null, trigger, panel)
       }

@@ -2180,6 +2180,10 @@ mod anchored_estimate_tests {
 
     #[test]
     fn anchor_at_history_end_yields_the_reading_itself() {
+        // An anchor whose length equals the history's is the "anchor is the
+        // whole history" case: its request covered exactly these messages
+        // and the boundary digest matches, so the provider reading is the
+        // level — no incremental term, and not the character-count estimate.
         let messages: Vec<Message> = (0..4)
             .map(|i| text_message(&format!("message {i}")))
             .collect();
@@ -2188,14 +2192,37 @@ mod anchored_estimate_tests {
             input_tokens: 5_000,
             boundary_digest: TokenUsageAnchor::digest_boundary(&messages),
         };
-        // messages_len == len is the "anchor is at the tail" case: the
-        // anchor's own request covered exactly these messages, so the
-        // reading is the level — the conservative fallback triggers here
-        // (>= comparison), which must still be sane.
         let anchored = estimate_input_tokens_anchored(&messages, None, Some(&anchor));
-        assert!(
-            anchored > 0,
-            "tail-anchored estimate must stay positive (fell back to conservative)"
+        assert_eq!(
+            anchored, 5_000,
+            "an intact anchor at the history end is the reading itself"
+        );
+        assert_ne!(
+            anchored,
+            estimate_input_tokens_conservative(&messages, None),
+            "the reading replaces the conservative estimate, which differs here"
+        );
+    }
+
+    #[test]
+    fn anchor_at_history_end_with_a_rewritten_boundary_falls_back() {
+        // Rewind-and-regrow can bring the history back to the anchor's
+        // length with other content. Equal-length histories reach the
+        // rewrite guard now, so the digest must still refuse the reading.
+        let messages: Vec<Message> = (0..4)
+            .map(|i| text_message(&format!("message {i}")))
+            .collect();
+        let mut rewritten = messages.clone();
+        *rewritten.last_mut().expect("four messages") = text_message("regrown by a rewind");
+        let anchor = TokenUsageAnchor {
+            messages_len: messages.len(),
+            input_tokens: 5_000,
+            boundary_digest: TokenUsageAnchor::digest_boundary(&messages),
+        };
+        assert_eq!(
+            estimate_input_tokens_anchored(&rewritten, None, Some(&anchor)),
+            estimate_input_tokens_conservative(&rewritten, None),
+            "a rewritten boundary at the anchor's length must not trust the reading"
         );
     }
 
@@ -2352,13 +2379,17 @@ mod tool_pairing_balance_tests {
         ];
 
         let mut pinned: BTreeSet<usize> = BTreeSet::new();
-        // Pin a set that initially severs c2 (result pinned, call not) and
-        // includes the dangling c3 call — the shapes enforce_tool_call_pairs
-        // exists to fix.
-        pinned.insert(3);
+        // Pin c2's RESULT without its call (index 4), plus the dangling
+        // c3 call — the shapes enforce_tool_call_pairs exists to fix. The
+        // call (3) is deliberately not pinned: the enforcer must add it.
         pinned.insert(4);
         pinned.insert(6);
         enforce_tool_call_pairs(&messages, &mut pinned);
+        assert_eq!(
+            pinned,
+            BTreeSet::from([3, 4]),
+            "the enforcer pins the call for a pinned result and drops the source-dangling call"
+        );
 
         let kept: Vec<&Message> = pinned.iter().map(|idx| &messages[*idx]).collect();
         let kept_owned: Vec<Message> = kept.into_iter().cloned().collect();
@@ -2406,11 +2437,18 @@ mod tool_pairing_balance_tests {
             user_result("c3"),
         ];
 
+        // `keep_recent = 1`: the recent window is c3's result alone — the
+        // planner has to pull the call in for the slice to stay balanced.
         let plan = plan_compaction(
             &messages, None, // workspace
-            3,    // keep_recent
+            1,    // keep_recent
             None, // external_pins
             None, // external_working_set_paths
+        );
+        assert!(
+            plan.pinned_indices.contains(&6) && plan.pinned_indices.contains(&7),
+            "the c3 pair must be pinned together: {:?}",
+            plan.pinned_indices
         );
         let kept: Vec<Message> = plan
             .pinned_indices

@@ -7,7 +7,7 @@
 //! cause silent 400s that users can't diagnose.
 //!
 //! The sanitizer runs in-place on every schema returned by
-//! `ToolRegistry::tools_for_api()` before the registry hands them off.
+//! `ToolRegistry::build_api_tools` before the registry hands them off.
 //! Output is cached so the per-tool overhead is paid once per registration.
 
 use serde_json::{Map, Value};
@@ -523,31 +523,55 @@ mod tests {
 
     #[test]
     fn strict_mode_rejects_root_composition_for_whole_tool_set() {
-        let mut tools = vec![Tool {
-            tool_type: None,
-            name: "either".to_string(),
-            description: "Either input shape".to_string(),
-            input_schema: json!({
-                "type": "object",
-                "properties": {
-                    "a": {"type": "string"},
-                    "b": {"type": "string"}
-                },
-                "anyOf": [
-                    {"required": ["a"]},
-                    {"required": ["b"]}
-                ]
-            }),
-            output_schema: None,
-            allowed_callers: None,
-            defer_loading: None,
-            input_examples: None,
-            strict: Some(true),
-            cache_control: None,
-        }];
+        let mut tools = vec![
+            Tool {
+                tool_type: None,
+                name: "either".to_string(),
+                description: "Either input shape".to_string(),
+                input_schema: json!({
+                    "type": "object",
+                    "properties": {
+                        "a": {"type": "string"},
+                        "b": {"type": "string"}
+                    },
+                    "anyOf": [
+                        {"required": ["a"]},
+                        {"required": ["b"]}
+                    ]
+                }),
+                output_schema: None,
+                allowed_callers: None,
+                defer_loading: None,
+                input_examples: None,
+                strict: Some(true),
+                cache_control: None,
+            },
+            Tool {
+                tool_type: None,
+                name: "lookup".to_string(),
+                description: "Lookup".to_string(),
+                input_schema: json!({
+                    "type": "object",
+                    "properties": {
+                        "query": {"type": "string"}
+                    },
+                    "required": []
+                }),
+                output_schema: None,
+                allowed_callers: None,
+                defer_loading: None,
+                input_examples: None,
+                strict: Some(true),
+                cache_control: None,
+            },
+        ];
 
         assert!(!prepare_tools_for_strict_mode(&mut tools));
-        assert_eq!(tools[0].strict, None);
+        assert!(
+            tools.iter().all(|tool| tool.strict.is_none()),
+            "one unsupported root leaves the whole set non-strict: {:?}",
+            tools.iter().map(|tool| tool.strict).collect::<Vec<_>>()
+        );
         assert!(tools[0].input_schema.get("anyOf").is_some());
     }
 

@@ -110,8 +110,8 @@ pub enum Action {
     Retry,
     /// Print the shortcut panel (`?` on an empty line).
     Help,
-    /// `Up` on an empty prompt with messages still queued from the last
-    /// turn: take them back into the prompt for editing.
+    /// `Up` on an empty prompt with messages left over from the last turn:
+    /// take the newest back into the prompt for editing.
     TakeBackQueue,
 }
 
@@ -249,10 +249,10 @@ pub struct Bindings {
     /// Mirrors of the REPL's display flags, so the hint can report them
     /// without the helper holding `ReplState`.
     pub tasks_shown: bool,
-    /// How many messages are queued from the last turn (`Up` takes them
-    /// back), mirrored for the same reason.
-    pub queue_pending: usize,
     pub tool_detail: bool,
+    /// How many messages are left over from the last turn (`Up` takes the
+    /// newest back), mirrored for the same reason.
+    pub queue_pending: usize,
     /// The status row rustyline is showing as the prompt's first row, the
     /// mode it was rendered for, whether `coordinator` is in the ring, and
     /// the mode glyph the row carries. `Shift+Tab` advances `prompt_mode`;
@@ -395,9 +395,17 @@ impl Bindings {
         format!("{}{}", self.prompt_row, " ".repeat(self.pad_for(mode)))
     }
 
-    /// Columns this cell pads a row rendered for `mode` with.
+    /// Columns this cell pads a row rendered for `mode` with: to the
+    /// widest label the `Shift+Tab` ring can show, or to the label the row
+    /// was composed for when that one is wider. `/mode coordinator` is
+    /// ungated while the coordinator feature is off by default, so a
+    /// coordinator row (11 columns) cycles to `agent` (5) — padded to the
+    /// ring's widest alone it came back 6 columns narrower than the layout
+    /// rustyline had measured.
     fn pad_for(&self, mode: AppMode) -> usize {
+        let composed_for = self.applied_mode.map_or(0, status::mode_label_columns);
         status::widest_mode_label_columns(self.coordinator_in_ring)
+            .max(composed_for)
             .saturating_sub(status::mode_label_columns(mode))
     }
 
@@ -487,7 +495,7 @@ impl Bindings {
             }
             if self.queue_pending > 0 {
                 parts.push(format!(
-                    "{} queued message(s) — {} takes them back",
+                    "{} queued message(s) — {} takes the newest back",
                     self.queue_pending,
                     keymap.first_label(super::keymap::ActionId::PromptRecall)
                 ));
@@ -639,8 +647,10 @@ fn decide(bind: Bind, state: EditState<'_>, bindings: &mut Bindings, now: Instan
                 return Edit::Insert(draft);
             }
             if bindings.queue_pending > 0 {
-                // Claude Code's take-back: queued messages come back into
-                // the prompt for editing instead of being sent.
+                // Claude Code's take-back: a message the turn never picked up
+                // comes back into the prompt for editing instead of waiting
+                // to be sent. The loop pops the newest and re-prompts, so
+                // the next press takes the one before it.
                 return act(Action::TakeBackQueue, bindings);
             }
             Edit::FallThrough
@@ -946,6 +956,45 @@ mod tests {
         );
     }
 
+    /// `Up` on an empty prompt takes a leftover queued message back before it
+    /// walks the history — and only there: with text in the line, or with
+    /// nothing queued, it is history navigation exactly as before. A cleared
+    /// draft still comes first.
+    #[test]
+    fn up_takes_back_the_newest_queued_message_before_history() {
+        let mut b = Bindings::default();
+        b.set_display(false, false, 2);
+        assert_eq!(
+            decide(Bind::RecallDraft, state(""), &mut b, Instant::now()),
+            Edit::LeaveReadline,
+            "a leftover queue turns Up into the take-back key"
+        );
+        assert_eq!(b.drain(), vec![Action::TakeBackQueue]);
+        assert_eq!(
+            decide(Bind::RecallDraft, state("typed"), &mut b, Instant::now()),
+            Edit::FallThrough,
+            "with text in the line Up is not the take-back key"
+        );
+        assert!(b.drain().is_empty());
+        b.keep_draft("recall me".to_string());
+        assert_eq!(
+            decide(Bind::RecallDraft, state(""), &mut b, Instant::now()),
+            Edit::Insert("recall me".to_string()),
+            "the cleared draft is recalled before the queue"
+        );
+        assert_eq!(
+            decide(Bind::RecallDraft, state(""), &mut b, Instant::now()),
+            Edit::LeaveReadline,
+            "then the queue"
+        );
+        b.set_display(false, false, 0);
+        assert_eq!(
+            decide(Bind::RecallDraft, state(""), &mut b, Instant::now()),
+            Edit::FallThrough,
+            "no queue: Up is history"
+        );
+    }
+
     #[test]
     fn action_keys_leave_readline_and_record_once() {
         for (bind, action) in [
@@ -1108,6 +1157,43 @@ mod tests {
         assert_eq!(b.take_prompt_mode(), Some(AppMode::Coordinator));
     }
 
+    /// Found in the review: `/mode coordinator` is deliberately ungated
+    /// while the coordinator feature is off by default, so the ring goes
+    /// Coordinator → Agent. A row composed for `coordinator` was padded to
+    /// 0 (the ring's widest label is the shorter one), and relabelled to
+    /// `agent` it came back 6 columns narrower than the prompt rustyline
+    /// measured — its cursor tracked 6 columns off the input.
+    #[test]
+    fn a_coordinator_row_relabelled_to_agent_keeps_its_width() {
+        let mut b = Bindings::default();
+        b.set_prompt_row(
+            &status_row(AppMode::Coordinator),
+            AppMode::Coordinator,
+            false,
+            &icons().mode,
+        );
+        let prompt = format!("{}\n❯ typed", b.padded_prompt_row());
+        let composed_row = prompt.split_once('\n').unwrap().0.to_string();
+        let composed = visible_columns(&composed_row);
+
+        assert_eq!(
+            decide(Bind::ShiftTab, state("typed"), &mut b, Instant::now()),
+            Edit::Repaint
+        );
+        let repainted = b
+            .repainted_prompt(&prompt)
+            .expect("coordinator → agent repaints");
+        let head = repainted.split_once('\n').unwrap().0;
+        assert_eq!(
+            visible_columns(head),
+            composed,
+            "coordinator → agent changed the row's width\ncomposed:  {}\nrepainted: {}",
+            composed_row.replace(' ', "·"),
+            head.replace(' ', "·")
+        );
+        assert!(head.contains(&status::mode_segment(AppMode::Agent, &icons().mode)));
+    }
+
     #[test]
     fn repainting_the_status_row_keeps_the_prompt_width() {
         // The layout and the cursor rustyline tracks come from the composed
@@ -1251,6 +1337,23 @@ mod tests {
         assert_eq!(
             b.status_hint("", None).as_deref(),
             Some("  · Ctrl+S restores the stashed prompt · Up recalls the cleared draft")
+        );
+        b.set_display(false, false, 2);
+        assert_eq!(
+            b.status_hint("", None).as_deref(),
+            Some(
+                "  · Ctrl+S restores the stashed prompt · Up recalls the cleared draft · 2 queued message(s) — Up takes the newest back"
+            )
+        );
+        // Once the draft is recalled, the leftovers alone still say so.
+        assert_eq!(
+            decide(Bind::RecallDraft, state(""), &mut b, Instant::now()),
+            Edit::Insert("cleared".to_string())
+        );
+        b.stash = None;
+        assert_eq!(
+            b.status_hint("", None).as_deref(),
+            Some("  · 2 queued message(s) — Up takes the newest back")
         );
         assert!(
             b.status_hint("typing", None).is_none(),

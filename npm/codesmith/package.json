@@ -1,7 +1,7 @@
 {
   "name": "codesmith",
-  "version": "0.12.0",
-  "codesmithBinaryVersion": "0.12.0",
+  "version": "0.13.0",
+  "codesmithBinaryVersion": "0.13.0",
   "description": "Install and run CodeSmith, the agentic terminal for open-source and open-weight coding models, from GitHub release artifacts.",
   "author": "camilesing",
   "license": "MIT",

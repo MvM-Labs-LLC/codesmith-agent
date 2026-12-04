@@ -241,7 +241,8 @@ assets, handled by gondolin). Commands run as `gondolin exec --sock`
 subprocesses, so output streams and exit codes are the subprocess's own.
 Its known limitations: interactive/tty/stdin unsupported; a killed
 command's guest-side survival is gondolin's socket-mode behavior (the VM
-stops at engine shutdown); network "on" maps to `--allow-host '*'` (the
+stops when the backend is dropped at a normal exit; a SIGKILLed CLI
+leaves it running); network "on" maps to `--allow-host '*'` (the
 CodeSmith vocabulary is on/off — mapping `[sandbox.network] allow` onto
 gondolin's per-host allowlist is a follow-up). Install via
 `npm install -g @earendil-works/gondolin` (QEMU required).
@@ -261,6 +262,16 @@ Semantics shared by every backend:
   `--read-only` (the container fs stays ephemeral). Host file tools and
   the container agree because every mount uses the same path on both
   sides.
+- **A protected file on a case-insensitive host is refused, not promised.**
+  The read-only re-mount of a protected control-plane file (`AGENTS.md`,
+  …) protects one exact spelling of its name. On a filesystem that folds
+  case — the APFS, NTFS and exFAT defaults, so macOS out of the box —
+  `agents.md` reaches the same host file through the writable workspace
+  mount. The container family (`docker`, `gvisor`, `firecracker`) and
+  `gondolin` probe the host filesystem and refuse such a `workspace-write`
+  run with `SANDBOX_UNAVAILABLE` before anything starts, instead of
+  reporting a protection the mounts do not deliver. The alternatives the
+  refusal names: the local sandbox backend, or a case-sensitive volume.
 - **Background tasks join the normal machinery.** The container backends
   implement the sandbox task plane: task ids, `exec_shell_wait` polling,
   output spill, kill, and the foreground poll loop all work unchanged
@@ -275,9 +286,9 @@ Semantics shared by every backend:
   `danger-full-access` policy never rides the sandbox auto-allow even
   with a backend set.
 - **Orphan hygiene.** Task containers carry a per-engine `codesmith.engine`
-  label plus a stable `codesmith.sandbox` product label. Engine shutdown
-  sweeps this instance's own containers (running tasks included);
-  `prepare()` reaps *exited* product-labelled containers left behind by
+  label plus a stable `codesmith.sandbox` product label. The manager's drop
+  path kills its live tasks; `prepare()` reaps *exited* product-labelled
+  containers left behind by
   crashed CLIs — the exited-only filter never touches another running
   instance's live tasks, and a dead CLI's still-running leftovers are
   reaped once they finish.

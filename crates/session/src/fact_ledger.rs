@@ -562,7 +562,12 @@ fn scrub_credentials(text: &str) -> String {
         const URL_USERINFO: &str =
             r#"([a-z][a-z0-9+.\-]*://)[^\s:/@"']+:[^\s@"']+(@[a-z0-9.\-])"#;
         const AUTH_TOKEN: &str = r"(?i)\b(bearer|basic)\s+[A-Za-z0-9._~+/=\-]{8,}";
-        const SECRET_ASSIGNMENT: &str = r#"(?i)\b(api[_-]?key|apikey|secret|password|passwd|access[_-]?token|auth[_-]?token|client[_-]?secret)['"]?(\s*[=:]\s*)['"]?[^\s'"]{8,}"#;
+        // Segment-aware: `_` is a word character, so a `\b` before the
+        // keyword never matched `POSTGRES_PASSWORD=` / `GITHUB_TOKEN=` /
+        // `AWS_SECRET_ACCESS_KEY=`. The keyword is a `_`/`-`-separated
+        // segment of the name (`max_tokens=4096` stays: "tokens" is not
+        // "token"), and the name may continue after it (`…_SECRET_KEY`).
+        const SECRET_ASSIGNMENT: &str = r#"(?i)(\b(?:[a-z0-9_-]*[_-])?(?:api[_-]?key|access[_-]?key|secret|password|passwd|token)(?:[_-][a-z0-9_-]*)?['"]?)(\s*[=:]\s*)['"]?[^\s'"]{8,}"#;
         const AWS_KEY: &str = r"\b(?:AKIA|ASIA)[0-9A-Z]{16}\b";
         const SK_KEY: &str = r"\bsk-[A-Za-z0-9_\-]{16,}";
         [
@@ -717,6 +722,14 @@ mod tests {
 
         assert_eq!(ledger.accumulate(std::iter::once(&m), None), 1);
         assert_eq!(ledger.accumulate(std::iter::once(&m), None), 0);
+        // The case-insensitive half of the name: a case variant of the same
+        // failure line is the same entry.
+        let upper = result_msg("ERROR: BOOM");
+        assert_eq!(
+            ledger.accumulate(std::iter::once(&upper), None),
+            0,
+            "the dedup key is case-insensitive"
+        );
     }
 
     #[test]
@@ -773,6 +786,21 @@ mod tests {
             failures < 120,
             "capacity eviction must have dropped failures (kept {failures})"
         );
+        // Oldest first: the survivors are the tail of the run.
+        assert!(
+            !ledger
+                .entries
+                .iter()
+                .any(|e| e.text.contains("failure number 0 ")),
+            "the oldest failure must be evicted first"
+        );
+        assert!(
+            ledger
+                .entries
+                .iter()
+                .any(|e| e.text.contains("failure number 119 ")),
+            "the newest failure must outlive the eviction"
+        );
     }
 
     #[test]
@@ -820,14 +848,19 @@ mod tests {
     #[test]
     fn block_cap_counts_across_message_content_blocks() {
         // FACT_BLOCKS_PER_MESSAGE is a per-message cap: a message with
-        // several ToolResult blocks must not capture 3 × blocks.
+        // several ToolResult blocks must not capture 3 × blocks. Every
+        // block offers more fences than the whole message may keep: with
+        // one fence per block, a per-block counter also added 3.
         let mut ledger = FactLedger::default();
         let message = Message {
             role: "user".to_string(),
             content: (0..3)
                 .map(|i| ContentBlock::ToolResult {
                     tool_use_id: format!("t{i}"),
-                    content: format!("```json\n{{\"part\": {i}}}\n```"),
+                    content: (0..3)
+                        .map(|j| format!("```json\n{{\"part\": {i}-{j}}}\n```"))
+                        .collect::<Vec<_>>()
+                        .join("\n"),
                     is_error: None,
                     content_blocks: None,
                 })
@@ -837,6 +870,16 @@ mod tests {
         let added = ledger.accumulate(std::iter::once(&message), None);
 
         assert_eq!(added, FACT_BLOCKS_PER_MESSAGE);
+        // The cap stops at the first block that fills it: the two later
+        // blocks contribute nothing.
+        assert_eq!(ledger.entries.len(), FACT_BLOCKS_PER_MESSAGE);
+        for (j, entry) in ledger.entries.iter().enumerate() {
+            assert_eq!(
+                entry.text,
+                format!("{{\"part\": 0-{j}}}"),
+                "only the first block's fences are kept"
+            );
+        }
     }
 
     #[test]
@@ -879,6 +922,35 @@ mod tests {
         assert_eq!(
             scrub_credentials("key AKIAIOSFODNN7EXAMPLE"),
             "key [REDACTED]"
+        );
+        // Prefixed names — the ordinary `.env` spellings — used to pass
+        // through: `_` is a word character, so `\b` never matched before
+        // the keyword.
+        let env = scrub_credentials(
+            "POSTGRES_PASSWORD=s3cretpassw0rd GITHUB_TOKEN=ghp_abcdefghijklmnop \
+             AWS_SECRET_ACCESS_KEY=wJalrXUtnFEMIK7MDENG MY_APP_PRIVATE_TOKEN=ghp_qrstuvwxyz012345",
+        );
+        for secret in [
+            "s3cretpassw0rd",
+            "ghp_abcdefghijklmnop",
+            "wJalrXUtnFEMIK7MDENG",
+            "ghp_qrstuvwxyz012345",
+        ] {
+            assert!(!env.contains(secret), "{secret} survived: {env}");
+        }
+        // The name stays, as with the bare spellings.
+        for name in [
+            "POSTGRES_PASSWORD=",
+            "GITHUB_TOKEN=",
+            "AWS_SECRET_ACCESS_KEY=",
+            "MY_APP_PRIVATE_TOKEN=",
+        ] {
+            assert!(env.contains(name), "{name} was dropped: {env}");
+        }
+        // A name that merely contains the word is not a secret.
+        assert_eq!(
+            scrub_credentials("max_tokens=4096 context_window=200000"),
+            "max_tokens=4096 context_window=200000"
         );
         // Benign text passes through untouched.
         assert_eq!(

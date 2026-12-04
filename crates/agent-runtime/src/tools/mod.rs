@@ -17,13 +17,12 @@
 //!   framework-core `codesmith_agent::tools::Tool` (ROADMAP §E)
 //! - `extension` — bridges an extension's `ToolDefinition` onto `ToolSpec`
 //!   (ROADMAP §F1; mirrors `framework_adapter`'s wrap pattern)
-//! - Utility modules (`arg_repair`, `schema_sanitize`, …)
+//! - Utility modules (`schema_sanitize`, …)
 //!
 //! Concrete `impl ToolSpec` blocks live in the downstream `codesmith-tool-impls`
 //! crate so agent-runtime never depends on them (avoiding a circular dependency).
 
 pub mod approval_cache;
-pub mod arg_repair;
 pub mod automation_types;
 pub mod cargo_failure_summary;
 pub mod diff_format;

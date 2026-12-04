@@ -297,23 +297,27 @@ pub fn cache(state: &ReplState, arg: Option<&str>) {
 
 /// `/diff` — working-tree changes via `git diff` (worktree vs index; no
 /// session-start baseline is captured).
-pub fn diff(state: &ReplState) {
-    let Some(mut name_only_cmd) = Git::command() else {
+pub async fn diff(state: &ReplState) {
+    // `git diff` on a large worktree or a slow mount takes seconds: the two
+    // children are awaited, not run inline on the REPL's runtime worker.
+    let Some(mut name_only_cmd) = Git::tokio_command() else {
         println!("{} git not found on PATH", "✗".red());
         return;
     };
-    let Some(mut stat_cmd) = Git::command() else {
+    let Some(mut stat_cmd) = Git::tokio_command() else {
         println!("{} git not found on PATH", "✗".red());
         return;
     };
-    let name_only = name_only_cmd
-        .args(["diff", "--name-only"])
-        .current_dir(&state.workspace)
-        .output();
-    let stat = stat_cmd
-        .args(["diff", "--stat"])
-        .current_dir(&state.workspace)
-        .output();
+    let (name_only, stat) = tokio::join!(
+        name_only_cmd
+            .args(["diff", "--name-only"])
+            .current_dir(&state.workspace)
+            .output(),
+        stat_cmd
+            .args(["diff", "--stat"])
+            .current_dir(&state.workspace)
+            .output()
+    );
     match (name_only, stat) {
         (Ok(name), Ok(stat_output)) => {
             // `.output()` only errors on spawn failure — a non-git
@@ -510,11 +514,19 @@ pub async fn retry(state: &mut ReplState) {
         return;
     }
     println!("retrying: {}", truncate_for_display(&input, 50));
-    // The previous exchange is drained — a failed resubmission restores it
-    // (locally and in the engine) instead of losing it permanently.
-    if let Err(err) = super::super::submit(state, input).await {
-        println!("{} retry failed: {err}", "✗".red());
-        restore_exchange(state, removed).await;
+    // The previous exchange is drained — a resubmission that fails, or that
+    // a `message_submit` hook blocks, restores it (locally and in the
+    // engine) instead of losing it permanently.
+    match super::super::submit(state, input).await {
+        Ok(true) => {}
+        Ok(false) => {
+            println!("{}", "↩ the previous exchange is back".dimmed());
+            restore_exchange(state, removed).await;
+        }
+        Err(err) => {
+            println!("{} retry failed: {err}", "✗".red());
+            restore_exchange(state, removed).await;
+        }
     }
 }
 
@@ -534,6 +546,7 @@ mod tests {
 
     fn test_repl_state() -> ReplState {
         let options = crate::app_state::InteractiveOptions {
+            load_project_presets: false,
             model: "test-model".to_string(),
             workspace: std::env::temp_dir(),
             config_path: None,
@@ -632,8 +645,9 @@ mod tests {
         system_prompt(&state);
     }
 
+    /// Print-only: which window the table shows is not read back.
     #[test]
-    fn cache_table_rejects_non_numeric_arg_and_prints_history() {
+    fn cache_table_prints_history_whatever_the_argument() {
         let mut state = test_repl_state();
         state.session.turn_cache_history = std::collections::VecDeque::from(vec![
             crate::app_state::TurnCacheRecord {
@@ -656,18 +670,18 @@ mod tests {
         cache(&state, None);
     }
 
-    #[test]
-    fn diff_reports_failure_outside_a_git_repository() {
+    /// Print-only: `diff` says which branch ran, and nothing here reads it.
+    #[tokio::test]
+    async fn diff_does_not_panic_outside_a_git_repository() {
         let tmp = tempfile::tempdir().expect("tempdir");
         let mut state = test_repl_state();
         state.workspace = tmp.path().to_path_buf();
-        // A plain tempdir is not a git worktree: both git invocations exit
-        // non-zero and the handler must say so instead of "no changes".
-        diff(&state);
+        diff(&state).await;
     }
 
-    #[test]
-    fn diff_reports_clean_tree_inside_an_empty_repository() {
+    /// Print-only, and needs `git` on PATH: without it the test returns.
+    #[tokio::test]
+    async fn diff_does_not_panic_on_a_clean_tree() {
         let tmp = tempfile::tempdir().expect("tempdir");
         let git_ok = std::process::Command::new("git")
             .arg("init")
@@ -681,11 +695,12 @@ mod tests {
         }
         let mut state = test_repl_state();
         state.workspace = tmp.path().to_path_buf();
-        diff(&state);
+        diff(&state).await;
     }
 
+    /// Print-only: which message `/edit` prints is not read back.
     #[test]
-    fn edit_prints_last_user_message_only_when_nonempty() {
+    fn edit_prints_for_a_blank_and_a_non_blank_last_message() {
         let mut state = test_repl_state();
         state.api_messages = Arc::new(vec![
             user_message("first question"),
@@ -743,6 +758,44 @@ mod tests {
         state.api_messages = Arc::new(vec![user_message("   ")]);
         retry(&mut state).await; // whitespace-only user turn → nothing to retry
         assert_eq!(state.api_messages.len(), 1);
+    }
+
+    /// A `message_submit` hook that blocks the resubmission must not cost
+    /// the drained exchange: `submit` reports that nothing was sent, and
+    /// `/retry` puts the exchange back.
+    #[cfg(not(windows))]
+    #[tokio::test]
+    async fn retry_restores_the_exchange_when_a_hook_blocks_the_resubmission() {
+        use codesmith_agent_runtime::hooks::HookEvent;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let script = dir.path().join("block.sh");
+        std::fs::write(&script, "exit 2\n").expect("hook script");
+        let mut state = test_repl_state();
+        state.hooks = crate::hooks::HookExecutor::new(
+            crate::hooks::HooksConfig {
+                hooks: vec![crate::hooks::Hook::new(
+                    HookEvent::MessageSubmit,
+                    &format!("sh {}", script.display()),
+                )],
+                enabled: true,
+                default_timeout_secs: None,
+                working_dir: None,
+            },
+            dir.path().to_path_buf(),
+        );
+        state.api_messages = Arc::new(vec![
+            user_message("the question"),
+            assistant_message("the answer"),
+        ]);
+
+        retry(&mut state).await;
+
+        assert_eq!(
+            state.api_messages.len(),
+            2,
+            "a blocked resubmission must not lose the exchange"
+        );
     }
 
     #[test]

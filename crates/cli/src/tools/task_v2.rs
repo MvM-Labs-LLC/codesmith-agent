@@ -24,6 +24,14 @@ pub use codesmith_agent_runtime::tool_state::task_v2::{
 #[allow(dead_code)]
 const VERIFICATION_NUDGE_THRESHOLD: u32 = 3;
 
+/// A task worker's panic or cancellation surfaces as a tool failure that
+/// names it.
+fn worker_failed(err: tokio::task::JoinError) -> ToolError {
+    ToolError::ExecutionFailed {
+        message: format!("task worker failed: {err}"),
+    }
+}
+
 // === TaskV2CreateTool ===
 
 pub struct TaskV2CreateTool {
@@ -123,11 +131,30 @@ impl ToolSpec for TaskV2CreateTool {
             .and_then(|v| v.as_str())
             .map(|s| s.to_string());
 
-        let status_str = input
-            .get("status")
-            .and_then(|v| v.as_str())
-            .unwrap_or("pending");
-        let status = TaskV2Status::from_str_opt(status_str).unwrap_or(TaskV2Status::Pending);
+        // Tool input is not schema-validated, so the enum in `input_schema`
+        // is documentation only: an unknown word is refused here instead of
+        // silently creating a pending task. `deleted` is not a state a new
+        // task can be in (`list_tasks` would hide it forever).
+        let status_str = match input.get("status") {
+            None => "pending".to_string(),
+            Some(v) => v
+                .as_str()
+                .map(str::to_string)
+                .ok_or_else(|| ToolError::invalid_input(format!("invalid status {v}")))?,
+        };
+        let status = match TaskV2Status::from_str_opt(&status_str) {
+            Some(TaskV2Status::Deleted) => {
+                return Err(ToolError::invalid_input(
+                    "invalid status \"deleted\": a new task cannot start deleted",
+                ));
+            }
+            Some(status) => status,
+            None => {
+                return Err(ToolError::invalid_input(format!(
+                    "invalid status {status_str:?}"
+                )));
+            }
+        };
 
         let owner = input
             .get("owner")
@@ -157,21 +184,33 @@ impl ToolSpec for TaskV2CreateTool {
         let metadata = input.get("metadata").cloned();
 
         let subject_display = subject.clone();
-        let mut manager = self.manager.lock().unwrap_or_else(|e| e.into_inner());
-        let task_id = manager
-            .create_task(
-                subject,
-                description,
-                active_form,
-                Some(status),
-                owner,
-                blocked_by,
-                blocks,
-                metadata,
-            )
+        // The store is blocking fs + flock work under a std Mutex: every
+        // manager call runs on the blocking pool, and the hook — a child
+        // process the executor waits on, up to its timeout — never runs
+        // with the manager lock held.
+        let task_id = {
+            let manager = self.manager.clone();
+            tokio::task::spawn_blocking(move || {
+                manager
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .create_task(
+                        subject,
+                        description,
+                        active_form,
+                        Some(status),
+                        owner,
+                        blocked_by,
+                        blocks,
+                        metadata,
+                    )
+            })
+            .await
+            .map_err(worker_failed)?
             .map_err(|e| ToolError::ExecutionFailed {
                 message: format!("Failed to create task: {e}"),
-            })?;
+            })?
+        };
 
         // Fire TaskCreated hook (can block creation with exit code 2)
         if let Some(hook_executor) = &context.runtime.hook_executor
@@ -181,16 +220,32 @@ impl ToolSpec for TaskV2CreateTool {
                 .with_tool_name("task_create_v2")
                 .with_task_id(&task_id)
                 .with_task_subject(&subject_display)
-                .with_task_status(status_str);
-            let results = hook_executor.execute(crate::hooks::HookEvent::TaskCreated, &hook_ctx);
+                .with_task_status(status_str.as_str());
+            let hook_executor = std::sync::Arc::clone(hook_executor);
+            let results = tokio::task::spawn_blocking(move || {
+                hook_executor.execute(crate::hooks::HookEvent::TaskCreated, &hook_ctx)
+            })
+            .await
+            .map_err(worker_failed)?;
             for result in &results {
                 if result.exit_code == Some(2) {
-                    // Rollback: delete the just-created task
-                    manager
-                        .delete_task(&task_id)
-                        .map_err(|e| ToolError::ExecutionFailed {
-                            message: format!("Failed to rollback task creation: {e}"),
-                        })?;
+                    // Rollback: remove the just-created task AND the links
+                    // it added to its blockers — the raw delete left task
+                    // 1 saying `blocks: ["2"]` for a task that no longer
+                    // exists.
+                    let manager = self.manager.clone();
+                    let task_id = task_id.clone();
+                    tokio::task::spawn_blocking(move || {
+                        manager
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .soft_delete_task(&task_id)
+                    })
+                    .await
+                    .map_err(worker_failed)?
+                    .map_err(|e| ToolError::ExecutionFailed {
+                        message: format!("Failed to rollback task creation: {e}"),
+                    })?;
                     let reason = result.stderr.lines().next().unwrap_or("no reason given");
                     return Ok(ToolResult::error(format!(
                         "Task creation blocked by hook: {reason}"
@@ -298,19 +353,33 @@ impl ToolSpec for TaskV2UpdateTool {
             .ok_or_else(|| ToolError::missing_field("task_id"))?
             .to_string();
 
-        let status = input
-            .get("status")
-            .and_then(|v| v.as_str())
-            .and_then(TaskV2Status::from_str_opt);
+        // An unknown status is refused: ignored, the update reported
+        // success and the task was never marked done.
+        let status = match input.get("status") {
+            None => None,
+            Some(v) => Some(
+                v.as_str()
+                    .and_then(TaskV2Status::from_str_opt)
+                    .ok_or_else(|| ToolError::invalid_input(format!("invalid status {v}")))?,
+            ),
+        };
 
-        // Handle deletion as a special case
+        // Handle deletion as a special case (the store is blocking file
+        // work: on the pool)
         if status == Some(TaskV2Status::Deleted) {
-            let mut manager = self.manager.lock().unwrap_or_else(|e| e.into_inner());
-            manager
-                .soft_delete_task(&task_id)
-                .map_err(|e| ToolError::ExecutionFailed {
-                    message: format!("Failed to delete task {task_id}: {e}"),
-                })?;
+            let manager = self.manager.clone();
+            let task_id_owned = task_id.to_string();
+            tokio::task::spawn_blocking(move || {
+                manager
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .soft_delete_task(&task_id_owned)
+            })
+            .await
+            .map_err(worker_failed)?
+            .map_err(|e| ToolError::ExecutionFailed {
+                message: format!("Failed to delete task {task_id}: {e}"),
+            })?;
             return Ok(ToolResult::success(format!(
                 "Task {task_id} deleted and references cleaned up"
             )));
@@ -361,24 +430,35 @@ impl ToolSpec for TaskV2UpdateTool {
 
         let completed = status == Some(TaskV2Status::Completed);
 
-        let mut manager = self.manager.lock().unwrap_or_else(|e| e.into_inner());
-        let updated = manager
-            .update_task(
-                &task_id,
-                status,
-                owner,
-                subject,
-                description,
-                active_form,
-                metadata_merge,
-                add_blocks,
-                add_blocked_by,
-            )
+        let updated = {
+            let manager = self.manager.clone();
+            let task_id_owned = task_id.clone();
+            tokio::task::spawn_blocking(move || {
+                manager
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .update_task(
+                        &task_id_owned,
+                        status,
+                        owner,
+                        subject,
+                        description,
+                        active_form,
+                        metadata_merge,
+                        add_blocks,
+                        add_blocked_by,
+                    )
+            })
+            .await
+            .map_err(worker_failed)?
             .map_err(|e| ToolError::ExecutionFailed {
                 message: format!("Failed to update task {task_id}: {e}"),
-            })?;
+            })?
+        };
 
-        // Fire TaskCompleted hook when status transitions to completed (observer-only)
+        // Fire TaskCompleted hook when status transitions to completed
+        // (observer-only). A child process the executor waits on: on the
+        // pool, and with no manager guard held.
         if completed
             && let Some(hook_executor) = &context.runtime.hook_executor
             && hook_executor.has_hooks_for_event(crate::hooks::HookEvent::TaskCompleted)
@@ -388,7 +468,11 @@ impl ToolSpec for TaskV2UpdateTool {
                 .with_task_id(&updated.id)
                 .with_task_subject(&updated.subject)
                 .with_task_status("completed");
-            let _ = hook_executor.execute(crate::hooks::HookEvent::TaskCompleted, &hook_ctx);
+            let hook_executor = std::sync::Arc::clone(hook_executor);
+            let _ = tokio::task::spawn_blocking(move || {
+                hook_executor.execute(crate::hooks::HookEvent::TaskCompleted, &hook_ctx)
+            })
+            .await;
         }
 
         // Send mailbox notification when owner changes
@@ -468,12 +552,19 @@ impl ToolSpec for TaskV2GetTool {
             .and_then(|v| v.as_str())
             .ok_or_else(|| ToolError::missing_field("task_id"))?;
 
-        let manager = self.manager.lock().unwrap_or_else(|e| e.into_inner());
-        let record = manager
-            .get_task(task_id)
-            .map_err(|e| ToolError::ExecutionFailed {
-                message: format!("Failed to get task {task_id}: {e}"),
-            })?;
+        let manager = self.manager.clone();
+        let task_id_owned = task_id.to_string();
+        let record = tokio::task::spawn_blocking(move || {
+            manager
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .get_task(&task_id_owned)
+        })
+        .await
+        .map_err(worker_failed)?
+        .map_err(|e| ToolError::ExecutionFailed {
+            message: format!("Failed to get task {task_id}: {e}"),
+        })?;
 
         let content =
             serde_json::to_string_pretty(&record).map_err(|e| ToolError::ExecutionFailed {
@@ -527,12 +618,18 @@ impl ToolSpec for TaskV2ListTool {
         _input: serde_json::Value,
         _context: &ToolContext,
     ) -> Result<ToolResult, ToolError> {
-        let manager = self.manager.lock().unwrap_or_else(|e| e.into_inner());
-        let tasks = manager
-            .list_tasks()
-            .map_err(|e| ToolError::ExecutionFailed {
-                message: format!("Failed to list tasks: {e}"),
-            })?;
+        let manager = self.manager.clone();
+        let tasks = tokio::task::spawn_blocking(move || {
+            manager
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .list_tasks()
+        })
+        .await
+        .map_err(worker_failed)?
+        .map_err(|e| ToolError::ExecutionFailed {
+            message: format!("Failed to list tasks: {e}"),
+        })?;
 
         if tasks.is_empty() {
             return Ok(ToolResult::success("No tasks."));
@@ -584,10 +681,16 @@ mod tests {
     /// `TaskV2Manager` persists under `codesmith_home()/tasks/{list_id}` —
     /// redirect `CODESMITH_HOME` into a scratch dir so no test touches the
     /// real user state. The env lock serializes env-mutating tests.
+    ///
+    /// Field order is load-bearing (fields drop in declaration order): the
+    /// env guard drops first and restores `CODESMITH_HOME` while the lock is
+    /// still held and the dir still exists; the lock goes last. Released
+    /// ahead of the guard, it let the next env-locking test start against a
+    /// deleted dir and lose its own `CODESMITH_HOME` to the late restore.
     struct ScratchEnv {
+        _home_guard: EnvVarGuard,
         _home: tempfile::TempDir,
         _lock: std::sync::MutexGuard<'static, ()>,
-        _home_guard: EnvVarGuard,
     }
 
     fn scratch_env() -> ScratchEnv {
@@ -597,9 +700,9 @@ mod tests {
         std::fs::create_dir_all(&codesmith_home).expect("create codesmith home");
         let home_guard = EnvVarGuard::set("CODESMITH_HOME", &codesmith_home);
         ScratchEnv {
+            _home_guard: home_guard,
             _home: home,
             _lock: lock,
-            _home_guard: home_guard,
         }
     }
 
@@ -789,6 +892,106 @@ mod tests {
             .await
             .expect_err("get also requires task_id");
         assert!(err.to_string().contains("task_id"), "{err}");
+    }
+
+    /// Tool input is not schema-validated, so a slip like `in-progress`
+    /// used to be ignored: the update reported success and nothing changed.
+    #[tokio::test]
+    async fn task_v2_rejects_an_unknown_status_on_update_and_create() {
+        let _env = scratch_env();
+        let manager = scratch_manager("status");
+        let ctx = scratch_context();
+        TaskV2CreateTool::new(manager.clone())
+            .execute(json!({"subject": "s", "description": "d"}), &ctx)
+            .await
+            .expect("create");
+
+        let err = TaskV2UpdateTool::new(manager.clone())
+            .execute(json!({"task_id": "1", "status": "in-progress"}), &ctx)
+            .await
+            .expect_err("a hyphenated status is refused");
+        assert!(err.to_string().contains("invalid status"), "{err}");
+        let record = manager
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get_task("1")
+            .expect("task 1 survives");
+        assert_eq!(record.status, TaskV2Status::Pending, "nothing changed");
+
+        let err = TaskV2CreateTool::new(manager.clone())
+            .execute(
+                json!({"subject": "s2", "description": "d", "status": "complete"}),
+                &ctx,
+            )
+            .await
+            .expect_err("an unknown create status is refused");
+        assert!(err.to_string().contains("invalid status"), "{err}");
+        let err = TaskV2CreateTool::new(manager.clone())
+            .execute(
+                json!({"subject": "s3", "description": "d", "status": "deleted"}),
+                &ctx,
+            )
+            .await
+            .expect_err("a new task cannot start deleted");
+        assert!(err.to_string().contains("deleted"), "{err}");
+    }
+
+    /// A `task_created` hook that blocks a creation (exit 2) rolls the
+    /// task back — including the link it added to its blocker. The raw
+    /// delete left task 1 saying `blocks: ["2"]` for a task that was gone.
+    #[tokio::test]
+    async fn task_v2_hook_blocked_creation_leaves_no_dangling_link() {
+        let _env = scratch_env();
+        let manager = scratch_manager("rollback");
+        TaskV2CreateTool::new(manager.clone())
+            .execute(
+                json!({"subject": "blocker", "description": "d"}),
+                &scratch_context(),
+            )
+            .await
+            .expect("task 1 is created with no hook attached");
+
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let script = tmp.path().join("block.sh");
+        std::fs::write(&script, "exit 2\n").expect("hook script");
+        let mut ctx = scratch_context();
+        ctx.runtime.hook_executor = Some(std::sync::Arc::new(crate::hooks::HookExecutor::new(
+            crate::hooks::HooksConfig {
+                hooks: vec![crate::hooks::Hook::new(
+                    codesmith_agent_runtime::hooks::HookEvent::TaskCreated,
+                    &format!("sh {}", script.display()),
+                )],
+                enabled: true,
+                default_timeout_secs: None,
+                working_dir: None,
+            },
+            tmp.path().to_path_buf(),
+        )));
+
+        let blocked = TaskV2CreateTool::new(manager.clone())
+            .execute(
+                json!({"subject": "blocked", "description": "d", "blocked_by": ["1"]}),
+                &ctx,
+            )
+            .await
+            .expect("a blocked creation is a tool result, not an error");
+        assert!(
+            blocked.content.contains("blocked by hook"),
+            "{}",
+            blocked.content
+        );
+
+        let store = manager.lock().unwrap_or_else(|e| e.into_inner());
+        let blocker = store.get_task("1").expect("task 1 survives");
+        assert!(
+            blocker.blocks.is_empty(),
+            "no dangling link: {:?}",
+            blocker.blocks
+        );
+        assert!(
+            store.get_task("2").is_err(),
+            "the blocked task is not left on disk"
+        );
     }
 
     #[tokio::test]

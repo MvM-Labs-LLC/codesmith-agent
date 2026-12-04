@@ -22,26 +22,13 @@ const AUTO_COMPACT_BUFFER_TOKENS: u32 = 13_000;
 /// provider's prompt-too-long rejection before clean auto-compaction fires.
 pub const SMALL_CONTEXT_WINDOW_TOKENS: u32 = 200_000;
 /// Conservative input estimators scale raw token-counter sums by
-/// numerator/denominator (3/2) to absorb undercounting. The small-window
-/// compaction trigger divides by the same factor (see
-/// [`compaction_threshold_for_model`]) so it fires while the conservative
-/// estimate still fits the preflight budget. Agent-runtime's estimators share
-/// these constants so the two directions cannot drift apart. The large-window
-/// compaction cap below lives here for the same reason: one shared policy
-/// constant instead of per-crate copies.
+/// numerator/denominator (3/2) to absorb undercounting. The compaction
+/// trigger is divided by the same factor against the preflight input budget
+/// (see [`compaction_threshold_for_window`]) so it fires while the
+/// conservative estimate still fits that budget. Agent-runtime's estimators
+/// share these constants so the two directions cannot drift apart.
 pub const CONSERVATIVE_ESTIMATE_NUMERATOR: usize = 3;
 pub const CONSERVATIVE_ESTIMATE_DENOMINATOR: usize = 2;
-/// Windows at or above this size cap the automatic-compaction trigger at a
-/// proportional ratio of the window (`LARGE_WINDOW_THRESHOLD_RATIO_*`): the
-/// fixed summary-reserve + buffer (33K) does not scale with the window, so
-/// on very large windows the post-trigger remaining budget is too thin for
-/// one large tool result or estimator drift.
-pub const LARGE_CONTEXT_WINDOW_TOKENS: u32 = 400_000;
-/// Proportional cap for the large-window tier: trigger at ≤ 4/5 of the raw
-/// window on [`LARGE_CONTEXT_WINDOW_TOKENS`]+ windows. Integer pair, same
-/// style as `CONSERVATIVE_ESTIMATE_*`, so the cap stays exact without f32.
-pub const LARGE_WINDOW_THRESHOLD_RATIO_NUMERATOR: usize = 4;
-pub const LARGE_WINDOW_THRESHOLD_RATIO_DENOMINATOR: usize = 5;
 
 // === Core Message Types ===
 
@@ -436,41 +423,185 @@ fn auto_compact_effective_window(window: u32, model: &str) -> u32 {
     window.saturating_sub(reserve)
 }
 
-/// Derive the automatic compaction threshold from the effective context window.
+// === Context input budget ===
+//
+// The one input-side budget of a turn. It lived in agent-runtime's
+// `engine/context.rs` and moved here when the automatic-compaction trigger
+// needed it as well (the trigger is derived in this crate, the
+// provider-aware output reservation one crate downstream), so the trigger
+// and the capacity preflight call one function instead of each keeping a
+// copy of the reservations. `engine/context.rs` keeps the provider branch
+// and re-exports [`TURN_MAX_OUTPUT_TOKENS`].
+
+/// Max output tokens requested for normal agent turns. Generous on purpose:
+/// V4 thinking models can produce tens of thousands of reasoning tokens on
+/// hard prompts before the visible reply, and DeepSeek V4 ships with a 1M
+/// context window. v0.7.5 keeps this cap fixed instead of silently lowering
+/// `max_tokens` near pressure; hard-cycle/preflight checks reserve this budget
+/// plus safety headroom before sending the next request.
+pub const TURN_MAX_OUTPUT_TOKENS: u32 = 262_144;
+
+/// Safe max output tokens sent in the API request. This must be low enough to
+/// work with providers that have smaller context limits than the model's native
+/// window (e.g., self-hosted vLLM/SGLang with `--max-model-len 131072`).
+/// Large-output providers can opt into higher caps through provider capability
+/// metadata or explicit user overrides.
+pub const API_MAX_OUTPUT_TOKENS: u32 = 65_536;
+
+/// Output reserved for a model whose ceiling neither the model table nor a
+/// provider declares. Agent-runtime's provider matrix starts from the same
+/// 4K (`config_types::provider_capability`).
+pub const DEFAULT_MODEL_MAX_OUTPUT_TOKENS: u32 = 4_096;
+
+/// Context windows at or above this size reserve the full
+/// [`TURN_MAX_OUTPUT_TOKENS`] (262K) when computing the internal input budget,
+/// leaving room for V4-class interleaved thinking. Below it, the reservation
+/// falls back to what the request actually asks for, so a smaller
+/// self-hosted window does not underflow to a negative budget.
+const INTERNAL_BUDGET_LARGE_WINDOW_THRESHOLD: u32 = 500_000;
+
+/// Reserve additional headroom to avoid hitting provider hard limits.
+const CONTEXT_HEADROOM_TOKENS: usize = 1024;
+
+/// Extra preflight headroom for sub-[`SMALL_CONTEXT_WINDOW_TOKENS`]
+/// windows: 1% of the window. Small-window providers hard-reject on context
+/// length and the default Heuristic token counter can undercount dense
+/// (e.g. CJK) content, so the preflight should trip slightly before the
+/// provider does; scaling with the window keeps the margin meaningful at
+/// 128K (≈1,280 tokens) without swallowing a meaningful slice of a tiny
+/// (e.g. 8K self-hosted) window. Windows at or above the cutoff keep the
+/// plain headroom, so the default deepseek (1M) budget is unchanged.
+const SMALL_WINDOW_EXTRA_HEADROOM_PERCENT: usize = 100;
+
+fn small_window_extra_headroom_tokens(window_tokens: u32) -> usize {
+    usize::try_from(window_tokens).unwrap_or(0) / SMALL_WINDOW_EXTRA_HEADROOM_PERCENT
+}
+
+fn context_headroom_for_window(window_tokens: u32) -> usize {
+    if window_tokens < SMALL_CONTEXT_WINDOW_TOKENS {
+        CONTEXT_HEADROOM_TOKENS + small_window_extra_headroom_tokens(window_tokens)
+    } else {
+        CONTEXT_HEADROOM_TOKENS
+    }
+}
+
+/// `window − reserved_output − headroom`. Windows below
+/// [`SMALL_CONTEXT_WINDOW_TOKENS`] additionally reserve
+/// [`small_window_extra_headroom_tokens`] (see there for why).
+fn input_budget_from_window_and_output(window_tokens: u32, reserved_output: u32) -> Option<usize> {
+    let window = usize::try_from(window_tokens).ok()?;
+    let output = usize::try_from(reserved_output).ok()?;
+    window
+        .checked_sub(output)
+        .and_then(|v| v.checked_sub(context_headroom_for_window(window_tokens)))
+}
+
+fn reserved_output_for_input_budget(window_tokens: u32, fallback_output: u32) -> u32 {
+    let reserved = if window_tokens >= INTERNAL_BUDGET_LARGE_WINDOW_THRESHOLD {
+        TURN_MAX_OUTPUT_TOKENS
+    } else {
+        fallback_output
+    };
+    // An env override (`CODESMITH_MAX_OUTPUT_TOKENS=65536` against an 8K
+    // Ollama window) larger than the window makes the input budget
+    // `checked_sub` to `None` — silently disabling every preflight and
+    // emergency-recovery path. Degrade the budget instead: reserve at most
+    // window-minus-headroom.
+    let headroom = u32::try_from(context_headroom_for_window(window_tokens)).unwrap_or(0);
+    let ceiling = window_tokens.saturating_sub(headroom);
+    reserved.min(ceiling)
+}
+
+/// Input-side token budget against a resolved context window: the window
+/// minus the reserved turn output and headroom
+/// ([`reserved_output_for_input_budget`] picks the reservation). The engine's
+/// capacity preflight, emergency recovery and capacity trimming trip against
+/// it, and [`compaction_threshold_for_window`] keeps the clean trigger under
+/// it — one budget for both.
 ///
-/// Trigger when the summarizable portion approaches the effective input window,
-/// leaving a 13K safety buffer for turn metadata, tool schemas, and estimator
-/// drift. Unknown models use a conservative 128K-class fallback.
+/// `request_output_cap` is what a request may ask the API to emit
+/// (`effective_max_output_tokens_for_window` in agent-runtime): the only
+/// provider-dependent input the budget takes.
+#[must_use]
+pub fn context_input_budget_from_request_output(
+    window_tokens: u32,
+    request_output_cap: u32,
+) -> Option<usize> {
+    input_budget_from_window_and_output(
+        window_tokens,
+        reserved_output_for_input_budget(window_tokens, request_output_cap),
+    )
+}
+
+/// Derive the automatic compaction trigger for `model` from its table window.
 ///
-/// Windows below [`SMALL_CONTEXT_WINDOW_TOKENS`] tighten the trigger by the
-/// inverse of the conservative estimator's 3/2 scale: the capacity preflight
-/// compares a `raw × 3/2` estimate against `window − reserved_output −
-/// headroom`, so a raw-unit trigger above that budget would let emergency
-/// recovery (or the provider's context-length rejection) do the work instead
-/// of clean automatic compaction. At or above the cutoff the fixed-buffer
-/// formula applies, and windows at or above [`LARGE_CONTEXT_WINDOW_TOKENS`]
-/// additionally cap the trigger at 4/5 of the window so the post-trigger
-/// headroom scales with the window.
+/// Table-only: with no provider in sight the output reservation is the
+/// table's own cap ([`table_request_output_cap`]). A host that knows the
+/// provider and the endpoint's real window goes through
+/// [`compaction_threshold_for_window`] with the request's real output cap
+/// instead; that is the production path. Unknown models use a conservative
+/// 128K-class fallback.
 #[must_use]
 pub fn compaction_threshold_for_model(model: &str) -> usize {
     let Some(window) = context_window_for_model(model) else {
         return DEFAULT_COMPACTION_TOKEN_THRESHOLD;
     };
-    compaction_threshold_for_window(window, model)
+    compaction_threshold_for_window(window, model, table_request_output_cap(model))
 }
 
-/// The same trigger for a caller-supplied window.
+/// The output the model table says a request may ask for: the id's own cap,
+/// else the shared 4K default, under [`API_MAX_OUTPUT_TOKENS`].
+fn table_request_output_cap(model: &str) -> u32 {
+    max_output_tokens_for_model(model)
+        .unwrap_or(DEFAULT_MODEL_MAX_OUTPUT_TOKENS)
+        .min(API_MAX_OUTPUT_TOKENS)
+}
+
+/// The automatic compaction trigger for a resolved `window`, in raw
+/// token-counter units: the unscaled sum the compaction estimators take
+/// before the conservative 3/2 factor.
 ///
 /// For deployments that know the endpoint's real window — a gateway alias
 /// whose backend model the name heuristics cannot see — so the override drives
 /// the trigger instead of [`context_window_for_model`]'s guess. `model` still
 /// feeds [`max_output_tokens_for_model`] (the summary reserve) and nothing else.
 ///
-/// Windows at or above [`LARGE_CONTEXT_WINDOW_TOKENS`] are capped at 4/5 of
-/// the raw window: the fixed 33K reserve + buffer does not scale, so an
-/// uncapped 1M window would leave only 33K of post-trigger headroom.
+/// Two terms bound the trigger and the smaller one wins:
+///
+/// * the table formula: `window − summary reserve − 13K buffer`, divided by
+///   the conservative 3/2 below [`SMALL_CONTEXT_WINDOW_TOKENS`]. It leaves
+///   room for the summary response and for estimator drift.
+/// * the capacity preflight's budget. When the conservative estimate
+///   `raw × 3/2` exceeds `window − reserved output − headroom`
+///   ([`context_input_budget_from_request_output`]) the engine compacts by
+///   force — no working-set pins, no `SessionBeforeCompact`, no pluggable
+///   strategy, and it spends one of the turn's two recovery attempts. On
+///   windows of 200K and up the table formula alone sat above that budget,
+///   so the forced path always got there first. The trigger is therefore
+///   capped at `(budget − 13K) × 2/3`: the largest raw-unit value whose
+///   conservative estimate fits with 13K to spare.
+///
+/// `request_output_cap` is what a request may ask the API to emit
+/// (`effective_max_output_tokens_for_window` in agent-runtime) — the only
+/// provider-dependent input the budget takes. Windows at or above 500K
+/// reserve [`TURN_MAX_OUTPUT_TOKENS`] instead of it.
+///
+/// The 13K is [`AUTO_COMPACT_BUFFER_TOKENS`], the buffer the table formula
+/// subtracts from the window. At the first step of a turn — no usage anchor,
+/// the pure estimate — the preflight also counts the system prompt and the
+/// per-message framing (both unscaled) and the thinking blocks of tool-call
+/// messages, none of which the trigger measures; with no margin it tripped
+/// first from a few thousand raw tokens below the trigger.
+///
+/// Known limitation: the spare 13K is fixed. It covers the base prompt and
+/// the framing of a transcript of a few hundred messages; a longer system
+/// prompt, a transcript of many short messages (12 tokens of framing each)
+/// or a thinking tail next to the kept-recent messages can still trip the
+/// preflight first. A budget no larger than the buffer — a window whose
+/// request output cap leaves it under 13K of input — keeps no margin: the
+/// cap is the budget itself, as it was before the margin existed.
 #[must_use]
-pub fn compaction_threshold_for_window(window: u32, model: &str) -> usize {
+pub fn compaction_threshold_for_window(window: u32, model: &str, request_output_cap: u32) -> usize {
     let effective_window = auto_compact_effective_window(window, model);
     let base = usize::try_from(effective_window.saturating_sub(AUTO_COMPACT_BUFFER_TOKENS))
         .unwrap_or(DEFAULT_COMPACTION_TOKEN_THRESHOLD);
@@ -479,12 +610,22 @@ pub fn compaction_threshold_for_window(window: u32, model: &str) -> usize {
     } else {
         base
     };
-    if window >= LARGE_CONTEXT_WINDOW_TOKENS {
-        let cap = window as usize * LARGE_WINDOW_THRESHOLD_RATIO_NUMERATOR
-            / LARGE_WINDOW_THRESHOLD_RATIO_DENOMINATOR;
-        return threshold.min(cap);
+    match context_input_budget_from_request_output(window, request_output_cap) {
+        Some(budget) => {
+            let buffer = usize::try_from(AUTO_COMPACT_BUFFER_TOKENS).unwrap_or(0);
+            // A budget that cannot hold the buffer keeps no margin rather than
+            // capping the trigger at zero: at zero the session would compact on
+            // every step, and the budget alone still bounds the trigger.
+            let cap = if budget > buffer {
+                (budget - buffer) * CONSERVATIVE_ESTIMATE_DENOMINATOR
+                    / CONSERVATIVE_ESTIMATE_NUMERATOR
+            } else {
+                budget * CONSERVATIVE_ESTIMATE_DENOMINATOR / CONSERVATIVE_ESTIMATE_NUMERATOR
+            };
+            threshold.min(cap)
+        }
+        None => threshold,
     }
-    threshold
 }
 
 /// Compaction threshold keyed by model and caller-supplied effort tier.
@@ -691,47 +832,139 @@ mod tests {
 
     #[test]
     fn small_window_models_tighten_compaction_threshold() {
-        // (108K effective − 13K buffer) × 2/3. Must sit below the preflight
-        // trip point: budget 122,880 conservative ÷ 1.5 ≈ 81,920 raw.
+        // (108K effective − 13K buffer) × 2/3 = 63,333, already under the
+        // preflight bound ((121,600 − 13,000) ÷ 1.5 = 72,400 raw), so the
+        // budget bound leaves it alone.
         assert_eq!(compaction_threshold_for_model("deepseek-v3.2-128k"), 63_333);
         assert_eq!(compaction_threshold_for_model("deepseek-chat"), 63_333);
         assert_eq!(compaction_threshold_for_model("test-128k"), 63_333);
     }
 
+    /// The regression: on windows of 200K and up the table formula (window −
+    /// 33K) sat above what the capacity preflight lets through, so the forced
+    /// emergency compaction always fired before the clean trigger. For every
+    /// window and every request output cap, the trigger's conservative
+    /// estimate fits the preflight budget — and wherever the budget is what
+    /// bounds the trigger, with the 13K buffer to spare, because the
+    /// preflight also counts the system prompt and framing that the trigger
+    /// does not.
     #[test]
-    fn mid_and_large_window_models_keep_compaction_threshold() {
-        // Mid-band windows keep the fixed-buffer formula; the 1M window is
-        // capped at 4/5 of the window (next test).
-        assert_eq!(compaction_threshold_for_model("deepseek-v4-pro"), 800_000);
-        assert_eq!(
-            compaction_threshold_for_model("claude-sonnet-4-20250514"),
-            167_000
-        );
-        // 202,752 window sits in the 200K..500K mid band — fixed buffer only.
-        assert_eq!(compaction_threshold_for_model("z-ai/glm-5.1"), 169_752);
+    fn compaction_trigger_never_exceeds_the_preflight_budget() {
+        let buffer = usize::try_from(AUTO_COMPACT_BUFFER_TOKENS).unwrap_or(0);
+        for window in [
+            1_000_000u32,
+            500_000,
+            400_000,
+            262_144,
+            202_752,
+            200_000,
+            131_072,
+            128_000,
+            64_000,
+            8_000,
+        ] {
+            for request_output_cap in [4_096u32, 8_192, 65_536, 262_144] {
+                for model in [
+                    "deepseek-v4-pro",
+                    "claude-sonnet-4-5",
+                    "totally-unknown-model-xyz",
+                ] {
+                    let threshold =
+                        compaction_threshold_for_window(window, model, request_output_cap);
+                    let budget =
+                        context_input_budget_from_request_output(window, request_output_cap)
+                            .expect("a u32 window always has a budget");
+                    let estimate = threshold * CONSERVATIVE_ESTIMATE_NUMERATOR
+                        / CONSERVATIVE_ESTIMATE_DENOMINATOR;
+                    assert!(
+                        estimate <= budget,
+                        "{model} @ {window} (request cap {request_output_cap}): trigger \
+                         {threshold} × 3/2 exceeds the preflight budget {budget}"
+                    );
+                    // A budget that holds the buffer leaves all of it spare; one
+                    // that cannot holds none and only has to stay within budget.
+                    let spare_needed = if budget > buffer { buffer } else { 0 };
+                    assert!(
+                        budget.saturating_sub(estimate) >= spare_needed,
+                        "{model} @ {window} (request cap {request_output_cap}): trigger \
+                         {threshold} leaves {} under the preflight budget {budget}, less than \
+                         the {spare_needed} the preflight's uncounted overhead needs",
+                        budget.saturating_sub(estimate)
+                    );
+                }
+            }
+        }
     }
 
     #[test]
-    fn large_window_compaction_threshold_caps_at_four_fifths() {
-        // >=400K windows cap the trigger at 4/5 of the raw window: the fixed
-        // 33K summary-reserve + buffer does not scale with the window, so an
-        // uncapped 1M window would leave only 33K of post-trigger headroom —
-        // one large tool result or estimator drift could reach provider
-        // rejection before clean auto-compaction fires.
+    fn compaction_trigger_stays_positive_when_the_budget_cannot_hold_the_buffer() {
+        // A 64K window whose request output cap leaves it under 13K of input
+        // budget cannot spare the buffer. The cap is then the budget itself,
+        // so the trigger is budget × 2/3 — not the 0 a saturated subtraction
+        // gives, at which the session would compact on every step.
+        let budget = context_input_budget_from_request_output(64_000, 50_000)
+            .expect("a u32 window always has a budget");
+        assert!(
+            budget <= usize::try_from(AUTO_COMPACT_BUFFER_TOKENS).unwrap(),
+            "the case needs a budget the buffer does not fit in, got {budget}"
+        );
+        let threshold = compaction_threshold_for_window(64_000, "claude-sonnet-4-5", 50_000);
         assert_eq!(
-            compaction_threshold_for_window(400_000, "claude-sonnet-4-5"),
-            320_000
+            threshold,
+            budget * CONSERVATIVE_ESTIMATE_DENOMINATOR / CONSERVATIVE_ESTIMATE_NUMERATOR
+        );
+        assert!(threshold > 0, "a zero trigger compacts on every step");
+    }
+
+    #[test]
+    fn compaction_trigger_tracks_the_preflight_budget_on_mid_and_large_windows() {
+        // 500K and up reserve the full 262K turn output whatever the request
+        // asks for, and the cap keeps the 13K buffer under the budget:
+        // (1,000,000 − 262,144 − 1,024 − 13,000) × 2/3 and
+        // (500,000 − 262,144 − 1,024 − 13,000) × 2/3.
+        assert_eq!(compaction_threshold_for_model("deepseek-v4-pro"), 482_554);
+        assert_eq!(
+            compaction_threshold_for_window(1_000_000, "deepseek-v4-pro", 8_192),
+            482_554
         );
         assert_eq!(
-            compaction_threshold_for_window(1_000_000, "deepseek-v4-pro"),
-            800_000
+            compaction_threshold_for_window(500_000, "claude-sonnet-4-5", 8_192),
+            149_221
         );
-        assert_eq!(compaction_threshold_for_model("deepseek-v4-pro"), 800_000);
-        // One token below the cutoff keeps the fixed-buffer formula:
-        // 399_999 − 20_000 reserve − 13_000 buffer.
+        // Below 500K the preflight reserves the request's own output cap:
+        // a 200K window gives (200,000 − 8,192 − 1,024 − 13,000) × 2/3 at
+        // 8,192 and 121,253 at 4,096. The table formula (167,000) no longer
+        // decides.
         assert_eq!(
-            compaction_threshold_for_window(399_999, "claude-sonnet-4-5"),
-            366_999
+            compaction_threshold_for_window(200_000, "glm-5.3", 8_192),
+            118_522
+        );
+        assert_eq!(
+            compaction_threshold_for_window(200_000, "glm-5.3", 4_096),
+            121_253
+        );
+        assert_eq!(
+            compaction_threshold_for_window(400_000, "claude-sonnet-4-5", 8_192),
+            251_856
+        );
+        // The table-only entry reserves the table's own cap (4K when it has
+        // none) and reads the same.
+        assert_eq!(
+            compaction_threshold_for_model("claude-sonnet-4-20250514"),
+            121_253
+        );
+        assert_eq!(compaction_threshold_for_model("z-ai/glm-5.1"), 123_088);
+        // 128K is not regressed: its table trigger (63,333) already sat under
+        // the cap ((121,600 − 13,000) × 2/3 = 72,400) and stays the binding
+        // term — until the request cap is large enough that the cap binds
+        // ((60,160 − 13,000) × 2/3 = 31,440 at 65,536).
+        assert_eq!(
+            compaction_threshold_for_window(128_000, "deepseek-chat", 4_096),
+            63_333
+        );
+        assert_eq!(
+            compaction_threshold_for_window(128_000, "deepseek-chat", 65_536),
+            31_440
         );
     }
 
@@ -743,29 +976,16 @@ mod tests {
     }
 
     #[test]
-    fn window_supplied_threshold_matches_the_model_lookup() {
-        // A caller that supplies the window (a gateway's `context_window`
-        // override) must get the same formula as the table lookup — one
-        // implementation, two entry points.
-        for model in [
-            "deepseek-v4-pro",
-            "claude-sonnet-4-20250514",
-            "z-ai/glm-5.1",
-            "deepseek-v3.2-128k",
-            "tiny-8k",
-        ] {
-            let window = context_window_for_model(model).expect(model);
-            assert_eq!(
-                compaction_threshold_for_window(window, model),
-                compaction_threshold_for_model(model),
-                "threshold diverged for {model}"
-            );
-        }
-        // An overridden window really moves the trigger: 64K on a claude id that
-        // would otherwise resolve to 200K (64_000 − 20_000 reserve − 13_000
-        // buffer, then the small-window 2/3 tightening).
+    fn an_overridden_window_moves_the_trigger() {
+        // 64K on a claude id that would otherwise resolve to 200K
+        // (64_000 − 20_000 reserve − 13_000 buffer, then the small-window 2/3
+        // tightening; the budget bound sits above it either way).
         assert_eq!(
-            compaction_threshold_for_window(64_000, "claude-sonnet-4-5"),
+            compaction_threshold_for_window(64_000, "claude-sonnet-4-5", 4_096),
+            20_666
+        );
+        assert_eq!(
+            compaction_threshold_for_window(64_000, "claude-sonnet-4-5", 8_192),
             20_666
         );
     }
@@ -776,22 +996,22 @@ mod tests {
             auto_compact_effective_window_for_model("deepseek-v4-pro"),
             Some(980_000)
         );
-        assert_eq!(compaction_threshold_for_model("deepseek-v4-pro"), 800_000);
+        assert_eq!(compaction_threshold_for_model("deepseek-v4-pro"), 482_554);
     }
 
     #[test]
     fn replacement_compaction_uses_provider_neutral_threshold_for_effort() {
         assert_eq!(
             compaction_threshold_for_model_and_effort("deepseek-v4-pro", Some("off")),
-            800_000
+            482_554
         );
         assert_eq!(
             compaction_threshold_for_model_and_effort("deepseek-v4-pro", Some("high")),
-            800_000
+            482_554
         );
         assert_eq!(
             compaction_threshold_for_model_and_effort("deepseek-v4-pro", Some("max")),
-            800_000
+            482_554
         );
     }
 
@@ -803,7 +1023,7 @@ mod tests {
         );
         assert_eq!(
             compaction_threshold_for_model_and_effort("claude-sonnet-4-20250514", Some("max")),
-            167_000
+            121_253
         );
         assert_eq!(
             compaction_threshold_for_model_and_effort("unknown-model", Some("max")),
@@ -815,11 +1035,48 @@ mod tests {
     fn replacement_compaction_defaults_to_effective_window_when_effort_unknown() {
         assert_eq!(
             compaction_threshold_for_model_and_effort("deepseek-v4-pro", None),
-            800_000
+            482_554
         );
         assert_eq!(
             compaction_threshold_for_model_and_effort("deepseek-v4-pro", Some("unknown")),
-            800_000
+            482_554
+        );
+    }
+
+    #[test]
+    fn small_window_budget_adds_extra_preflight_headroom() {
+        // Sub-200K windows reserve 1% of the window as extra headroom so the
+        // preflight trips before the provider hard-rejects (the Heuristic
+        // counter can undercount dense content).
+        assert_eq!(
+            input_budget_from_window_and_output(128_000, 4_096),
+            Some(128_000 - 4_096 - CONTEXT_HEADROOM_TOKENS - 1_280)
+        );
+        // Windows at or above the cutoff keep the plain headroom: the
+        // boundary window itself (200K) and the default deepseek 1M budget
+        // are unchanged.
+        assert_eq!(
+            input_budget_from_window_and_output(200_000, 8_192),
+            Some(200_000 - 8_192 - CONTEXT_HEADROOM_TOKENS)
+        );
+        assert_eq!(
+            input_budget_from_window_and_output(1_000_000, TURN_MAX_OUTPUT_TOKENS),
+            Some(1_000_000 - 262_144 - CONTEXT_HEADROOM_TOKENS)
+        );
+        // Against a request's output cap: windows from 500K reserve the full
+        // turn output whatever the request asks for, and a cap larger than
+        // the window degrades to an empty budget instead of `None`.
+        assert_eq!(
+            context_input_budget_from_request_output(1_000_000, 8_192),
+            Some(1_000_000 - 262_144 - CONTEXT_HEADROOM_TOKENS)
+        );
+        assert_eq!(
+            context_input_budget_from_request_output(200_000, 8_192),
+            Some(200_000 - 8_192 - CONTEXT_HEADROOM_TOKENS)
+        );
+        assert_eq!(
+            context_input_budget_from_request_output(8_000, 262_144),
+            Some(0)
         );
     }
 

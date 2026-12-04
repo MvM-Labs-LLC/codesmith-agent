@@ -500,13 +500,12 @@ mod tests {
     }
 
     /// Over-ceiling knob values warn and fall back: the compiled-default
-    /// behavior the sibling tests pin stays in force.
+    /// behavior the sibling tests pin stays in force. The index is grown past
+    /// the compiled defaults first, so only the fallback reads it as over
+    /// budget — an honored 999_999 / 999_999_999 would accept it.
     #[tokio::test]
     async fn over_ceiling_entrypoint_budgets_fall_back() {
         let tmp = setup_dir();
-        let proposal = "# Agent Memory\n\n\
-             - [Editor](editor.md) — prefers vim\n\
-             - [Rust role](rust-role.md) — User is a Rust developer\n";
         let store = kod_store(&[
             ("max_entrypoint_lines", json!(999_999)),
             ("max_entrypoint_bytes", json!(999_999_999)),
@@ -514,12 +513,36 @@ mod tests {
         store
             .scope({
                 let tmp = tmp.path().to_path_buf();
-                let proposal = proposal.to_string();
                 async move {
+                    let index = tmp.join("MEMORY.md");
+                    let original = fs::read_to_string(&index).unwrap();
+                    // Lines: the index grown one line past the compiled 200.
+                    let mut over_lines = original.clone();
+                    for _ in 0..=MAX_ENTRYPOINT_LINES {
+                        over_lines.push_str("filler prose line\n");
+                    }
+                    // Bytes: one line past the compiled 25_000 (five lines in all).
+                    let over_bytes = format!("{original}{}\n", "x".repeat(MAX_ENTRYPOINT_BYTES));
+
+                    fs::write(&index, over_lines).unwrap();
                     let report = curate_index(&tmp);
-                    assert!(!report.over_line_budget);
+                    assert!(
+                        report.over_line_budget,
+                        "999_999 must fall back to the compiled line budget"
+                    );
                     assert!(!report.over_byte_budget);
-                    assert!(validate_proposed_index(&tmp, &proposal).is_ok());
+                    let err = validate_proposed_index(&tmp, &report.cleaned_index).unwrap_err();
+                    assert!(err.contains("line"), "got: {err}");
+
+                    fs::write(&index, over_bytes).unwrap();
+                    let report = curate_index(&tmp);
+                    assert!(
+                        report.over_byte_budget,
+                        "999_999_999 must fall back to the compiled byte budget"
+                    );
+                    assert!(!report.over_line_budget);
+                    let err = validate_proposed_index(&tmp, &report.cleaned_index).unwrap_err();
+                    assert!(err.contains("byte"), "got: {err}");
                 }
             })
             .await;

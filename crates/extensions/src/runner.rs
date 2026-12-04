@@ -3091,23 +3091,44 @@ mod tests {
     /// second drain on an empty `libraries` + a second drop on an empty
     /// `pending_drop` are no-ops (must not panic).
     ///
-    /// `libraries` is `Mutex<Vec<Library>>` with no pub count accessor by
-    /// design (exposing `Library` would leak `libloading` internals), so the
-    /// semantics are proven behaviourally: idempotent + no panic across the
-    /// drain→drain→drop→drop sequence.
+    /// Observed through `has_pending_drop` and the retirement threshold
+    /// (and, in-module, `libraries` itself — it has no pub accessor by
+    /// design: exposing `Library` would leak `libloading` internals).
     #[cfg(not(windows))]
     #[test]
     fn drain_libraries_to_pending_moves_then_drop_pending_empties() {
         let runner = runner_with_fixture_dylib();
+        assert!(
+            !runner.has_pending_drop(),
+            "nothing is retired before the drain"
+        );
 
         // Drain moves the live `libraries` into `pending_drop` (Library stays
         // alive). A second drain is a no-op (drains an empty Vec).
         runner.drain_libraries_to_pending();
+        assert!(
+            runner.libraries.lock().unwrap().is_empty(),
+            "drain empties `libraries`"
+        );
+        assert!(
+            runner.has_pending_drop(),
+            "drain moves the libraries to pending — it never drops them"
+        );
+        assert!(
+            runner.retired_executor_sweep_threshold().is_some(),
+            "a retirement records the sweep threshold"
+        );
         runner.drain_libraries_to_pending();
+        assert!(runner.has_pending_drop(), "a second drain is a no-op");
 
         // Drop frees the pending Libraries (dylibs unloaded). A second drop
         // on an empty pending is a no-op (must not panic).
         runner.drop_pending();
+        assert!(!runner.has_pending_drop(), "drop empties pending");
+        assert!(
+            runner.retired_executor_sweep_threshold().is_none(),
+            "the completed retirement takes its sweep threshold with it"
+        );
         runner.drop_pending();
     }
 
@@ -3930,8 +3951,10 @@ mod tests {
     /// A handler reading the whole `ExtensionContext` surface through the
     /// runner's `ScopedContext` wrapper: the sync observations delegate to
     /// the bound host context, and the async control methods (abort /
-    /// shutdown / compact / get_context_usage) round-trip too. Covers both
-    /// the wrapper's delegations and the test `Ctx` mock's methods.
+    /// shutdown / compact / get_context_usage) round-trip too. The bound
+    /// context records every control call: a wrapper that dropped a
+    /// delegation would fall back to the trait's `Unimplemented` default,
+    /// which is indistinguishable from an unimplemented mock.
     #[tokio::test]
     async fn handler_context_surface_round_trips() {
         struct ProbingHandler {
@@ -3964,10 +3987,9 @@ mod tests {
                     ctx.shutdown().await.is_ok(),
                     ctx.compact().await.is_ok(),
                 );
-                let usage = ctx.get_context_usage().await;
+                let usage = ctx.get_context_usage().await.map(|u| u.input_tokens);
                 self.seen.lock().unwrap().push(format!(
-                    "abort={abort:?} shutdown={shutdown:?} compact={compact:?} usage_ok={}",
-                    usage.is_ok()
+                    "abort={abort:?} shutdown={shutdown:?} compact={compact:?} usage={usage:?}"
                 ));
                 Ok(HandlerOutcome::Continue)
             }
@@ -3988,13 +4010,62 @@ mod tests {
                 api.on(self.handler.clone())
             }
         }
+        // The bound context: the mock's observations plus a control surface
+        // that answers `Ok` and records each call by name.
+        struct ControlCtx {
+            calls: Arc<Mutex<Vec<&'static str>>>,
+        }
+        #[async_trait]
+        impl ExtensionContext for ControlCtx {
+            fn cwd(&self) -> &Path {
+                Path::new(".")
+            }
+            fn mode(&self) -> ExtensionMode {
+                ExtensionMode::Interactive
+            }
+            fn is_idle(&self) -> bool {
+                true
+            }
+            fn signal(&self) -> CancellationToken {
+                CancellationToken::new()
+            }
+            fn generation(&self) -> u64 {
+                5
+            }
+            async fn abort(&self) -> Result<(), ExtensionError> {
+                self.calls.lock().unwrap().push("abort");
+                Ok(())
+            }
+            async fn shutdown(&self) -> Result<(), ExtensionError> {
+                self.calls.lock().unwrap().push("shutdown");
+                Ok(())
+            }
+            async fn compact(&self) -> Result<(), ExtensionError> {
+                self.calls.lock().unwrap().push("compact");
+                Ok(())
+            }
+            async fn get_context_usage(&self) -> Result<ContextUsage, ExtensionError> {
+                self.calls.lock().unwrap().push("get_context_usage");
+                Ok(ContextUsage {
+                    input_tokens: 11,
+                    output_tokens: 22,
+                    context_window: 99,
+                })
+            }
+        }
+        // `bind_core` holds `Arc<dyn ExtensionCommandContext>`.
+        impl ExtensionCommandContext for ControlCtx {}
+
         runner
             .load(&ProbeExt {
                 handler: Arc::new(ProbingHandler { seen: seen.clone() }),
             })
             .await
             .unwrap();
-        runner.bind_core(Arc::new(Ctx { generation: 5 }));
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        runner.bind_core(Arc::new(ControlCtx {
+            calls: calls.clone(),
+        }));
 
         let _ = runner
             .emit(ExtensionEvent::TurnStart {
@@ -4003,15 +4074,16 @@ mod tests {
             .await;
         let s = seen.lock().unwrap().clone();
         assert_eq!(s.len(), 3, "handler recorded every context read");
-        assert!(s[0].contains("gen=5"), "generation delegated: {}", s[0]);
-        assert_eq!(s[1], "cancelled=false");
-        // The slice-1 `Ctx` mock does not implement the async control
-        // surface, so the trait defaults answer `Unimplemented` — the
-        // wrapper still forwarded the call (that is the contract under
-        // test; the values themselves are the mock's).
         assert_eq!(
-            s[2],
-            "abort=false shutdown=false compact=false usage_ok=false"
+            s[0],
+            r#"cwd="." mode=Interactive idle=true gen=5 main=true"#
+        );
+        assert_eq!(s[1], "cancelled=false");
+        assert_eq!(s[2], "abort=true shutdown=true compact=true usage=Ok(11)");
+        assert_eq!(
+            *calls.lock().unwrap(),
+            ["abort", "shutdown", "compact", "get_context_usage"],
+            "every control call reaches the bound context, in call order"
         );
     }
 
@@ -4193,7 +4265,9 @@ mod tests {
     /// sub-agent view drops dylib-origin replacements (§F5d).
     #[test]
     fn bound_replacements_views_filter_dylib_origin() {
-        struct ReplaceExt;
+        // Each origin replaces a different tool, so the views are read by
+        // target — not by count, which either filter direction satisfies.
+        struct ReplaceExt(&'static str);
         #[async_trait]
         impl Extension for ReplaceExt {
             fn metadata(&self) -> &ExtensionMetadata {
@@ -4201,15 +4275,15 @@ mod tests {
                 &M
             }
             async fn configure(&self, api: &dyn ExtensionApi) -> Result<(), ExtensionError> {
-                api.replace_tool(Box::new(NopReplace))?;
+                api.replace_tool(Box::new(NopReplace(self.0)))?;
                 Ok(())
             }
         }
-        struct NopReplace;
+        struct NopReplace(&'static str);
         #[async_trait]
         impl ToolReplacement for NopReplace {
             fn target(&self) -> &str {
-                "exec_shell"
+                self.0
             }
             async fn execute(
                 &self,
@@ -4224,18 +4298,30 @@ mod tests {
 
         let runner = ExtensionRunner::new();
         let rt = tokio::runtime::Runtime::new().expect("rt");
-        rt.block_on(runner.load(&ReplaceExt))
+        rt.block_on(runner.load(&ReplaceExt("exec_shell")))
             .expect("load compiled-in");
-        rt.block_on(runner.load_as(&ReplaceExt, RegistrationOrigin::Dylib))
+        rt.block_on(runner.load_as(&ReplaceExt("read_file"), RegistrationOrigin::Dylib))
             .expect("load dylib-stamped");
         runner.bind_core(Arc::new(Ctx { generation: 1 }));
 
-        let all = runner.bound_replacements();
-        assert_eq!(all.len(), 2, "main-turn view carries both origins");
-        let subagent = runner.bound_replacements_for_subagents();
+        let all: Vec<String> = runner
+            .bound_replacements()
+            .into_iter()
+            .map(|(target, _)| target)
+            .collect();
         assert_eq!(
-            subagent.len(),
-            1,
+            all,
+            ["exec_shell", "read_file"],
+            "main-turn view carries both origins"
+        );
+        let subagent: Vec<String> = runner
+            .bound_replacements_for_subagents()
+            .into_iter()
+            .map(|(target, _)| target)
+            .collect();
+        assert_eq!(
+            subagent,
+            ["exec_shell"],
             "dylib-origin replacement never mounts in a sub-agent registry"
         );
         runner.clear_replacements();

@@ -43,7 +43,7 @@ use std::sync::Arc;
 
 use anyhow::{bail, Context, Result};
 use axum::extract::{Path, State};
-use axum::http::{header, HeaderValue};
+use axum::http::{header, HeaderMap, HeaderValue};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
@@ -616,32 +616,47 @@ pub async fn open_stream(
         "terminal/attach" => terminal::attach(host, args_of(payload), &tx, uplink).await,
         "terminal/retain" => terminal::retain(host, args_of(payload), &tx).await,
         _ => {
-            let frames = stream_baseline(host, endpoint)
-                .await
-                .map_err(|err| stream_failure("gateway/method-unavailable", err.to_string()))?;
-            for frame in frames {
-                if tx.send(frame).await.is_err() {
-                    return Ok(());
-                }
-            }
-            // Follow semantics: park, pumping live increments, until the
-            // consumer goes away — ending would read as a stream failure.
+            // The live sink registers BEFORE the baseline is drawn: an
+            // increment pushed in between (a settled turn, a model switch, a
+            // queue update) queues on the channel and follows the baseline
+            // instead of reaching every other stream but this one (found in
+            // the desktop: the client held the baseline's values until the
+            // session's next push).
             let (live_tx, mut live_rx) = mpsc::channel::<Value>(16);
             let sink_id = uuid::Uuid::new_v4().to_string();
             host.live_sinks
                 .lock()
                 .await
                 .insert(sink_id.clone(), (endpoint.to_string(), live_tx));
-            loop {
-                let frame = tokio::select! {
-                    frame = live_rx.recv() => match frame {
-                        Some(frame) => frame,
-                        None => break,
-                    },
-                    _ = tx.closed() => break,
-                };
-                if tx.send(frame).await.is_err() {
-                    break;
+            let frames = match stream_baseline(host, endpoint).await {
+                Ok(frames) => frames,
+                Err(err) => {
+                    host.live_sinks.lock().await.remove(&sink_id);
+                    return Err(stream_failure(
+                        "gateway/method-unavailable",
+                        err.to_string(),
+                    ));
+                }
+            };
+            'follow: {
+                for frame in frames {
+                    if tx.send(frame).await.is_err() {
+                        break 'follow;
+                    }
+                }
+                // Follow semantics: park, pumping live increments, until the
+                // consumer goes away — ending would read as a stream failure.
+                loop {
+                    let frame = tokio::select! {
+                        frame = live_rx.recv() => match frame {
+                            Some(frame) => frame,
+                            None => break,
+                        },
+                        _ = tx.closed() => break,
+                    };
+                    if tx.send(frame).await.is_err() {
+                        break;
+                    }
                 }
             }
             host.live_sinks.lock().await.remove(&sink_id);
@@ -710,6 +725,47 @@ async fn stream_baseline(host: &HostState, endpoint: &str) -> Result<Vec<Value>>
         })]),
         other => bail!("codesmith desktop: stream {other} is not implemented yet"),
     }
+}
+
+/// Decode one chunk of a byte stream into text, keeping a trailing
+/// incomplete UTF-8 sequence in `carry` for the next chunk (a multi-byte
+/// character can straddle two reads); an invalid sequence becomes one
+/// replacement character and decoding continues. The SSE line stream and the
+/// terminal's PTY reader share it.
+pub(super) fn decode_utf8_prefix(carry: &mut Vec<u8>, bytes: &[u8]) -> String {
+    carry.extend_from_slice(bytes);
+    let mut out = String::new();
+    let mut rest = carry.as_slice();
+    loop {
+        match std::str::from_utf8(rest) {
+            Ok(text) => {
+                out.push_str(text);
+                rest = &[];
+                break;
+            }
+            Err(err) => {
+                let valid = err.valid_up_to();
+                out.push_str(std::str::from_utf8(&rest[..valid]).unwrap_or(""));
+                match err.error_len() {
+                    // Truncated at the end of the buffer: it may complete
+                    // with the next chunk, which starts from it.
+                    None => {
+                        rest = &rest[valid..];
+                        break;
+                    }
+                    // An invalid sequence: one replacement character, then on.
+                    Some(bad) => {
+                        out.push('\u{FFFD}');
+                        rest = &rest[valid + bad..];
+                    }
+                }
+            }
+        }
+    }
+    let tail = rest.to_vec();
+    carry.clear();
+    carry.extend_from_slice(&tail);
+    out
 }
 
 #[derive(serde::Deserialize)]
@@ -1152,6 +1208,36 @@ async fn drop_bytes_handler(State(host): State<SharedHost>, Path(id): Path<Strin
     }
 }
 
+/// Whether a `Host` header names the loopback interface (with or without a
+/// port).
+fn loopback_host(value: &HeaderValue) -> bool {
+    let Ok(host) = value.to_str() else {
+        return false;
+    };
+    let name = host.rsplit_once(':').map_or(host, |(name, _)| name);
+    name == "127.0.0.1" || name.eq_ignore_ascii_case("localhost")
+}
+
+/// DNS-rebinding gate for every HTTP route. `CorsLayer` labels responses and
+/// answers preflights but never rejects a request: a page that resolves its
+/// own hostname to `127.0.0.1` sends a same-origin fetch whose `Host` is that
+/// name, and the bridge would dispatch it like the page's own call (create a
+/// session anywhere, switch it to `/yolo`, read files). The `Host` must be a
+/// loopback spelling, and an `Origin` — sent by browsers on cross-origin and
+/// POST fetches, absent from local non-browser clients — must be a page
+/// origin (the mux's own check).
+async fn page_gate(
+    headers: HeaderMap,
+    request: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> Response {
+    let host_ok = headers.get(header::HOST).is_some_and(loopback_host);
+    if !host_ok || !mux::origin_allowed(headers.get(header::ORIGIN)) {
+        return axum::http::StatusCode::FORBIDDEN.into_response();
+    }
+    next.run(request).await
+}
+
 /// Serve the bridge on `port`: unary calls on `/api/<endpoint>` (CORS admits
 /// the page origins), every stream on the `/api/remote.mux` WebSocket.
 pub async fn serve_bridge(host: SharedHost, port: u16) -> Result<()> {
@@ -1210,6 +1296,8 @@ fn bridge_router(host: SharedHost) -> Router {
         // canonical base64 (the unary `fileUploads/upload` path) are ~13.7MB
         // of JSON — both past axum's 2MB default.
         .layer(axum::extract::DefaultBodyLimit::max(16 * 1024 * 1024))
+        // Outermost: the gate runs before any route sees the request.
+        .layer(axum::middleware::from_fn(page_gate))
         .with_state(host)
 }
 
@@ -1617,6 +1705,116 @@ mod tests {
             path,
             previous,
         }
+    }
+
+    /// Found in the desktop: each SSE chunk was decoded lossily on its own,
+    /// so a multi-byte character straddling two reads became two replacement
+    /// characters in the live transcript.
+    #[test]
+    fn a_character_split_across_chunks_survives_the_decode() {
+        let mut carry = Vec::new();
+        assert_eq!(decode_utf8_prefix(&mut carry, &[b'a', 0xE4]), "a");
+        assert_eq!(
+            decode_utf8_prefix(&mut carry, &[0xB8, 0xAD, b'b']),
+            "\u{4E2D}b"
+        );
+        assert!(carry.is_empty());
+        // An invalid byte is one replacement character and never stalls the stream.
+        assert_eq!(decode_utf8_prefix(&mut carry, &[0xFF, b'c']), "\u{FFFD}c");
+        assert!(carry.is_empty());
+    }
+
+    /// Found by the test review: the workspace fence was lexical, so a
+    /// directory symlink inside the workspace (shipped in a cloned
+    /// repository, or made by a tool) let `list`, `read` and the `@`
+    /// directory query reach files outside the session workspace.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_directory_symlink_cannot_lead_the_file_routes_outside_the_workspace() {
+        let home = test_home("files-symlink-fence");
+        let outside = home.path.join("outside");
+        std::fs::create_dir_all(&outside).expect("outside dir");
+        std::fs::write(outside.join("secret.txt"), b"outside").expect("secret");
+        let cwd = home.path.join("cwd");
+        std::fs::create_dir_all(&cwd).expect("cwd");
+        std::os::unix::fs::symlink(&outside, cwd.join("link")).expect("symlink");
+        let host = test_host(fake_runtime(cwd.clone()).await, cwd.clone());
+
+        let read = dispatch(
+            &host,
+            "workspaceFiles/read",
+            &json!({ "args": { "workspaceFileScopeId": "thr_a", "path": "link/secret.txt" } }),
+        )
+        .await;
+        assert_eq!(
+            read["error"]["code"],
+            json!("workspace-file/outside-workspace"),
+            "{read}"
+        );
+        let list = dispatch(
+            &host,
+            "workspaceFiles/list",
+            &json!({ "args": { "workspaceFileScopeId": "thr_a", "path": "link" } }),
+        )
+        .await;
+        assert_eq!(
+            list["error"]["code"],
+            json!("workspace-file/outside-workspace"),
+            "{list}"
+        );
+        let references = dispatch(
+            &host,
+            "fileReferences/list",
+            &json!({ "request": { "sessionId": "thr_a", "query": "link/" } }),
+        )
+        .await;
+        assert!(
+            !references.to_string().contains("secret"),
+            "the `@` directory query must not list the outside directory: {references}"
+        );
+
+        // A link that stays inside the workspace is still followed.
+        std::fs::create_dir_all(cwd.join("real")).expect("real dir");
+        std::fs::write(cwd.join("real").join("inner.txt"), b"inner").expect("inner");
+        std::os::unix::fs::symlink("real", cwd.join("inside")).expect("inside link");
+        let inside = dispatch(
+            &host,
+            "workspaceFiles/read",
+            &json!({ "args": { "workspaceFileScopeId": "thr_a", "path": "inside/inner.txt" } }),
+        )
+        .await;
+        assert_eq!(inside["value"]["text"], json!("inner"), "{inside}");
+    }
+
+    /// Found by the test review: the unreadable-file regression test drove
+    /// only `read_page`; the route (`read_inner`) had swallowed the error and
+    /// served an empty page beside the file's real size. This is the route.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn an_unreadable_file_is_refused_by_the_read_route() {
+        use std::os::unix::fs::PermissionsExt as _;
+        if unsafe { libc::getuid() } == 0 {
+            // Root reads a mode-000 file: the refusal cannot be produced.
+            return;
+        }
+        let home = test_home("files-unreadable");
+        let cwd = home.path.join("cwd");
+        std::fs::create_dir_all(&cwd).expect("cwd");
+        let locked = cwd.join("locked.txt");
+        std::fs::write(&locked, b"not for you").expect("file");
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o000)).expect("chmod");
+        let host = test_host(fake_runtime(cwd.clone()).await, cwd);
+        let read = dispatch(
+            &host,
+            "workspaceFiles/read",
+            &json!({ "args": { "workspaceFileScopeId": "thr_a", "path": "locked.txt" } }),
+        )
+        .await;
+        assert_eq!(
+            read["error"]["code"],
+            json!("workspace-file/not-found"),
+            "{read}"
+        );
     }
 
     fn test_host(base_url: String, cwd: std::path::PathBuf) -> SharedHost {
@@ -2164,6 +2362,36 @@ mod tests {
         let read = goals::get(&host, &json!({ "agentId": "thr_a" })).await;
         assert_eq!(read["value"]["phase"], "paused", "{read}");
         assert_eq!(read["value"]["objective"], "ship it", "{read}");
+    }
+
+    /// The restore burst (follow snapshot, projections, control baseline,
+    /// `goals/get`) reaches the first overlay load together: a reader that
+    /// arrives while the file is still being read must wait for it, not
+    /// project from an empty map — a paused goal read as running, a
+    /// `/goal`-created one dropped, until the next push.
+    #[tokio::test]
+    async fn a_first_goal_overlay_load_is_shared_by_concurrent_readers() {
+        let home = test_home("goals-hydrate-race");
+        let cwd = home.path.join("cwd");
+        std::fs::create_dir_all(&cwd).expect("cwd");
+        let host = test_host(fake_runtime(cwd.clone()).await, cwd);
+        let store = host.settings_home().join("desktop").join("goals.json");
+        std::fs::create_dir_all(store.parent().expect("desktop dir")).expect("desktop dir");
+        std::fs::write(
+            &store,
+            json!({ "sessions": { "thr_a": { "paused": true, "pausedGoalId": "goal_item" } } })
+                .to_string(),
+        )
+        .expect("overlay store");
+        let late = async {
+            goals::hydrate(&host).await;
+            host.goal_overlays.lock().await.contains_key("thr_a")
+        };
+        let ((), visible) = tokio::join!(goals::hydrate(&host), late);
+        assert!(
+            visible,
+            "a concurrent first hydrate must see the persisted overlays"
+        );
     }
 
     /// A bridge restart rehydrates `goals.json`: the command goal keeps its

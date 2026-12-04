@@ -1,10 +1,12 @@
 //! Tool system modules and re-exports.
 
 // Tools run inside the interactive REPL. Raw `print!` / `eprintln!`
-// inside this module tree leaks into ratatui's diff-renderer buffer and
-// produces the "scroll demon" regression (#1085 / v0.8.27 follow-up).
+// inside this module tree writes straight to the terminal, around the
+// REPL's own output (the "scroll demon" regression, #1085 / v0.8.27,
+// was first seen against the ratatui TUI this binary no longer ships).
 // Route status/error reporting through `tracing::*` instead — the
-// `runtime_log` subscriber captures it to `~/.codesmith/logs/`.
+// binary's file log (`logging::file_log`) captures it in
+// `~/.codesmith/logs/`.
 //
 // Scope: these denies lint only code lexically defined in `crate::tools`
 // (and they fire under `cargo clippy`, not plain `cargo build`). The
@@ -16,7 +18,6 @@
 
 pub mod agent_memory;
 pub use codesmith_tool_impls::tools::apply_patch;
-pub mod arg_repair;
 pub mod automation;
 pub use codesmith_tool_impls::tools::diagnostics;
 pub mod file;

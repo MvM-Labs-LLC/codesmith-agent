@@ -156,7 +156,7 @@ reload/reconnect。配置编辑会立即写入，但编辑后对模型可见的 
 | 工具 | 定位 |
 |---|---|
 | `team_create` | 创建一个用于协调多个代理的团队：团队配置文件、共享任务目录，当前会话注册为队长。每个队长会话仅一个团队。 |
-| `team_delete` | 移除当前团队及其任务目录；删除前校验没有活跃队友残留。 |
+| `team_delete` | 移除当前团队（或 `team_name` 指定的团队，例如早先会话遗留在磁盘上的团队）及其任务目录；删除前校验没有活跃队友残留。 |
 | `send_message` | 通过基于文件的邮箱向队友发消息——纯文本、广播（`to: "*"`）或结构化协议消息（关机、计划审批、权限请求）。 |
 
 ### 代码审查与召回
@@ -242,7 +242,9 @@ Coordinator 模式下会话自身的工具面是 Router 的：spawn 家族加上
 ### Workflow 编排
 
 `workflow` 工具是模型可写的编排：模型写一段 Python 脚本，它跑在一个
-一次性沙箱内核上，通过注入（在脚本之前）的辅助函数协调子代理。
+一次性内核上，通过注入（在脚本之前）的辅助函数协调子代理。该内核是以用户
+权限运行的普通 `python3` 子进程——没有沙箱——调用需要审批（`Required`，
+与 `exec_shell` 同级）；计划模式下与其他执行代码的工具一样被拒绝。
 
 | 工具 | 定位 |
 |---|---|
@@ -275,6 +277,9 @@ RLM 现在同样是持久化的：
 | `rlm_eval` | 在该会话中运行有界 Python，使用确定性代码和 REPL 内语义辅助函数（如 `sub_query_batch`）。 |
 | `rlm_configure` | 调整输出反馈以及子查询超时/深度。 |
 | `rlm_close` | 关闭 Python 运行时并返回最终会话统计。 |
+
+`rlm_open` 与 `rlm_eval` 的 Python 跑在一个普通的 `python3` 子进程里——
+用户权限、没有沙箱——因此两者都需要审批（`Required`，与 `exec_shell` 同级）。
 
 `rlm_open` 还接受 `session_object`，即 `rlm_session_objects` 返回的
 稳定引用，例如 `session://active/system_prompt`、
@@ -320,7 +325,7 @@ RLM 现在同样是持久化的：
 | 工具 | 每个子任务做什么 | 墙钟时间 | Token 成本 | 上限 |
 |---|---|---|---|---|
 | `agent_open` | 完整子代理循环（规划、工具调用、多轮流式传输，可开启子级） | 分钟级 | 数千 token | 默认并发 10（`[subagents].max_concurrent`，硬上限 20） |
-| `rlm_eval` 辅助函数 `sub_query_batch` | 在活跃 RLM 会话内固定使用 `deepseek-v4-flash` 的一次性非流式 Chat Completions 调用 | 秒级 | 约数百 token | 每次调用 16 |
+| `rlm_eval` 辅助函数 `sub_query_batch` | 在活跃 RLM 会话内走 provider 轻量档模型（DeepSeek 上是 `deepseek-v4-flash`）的一次性非流式 Chat Completions 调用 | 秒级 | 约数百 token | 每次调用 16 |
 
 这些上限出现在各工具的描述和错误消息中，以便模型（和用户）为工作选择
 合适的工具。如果一个子代理足够、但你需要对同一已加载上下文做并行语义

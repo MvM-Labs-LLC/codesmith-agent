@@ -9,6 +9,12 @@
 //! goes non-canonical only for the key tap — see `keys.rs`). See `state.rs`
 //! for the known-limitations note.
 //!
+//! A message a turn never picked up does not go out on its own: it waits at
+//! the prompt, `Up` takes the newest back for editing, and the next
+//! submission sends the rest first (founder decision 2026-11-29, P28-7).
+//! The one exception is what an inbox journal restored at startup, which is
+//! sent before the first prompt as it always was.
+//!
 //! Prompt-time keys live in [`bindings`]. A key handler cannot print or
 //! reach `ReplState`, so it records what to do in a shared cell and the loop
 //! applies it when `readline` returns; the drafted line comes back as the
@@ -44,6 +50,9 @@ use std::path::PathBuf;
 
 use anyhow::{Context as _, Result};
 use colored::Colorize;
+// Trait methods only (`is_empty` on the editor's history): the type is named
+// through `ReplEditor`.
+use rustyline::history::History as _;
 
 use crate::app_state::{InitialInput, InteractiveOptions, ReasoningEffort};
 use crate::config::Config;
@@ -109,7 +118,8 @@ pub async fn run_repl(
     )
     .await?;
     let automations = std::sync::Arc::new(tokio::sync::Mutex::new(
-        crate::automation_manager::AutomationManager::default_location()?,
+        crate::automation_manager::AutomationManager::default_location()?
+            .with_max_run_record_bytes(config.automation_max_run_record_bytes()),
     ));
     let automation_cancel = tokio_util::sync::CancellationToken::new();
     let automation_scheduler = crate::automation_manager::spawn_scheduler(
@@ -121,7 +131,21 @@ pub async fn run_repl(
 
     // Runtime services: shell, tasks, automations, hooks, notifier, index.
     if state.index_service.is_none() {
-        state.index_service = crate::index::build_index_service(&state.workspace, config);
+        // Opening the store is SQLite and filesystem work, and it can wait on
+        // another process's write lock (up to the store's busy timeout) — on
+        // the blocking pool, with the scheduler already live above. A worker
+        // panic degrades to no index, like a failed build.
+        let (workspace, config) = (state.workspace.clone(), config.clone());
+        state.index_service = match tokio::task::spawn_blocking(move || {
+            crate::index::build_index_service(&workspace, &config)
+        })
+        .await
+        {
+            // A setting the registry rejects still fails startup loud; a
+            // worker panic degrades to no index, like a failed build.
+            Ok(built) => built?,
+            Err(_) => None,
+        };
     }
     state.runtime_services = crate::tools::spec::RuntimeToolServices {
         shell_manager: Some(crate::tools::shell::wrap_shell_manager(
@@ -273,7 +297,7 @@ pub async fn run_repl(
     // Round-7 TODO-48 — harvest orphan inbox journals: queued input from a
     // session that crashed before its first persist is offered into this
     // session's queue; journals whose session file is long gone are dropped.
-    let harvested = inbox_journal::harvest_orphans_at_default_location(&mut state);
+    let harvested = inbox_journal::harvest_orphans_at_default_location(&mut state).await;
     if harvested > 0 {
         println!(
             "{}",
@@ -330,12 +354,23 @@ pub async fn run_repl(
     // The edit mode the prompt was built with, so a `/config editor_mode`
     // change can be applied by rebuilding it.
     let mut editor_mode = state.settings.composer_vim_mode.clone();
+    // What the queue holds right now was recovered from an inbox journal at
+    // startup — nothing else has run yet. It keeps its old delivery (the
+    // first block of the loop); see `head_is_recovered`.
+    let mut recovered = state.queued_messages.clone();
     loop {
         if let Some(text) = pending_submit.take() {
             idle_pump.hold().await;
-            if let Err(err) = submit(&mut state, text).await {
-                println!("{} {err}", "✗".red());
-                break;
+            // A message a `message_submit` hook blocked starts no turn.
+            let dispatched = match submit_with_images(&mut state, text, Vec::new()).await {
+                Ok(dispatched) => dispatched,
+                Err(err) => {
+                    println!("{} {err}", "✗".red());
+                    break;
+                }
+            };
+            if !dispatched {
+                continue;
             }
             match pump_to_idle(&mut state, &idle_pump).await {
                 Ok(render::PumpExit::UserQuit | render::PumpExit::EngineGone) => break,
@@ -358,9 +393,21 @@ pub async fn run_repl(
                 "▶ plan approved — continuing into implementation".dimmed()
             );
             idle_pump.hold().await;
-            if let Err(err) = submit(&mut state, PLAN_IMPLEMENTATION_KICKOFF.to_string()).await {
-                println!("{} {err}", "✗".red());
-                break;
+            let dispatched = match submit_with_images(
+                &mut state,
+                PLAN_IMPLEMENTATION_KICKOFF.to_string(),
+                Vec::new(),
+            )
+            .await
+            {
+                Ok(dispatched) => dispatched,
+                Err(err) => {
+                    println!("{} {err}", "✗".red());
+                    break;
+                }
+            };
+            if !dispatched {
+                continue;
             }
             match pump_to_idle(&mut state, &idle_pump).await {
                 Ok(render::PumpExit::UserQuit | render::PumpExit::EngineGone) => break,
@@ -372,16 +419,31 @@ pub async fn run_repl(
             }
         }
 
-        // A message queued mid-turn that the turn never picked up goes out
-        // now, in the order it was typed (the pump steers what it can into
-        // the running turn; these are the leftovers).
-        if !state.queued_messages.is_empty() {
+        // Messages recovered from an inbox journal at startup — a resumed
+        // session's undelivered queue, or orphans of a session that crashed
+        // before its first persist — still go out on their own, as they
+        // always have (the known boundary in `inbox_journal`). A message a
+        // turn of this process left behind does not: it waits at the prompt
+        // for the user (`Up` takes the newest back, the next submission
+        // sends the rest first — `send_leftovers_first`).
+        if head_is_recovered(&recovered, &state.queued_messages) {
             let text = state.queued_messages.remove(0);
-            println!("{}", "▶ sending the queued message".dimmed());
+            recovered.remove(0);
+            println!(
+                "{}",
+                "▶ sending a message recovered from the inbox journal".dimmed()
+            );
             idle_pump.hold().await;
-            if let Err(err) = submit(&mut state, text).await {
-                println!("{} {err}", "✗".red());
-                break;
+            // A message a `message_submit` hook blocked starts no turn.
+            let dispatched = match submit_with_images(&mut state, text, Vec::new()).await {
+                Ok(dispatched) => dispatched,
+                Err(err) => {
+                    println!("{} {err}", "✗".red());
+                    break;
+                }
+            };
+            if !dispatched {
+                continue;
             }
             match pump_to_idle(&mut state, &idle_pump).await {
                 Ok(render::PumpExit::UserQuit | render::PumpExit::EngineGone) => break,
@@ -474,13 +536,20 @@ pub async fn run_repl(
         let mut next_prompt: Option<String> = None;
         for action in actions {
             if action == Action::TakeBackQueue {
-                let queued: Vec<String> = state.queued_messages.drain(..).collect();
-                if !queued.is_empty() {
-                    next_prompt = Some(queued.join("\n"));
-                    println!(
-                        "{}",
-                        format!("↑ took back {} queued message(s)", queued.len()).dimmed()
-                    );
+                // The newest leftover, one per press. It leaves the queue
+                // only because it comes back as the prompt's text; the rest
+                // stay queued for the next press or the next submission.
+                match state.queued_messages.pop() {
+                    Some(text) => {
+                        let still_queued = state.queued_messages.len();
+                        let mut note = "↑ took back the newest queued message".to_string();
+                        if still_queued > 0 {
+                            note.push_str(&format!(" ({still_queued} still queued)"));
+                        }
+                        println!("{}", note.dimmed());
+                        next_prompt = Some(text);
+                    }
+                    None => println!("{}", "— nothing queued".dimmed()),
                 }
                 continue;
             }
@@ -498,9 +567,9 @@ pub async fn run_repl(
                     }
                 };
                 // Compose, never overwrite: a TakeBackQueue earlier in this
-                // drained batch already moved the queued messages into
-                // `next_prompt` — replacing them destroyed messages that
-                // were removed from the queue and never restored.
+                // drained batch already moved a queued message into
+                // `next_prompt` — replacing it destroyed a message that was
+                // removed from the queue and never restored.
                 next_prompt = Some(match next_prompt {
                     Some(queued) if !queued.is_empty() => format!("{queued}\n{edited}"),
                     _ => edited,
@@ -586,9 +655,24 @@ pub async fn run_repl(
         // a shell line never reaches the slash-command table.
         if let Some(command) = shell_mode::command_from_line(trimmed) {
             idle_pump.hold().await;
-            if let Err(err) = run_shell_mode(&mut state, command).await {
-                println!("{} {err}", "✗".red());
+            // The command's output joins the conversation as a message, so
+            // anything left over goes ahead of it, as for a typed line.
+            if state.settings.respond_to_shell_commands
+                && send_leftovers_first(&mut state, &idle_pump).await == LeftoverFlush::Ended
+            {
                 break;
+            }
+            let dispatched = match run_shell_mode(&mut state, command).await {
+                Ok(dispatched) => dispatched,
+                Err(err) => {
+                    println!("{} {err}", "✗".red());
+                    break;
+                }
+            };
+            // No turn was started: pumping would wait for a completion that
+            // cannot come, and only Ctrl+C twice would leave the prompt.
+            if !dispatched {
+                continue;
             }
             match pump_to_idle(&mut state, &idle_pump).await {
                 Ok(render::PumpExit::UserQuit | render::PumpExit::EngineGone) => break,
@@ -623,9 +707,22 @@ pub async fn run_repl(
             }
         }));
         idle_pump.hold().await;
-        if let Err(err) = submit_with_images(&mut state, content, images).await {
-            println!("{} {err}", "✗".red());
+        // Messages left over from the last turn go out ahead of this one, in
+        // the order they were typed — the auto-send the loop used to do at
+        // every turn end, deferred to the moment the user submits again.
+        if send_leftovers_first(&mut state, &idle_pump).await == LeftoverFlush::Ended {
             break;
+        }
+        let dispatched = match submit_with_images(&mut state, content, images).await {
+            Ok(dispatched) => dispatched,
+            Err(err) => {
+                println!("{} {err}", "✗".red());
+                break;
+            }
+        };
+        // A message a `message_submit` hook blocked starts no turn.
+        if !dispatched {
+            continue;
         }
         match pump_to_idle(&mut state, &idle_pump).await {
             Ok(render::PumpExit::UserQuit | render::PumpExit::EngineGone) => break,
@@ -699,6 +796,87 @@ async fn pump_to_idle(
             other => return Ok(other),
         }
     }
+}
+
+/// Whether the message at the head of the queue is one recovered from an
+/// inbox journal at startup. [`run_repl`] snapshots the queue before its
+/// loop and drops the head of the snapshot as each recovered message is
+/// sent, so the two heads agree exactly as long as a recovered message is
+/// next. Anything queued later sits behind them and never matches —
+/// including a leftover typed during a first turn that steered the
+/// recovered ones away, which a plain count would have sent in their place.
+fn head_is_recovered(recovered: &[String], queued: &[String]) -> bool {
+    recovered
+        .first()
+        .is_some_and(|head| queued.first() == Some(head))
+}
+
+/// How [`send_leftovers_first`] ended.
+#[derive(Debug, PartialEq, Eq)]
+enum LeftoverFlush {
+    /// Every leftover that was waiting went out (or was steered into an
+    /// earlier one's turn); the caller's own line may follow.
+    Done,
+    /// The session is over: the user quit during a leftover's turn, the
+    /// engine is gone, or a send failed.
+    Ended,
+}
+
+/// Send the messages left over from the last turn — the ones queued at the
+/// moment the user submits — ahead of the line being submitted, oldest
+/// first, each as a turn of its own. This is the auto-send the loop used to
+/// perform at every turn end, deferred to the next submission so the user
+/// can take a message back first (`Up` on an empty prompt).
+///
+/// Each turn is pumped to its end before the next message is submitted, the
+/// way the loop's own block does it: back-to-back ops leave a gap between
+/// two turns in which the engine reads as idle. A leftover that a previous
+/// leftover's turn already steered in is not sent twice, and whatever is
+/// typed while these turns run belongs after the line the user already
+/// wrote. Nothing is lost on the way out: a send that fails puts its message
+/// back on the queue, and the ones never reached were never taken off it.
+async fn send_leftovers_first(
+    state: &mut ReplState,
+    idle_pump: &unattended::IdlePump,
+) -> LeftoverFlush {
+    let leftovers = state.queued_messages.clone();
+    for text in leftovers {
+        let Some(index) = state
+            .queued_messages
+            .iter()
+            .position(|queued| *queued == text)
+        else {
+            continue;
+        };
+        state.queued_messages.remove(index);
+        idle_pump.hold().await;
+        println!(
+            "{}",
+            "▶ sending a message left over from the last turn".dimmed()
+        );
+        // A message a `message_submit` hook blocked starts no turn (the
+        // hook gate already said so).
+        match submit_with_images(state, text.clone(), Vec::new()).await {
+            Ok(true) => {}
+            Ok(false) => continue,
+            Err(err) => {
+                println!("{} {err}", "✗".red());
+                state.queued_messages.insert(index, text);
+                return LeftoverFlush::Ended;
+            }
+        }
+        match pump_to_idle(state, idle_pump).await {
+            Ok(render::PumpExit::TurnDone) => {}
+            Ok(render::PumpExit::UserQuit | render::PumpExit::EngineGone) => {
+                return LeftoverFlush::Ended;
+            }
+            Err(err) => {
+                println!("{} {err}", "✗".red());
+                return LeftoverFlush::Ended;
+            }
+        }
+    }
+    LeftoverFlush::Done
 }
 
 /// The prompt marker. The accent comes from the theme (and `/color`), so the
@@ -798,7 +976,7 @@ pub(crate) fn assistant_replies(messages: &[crate::models::Message]) -> Vec<(usi
 /// clipboard here takes the whole reply (the picker needs a fullscreen
 /// renderer). `w`-to-file, one of its options, has no equivalent — `/export`
 /// writes the transcript instead.
-pub(crate) fn copy_command(state: &ReplState, arg: &str) {
+pub(crate) async fn copy_command(state: &ReplState, arg: &str) {
     let index: usize = match arg.trim() {
         "" => 1,
         other => match other.parse() {
@@ -818,12 +996,16 @@ pub(crate) fn copy_command(state: &ReplState, arg: &str) {
         );
         return;
     };
-    match crate::clipboard::copy_text(text) {
-        Ok(()) => println!(
+    // The clipboard helper is a child process the caller waits on: off
+    // the runtime, like `copy_draft_text`.
+    let payload = text.to_string();
+    match tokio::task::spawn_blocking(move || crate::clipboard::copy_text(&payload)).await {
+        Ok(Ok(())) => println!(
             "{}",
             format!("copied answer #{index} ({} chars)", text.chars().count()).dimmed()
         ),
-        Err(err) => println!("{} {err}", "✗".red()),
+        Ok(Err(err)) => println!("{} {err}", "✗".red()),
+        Err(err) => println!("{} clipboard worker failed: {err}", "✗".red()),
     }
 }
 
@@ -986,14 +1168,16 @@ pub(crate) fn btw_request_messages(
 /// The command runs unsandboxed because the user typed it (the approval
 /// surface gates what the model runs); `respond_to_shell_commands = false`
 /// makes the run report itself without starting a turn.
-async fn run_shell_mode(state: &mut ReplState, command: &str) -> Result<()> {
+/// `Ok(false)` when no turn was started (the command failed, or
+/// `respond_to_shell_commands = false`): the caller must not then pump.
+async fn run_shell_mode(state: &mut ReplState, command: &str) -> Result<bool> {
     println!("{}", format!("$ {command}").dimmed());
     let (status, output) =
         match super::interactive::shell_mode::run(command, &state.workspace).await {
             Ok(result) => result,
             Err(err) => {
                 println!("{} {err}", "✗".red());
-                return Ok(());
+                return Ok(false);
             }
         };
     if !output.is_empty() {
@@ -1009,11 +1193,12 @@ async fn run_shell_mode(state: &mut ReplState, command: &str) -> Result<()> {
             "respond_to_shell_commands = false: the output is in the transcript but no turn was started"
                 .dimmed()
         );
-        return Ok(());
+        return Ok(false);
     }
-    submit(
+    submit_with_images(
         state,
         super::interactive::shell_mode::transcript_message(command, &status, &output),
+        Vec::new(),
     )
     .await
 }
@@ -1072,10 +1257,7 @@ async fn apply_action(state: &mut ReplState, action: Action) -> Result<()> {
         ),
         Action::StashHint => println!("{}", "— nothing stashed yet".dimmed()),
         Action::DraftCleared => println!("{}", "— draft cleared (Up recalls it)".dimmed()),
-        Action::ExitHint => println!(
-            "{}",
-            "— press Ctrl+D again within a second to quit".dimmed()
-        ),
+        Action::ExitHint => println!("{}", "— press Ctrl+D again within 800 ms to quit".dimmed()),
         Action::StopAllHint => println!(
             "{}",
             "— press Ctrl+X Ctrl+K again within 3 seconds to stop all background work".dimmed()
@@ -1098,9 +1280,8 @@ async fn apply_action(state: &mut ReplState, action: Action) -> Result<()> {
             println!("{}", "keyboard shortcuts:".bold());
             println!("{}", bindings::help_panel().dimmed());
         }
-        Action::TakeBackQueue => println!("{}", "— nothing queued".dimmed()),
         // Handled by the caller, which has the prompt to restore.
-        Action::EditInEditor => {}
+        Action::EditInEditor | Action::TakeBackQueue => {}
         // Handled by the caller, which owns the editor's mirrors.
         Action::CopyPrompt | Action::CopyLine => {}
     }
@@ -1115,11 +1296,23 @@ async fn apply_action(state: &mut ReplState, action: Action) -> Result<()> {
 /// knows and points at `/model` when there is nothing to toggle to.
 async fn cycle_model(state: &mut ReplState) {
     let current = state.model_selection_for_persistence();
-    let configured = state
+    let default = state
         .config
         .default_text_model
         .clone()
-        .filter(|name| !name.trim().is_empty() && *name != current);
+        .filter(|name| !name.trim().is_empty());
+    // To the configured default, and back to the selection the cycle left.
+    // Nothing remembered it, so the second press only found "one id".
+    let configured = match default {
+        Some(default) if default != current => {
+            state.model_before_cycle = Some(state.model.clone());
+            Some(default)
+        }
+        _ => state
+            .model_before_cycle
+            .clone()
+            .filter(|previous| *previous != current),
+    };
     match configured {
         Some(next) => {
             state.set_model_selection(next.clone());
@@ -1237,7 +1430,11 @@ async fn paste_clipboard_image(state: &mut ReplState) {
     use codesmith_agent_runtime::attachments::{AttachmentStore, MAX_ATTACHMENTS_PER_MESSAGE};
     use codesmith_session::store::ContextReferenceSource;
     let next_message = state.api_messages.len();
-    match AttachmentStore::precheck(&path) {
+    // The same per-message cap `/attach` applies: the paste skipped it and
+    // queued a ninth image, reporting "9/8 queued".
+    match AttachmentStore::check_message_count(state.pending_attachments.len() + 1)
+        .and_then(|()| AttachmentStore::precheck(&path))
+    {
         Ok((_, bytes)) => {
             state.pending_attachments.push(path.clone());
             println!(
@@ -1473,26 +1670,50 @@ fn build_editor(
         if let Some(parent) = history.parent() {
             let _ = std::fs::create_dir_all(parent);
         }
-        if editor.load_history(history).is_err() {
-            // Older builds keyed the file with std's DefaultHasher; read the
-            // old file once so recall survives the key change. Before
-            // per-workspace files, history lived in one shared file; the old
-            // files are left alone, and saves go to the new key.
-            let recovered = stale_hash_history_path(&state.workspace)
-                .is_some_and(|stale| editor.load_history(&stale).is_ok());
-            if !recovered && let Some(legacy) = legacy_history_path() {
-                let _ = editor.load_history(&legacy);
-            }
-        }
+        load_history_with_fallback(&mut editor, history, &state.workspace);
     }
     Ok((editor, history))
 }
 
+/// Read `workspace`'s input history: the file at its current location first
+/// and, while that yields no entry, every older layout, newest first.
+///
+/// Storage location moved once (founder decision 2026-11-29, P33-7). The
+/// per-workspace file used to be `$HOME/history/<key>`: it ignored
+/// `$CODESMITH_HOME`, and an unrelated `~/history` a user happened to keep
+/// was loaded as prompt history. It now lives under
+/// [`codesmith_config::codesmith_home`] — `~/.codesmith/history/<key>` — and
+/// every write goes there. The old files are **read, never moved or
+/// deleted**: the first save after a new line is submitted writes the whole
+/// history, the recovered entries included, into the new location, so a
+/// copy step would only add a second thing to fail. rustyline skips a save
+/// with no new entry, so until a line is typed nothing is written and the
+/// next start reads the old file again — it stays the recoverable copy the
+/// whole time. Known limitations: a history that an older build keeps
+/// growing in the old location is read only while the new file has no
+/// entry, and is never merged into one that does.
+fn load_history_with_fallback(
+    editor: &mut ReplEditor,
+    history: &std::path::Path,
+    workspace: &std::path::Path,
+) {
+    let _ = editor.load_history(history);
+    if !editor.history().is_empty() {
+        return;
+    }
+    for older in legacy_history_paths(workspace) {
+        if editor.load_history(&older).is_ok() {
+            break;
+        }
+    }
+}
+
 /// Per-workspace history file. Claude Code keeps input history per working
 /// directory; a single shared file mixed unrelated projects' prompts into
-/// every session's Up-arrow recall.
+/// every session's Up-arrow recall. Rooted at `codesmith_home()`, so
+/// `$CODESMITH_HOME` moves it like every other piece of CodeSmith state.
 fn history_path(workspace: &std::path::Path) -> Option<std::path::PathBuf> {
-    let home = crate::config::effective_home_dir()?;
+    let home = codesmith_config::codesmith_home().ok()?;
     Some(
         home.join("history")
             .join(format!("{:016x}", workspace_key(workspace))),
@@ -1512,6 +1733,31 @@ fn workspace_key(workspace: &std::path::Path) -> u64 {
         key = key.wrapping_mul(FNV_PRIME);
     }
     key
+}
+
+/// Every older layout, newest first, all of them read-only and all under
+/// `$HOME/history/` (see [`load_history_with_fallback`]): the per-workspace
+/// file at its pre-move location, then the pre-FNV key, then the single
+/// shared file from before per-workspace history.
+fn legacy_history_paths(workspace: &std::path::Path) -> Vec<std::path::PathBuf> {
+    [
+        pre_move_history_path(workspace),
+        stale_hash_history_path(workspace),
+        legacy_history_path(),
+    ]
+    .into_iter()
+    .flatten()
+    .collect()
+}
+
+/// `$HOME/history/<key>` — where builds before the move wrote the
+/// per-workspace file, `$CODESMITH_HOME` notwithstanding.
+fn pre_move_history_path(workspace: &std::path::Path) -> Option<std::path::PathBuf> {
+    let home = crate::config::effective_home_dir()?;
+    Some(
+        home.join("history")
+            .join(format!("{:016x}", workspace_key(workspace))),
+    )
 }
 
 /// The pre-FNV key (std `DefaultHasher`), kept only to read a history file
@@ -1547,9 +1793,15 @@ fn save_history(editor: &mut ReplEditor, history: Option<&std::path::Path>) -> R
 /// attached.
 fn extract_attachments(input: &str, workspace: &std::path::Path) -> (String, Vec<String>) {
     let mut image_paths = Vec::new();
-    let mut words = Vec::new();
-    for token in input.split_whitespace() {
-        if let Some(path) = token.strip_prefix('@') {
+    // The text is kept verbatim: line breaks, indentation and runs of spaces
+    // are the user's (a pasted function, a diff, a shell continuation), and
+    // only the attached `@image` tokens are removed. Rebuilding the message
+    // from whitespace-split words flattened every multi-line prompt to one
+    // line before the model saw it.
+    let mut text = String::with_capacity(input.len());
+    for token in input.split_inclusive(char::is_whitespace) {
+        let word = token.trim_end();
+        if let Some(path) = word.strip_prefix('@') {
             let resolved = if std::path::Path::new(path).is_absolute() {
                 std::path::PathBuf::from(path)
             } else {
@@ -1565,9 +1817,9 @@ fn extract_attachments(input: &str, workspace: &std::path::Path) -> (String, Vec
                 continue;
             }
         }
-        words.push(token);
+        text.push_str(token);
     }
-    (words.join(" "), image_paths)
+    (text, image_paths)
 }
 
 /// Append one `#`-prefixed line to the session's memory file (KoD
@@ -1595,15 +1847,19 @@ async fn append_memory_entry(state: &ReplState, entry: &str) {
 const PLAN_IMPLEMENTATION_KICKOFF: &str = "Plan approved by the user — implement it now.";
 
 /// Submit a plain user message (auto-model routing resolved per request).
-pub(crate) async fn submit(state: &mut ReplState, content: String) -> Result<()> {
+/// `Ok(false)` when nothing was sent — a `message_submit` hook blocked the
+/// message — so a caller that already changed local state can undo that.
+pub(crate) async fn submit(state: &mut ReplState, content: String) -> Result<bool> {
     submit_with_images(state, content, Vec::new()).await
 }
 
+/// `Ok(false)` when nothing was sent (a `message_submit` hook blocked the
+/// message): the caller must not then pump for a turn.
 async fn submit_with_images(
     state: &mut ReplState,
     mut content: String,
     images: Vec<crate::media::PendingAttachment>,
-) -> Result<()> {
+) -> Result<bool> {
     // message_submit hooks transform or block the submitted text before it
     // reaches routing, session history, or the model — the transformed text
     // is what the model sees. Runs on `spawn_blocking`: the executor spawns
@@ -1619,7 +1875,7 @@ async fn submit_with_images(
         match outcome {
             Ok(MessageSubmitOutcome::Blocked { reason }) => {
                 println!("{} submission blocked: {reason}", "✗".red());
-                return Ok(());
+                return Ok(false);
             }
             Ok(outcome) => {
                 if let MessageSubmitOutcome::Replaced { text, .. } = &outcome {
@@ -1735,7 +1991,41 @@ async fn submit_with_images(
     if send_result.is_ok() {
         state.context_references.extend(intake.references);
     }
-    send_result.context("failed to send message to engine")
+    send_result
+        .context("failed to send message to engine")
+        .map(|()| true)
+}
+
+/// Whether the REPL's turn pump is parked in its event `select!` — the
+/// one window in which it holds a live SIGINT stream and acts on Ctrl+C
+/// itself (cancel the turn; a second press quits). The process-wide signal
+/// cleanup task consults it: every SIGINT listener is notified at once, so
+/// exiting on Ctrl+C while this is set would end the session on the first
+/// press.
+static TURN_PUMP_HOLDS_SIGINT: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+/// See [`TURN_PUMP_HOLDS_SIGINT`].
+pub(crate) fn turn_pump_holds_sigint() -> bool {
+    TURN_PUMP_HOLDS_SIGINT.load(std::sync::atomic::Ordering::SeqCst)
+}
+
+/// Arms [`turn_pump_holds_sigint`] for as long as it lives. The pump creates
+/// one per `select!`, so a cancelled pump, an early `continue` and a
+/// returned arm all hand Ctrl+C back on the way out.
+pub(crate) struct SigintHandoff;
+
+impl SigintHandoff {
+    pub(crate) fn arm() -> Self {
+        TURN_PUMP_HOLDS_SIGINT.store(true, std::sync::atomic::Ordering::SeqCst);
+        Self
+    }
+}
+
+impl Drop for SigintHandoff {
+    fn drop(&mut self) {
+        TURN_PUMP_HOLDS_SIGINT.store(false, std::sync::atomic::Ordering::SeqCst);
+    }
 }
 
 #[cfg(test)]
@@ -1744,6 +2034,7 @@ mod coverage_tests {
 
     fn test_repl_state() -> ReplState {
         let options = crate::app_state::InteractiveOptions {
+            load_project_presets: false,
             model: "test-model".to_string(),
             workspace: std::env::temp_dir(),
             config_path: None,
@@ -1762,17 +2053,63 @@ mod coverage_tests {
         ReplState::new(options, &crate::config::Config::default())
     }
 
+    /// Found in the review: `Alt+P` is a two-way toggle in its docs, but
+    /// nothing remembered the selection the cycle left, so the second press
+    /// only found "one id configured".
+    #[tokio::test]
+    async fn alt_p_returns_to_the_model_the_cycle_left() {
+        let mut state = test_repl_state();
+        state.config.default_text_model = Some("a".to_string());
+        state.set_model_selection("b".to_string());
+        cycle_model(&mut state).await;
+        assert_eq!(state.model, "a");
+        cycle_model(&mut state).await;
+        assert_eq!(state.model, "b", "the second press comes back");
+    }
+
+    /// Found in the review: `run_repl` pumped for a turn after paths that
+    /// started none — every `!cmd` under `respond_to_shell_commands = false`
+    /// left the REPL in `Working · 0s` until Ctrl+C twice ended the session.
+    #[tokio::test]
+    async fn a_shell_command_that_starts_no_turn_says_so() {
+        let mut state = test_repl_state();
+        state.settings.respond_to_shell_commands = false;
+        let dispatched = run_shell_mode(&mut state, "true")
+            .await
+            .expect("the command runs");
+        assert!(!dispatched, "no turn was started, so nothing is pumped");
+    }
+
+    /// Found in the review: every multi-line prompt was rebuilt from
+    /// whitespace-split words, so line breaks, indentation and runs of spaces
+    /// reached the model as single spaces.
+    #[test]
+    fn extract_attachments_keeps_the_text_verbatim() {
+        let workspace = std::env::temp_dir();
+        let (text, images) = extract_attachments("a\n  b   c\td", &workspace);
+        assert_eq!(text, "a\n  b   c\td");
+        assert!(images.is_empty());
+        let dir = tempfile::tempdir().expect("tempdir");
+        let png = dir.path().join("shot.png");
+        std::fs::write(&png, b"\x89PNG\r\n").expect("png");
+        let (text, images) = extract_attachments("see this:\n    @shot.png", dir.path());
+        assert_eq!(text, "see this:\n    ");
+        assert_eq!(images, vec![png.display().to_string()]);
+    }
+
     /// Redirect HOME, CODESMITH_HOME, and CODESMITH_CONFIG_PATH (settings
     /// persistence resolves through it) into a scratch dir, holding the
     /// process-wide env lock for the whole test — `/statusline` persists
     /// unconditionally, so without this the test would rewrite the
     /// developer's real settings file.
     struct ScratchEnv {
-        _home: tempfile::TempDir,
-        _lock: std::sync::MutexGuard<'static, ()>,
+        // Declared before the lock so they drop before it: the restores
+        // must run while this test still holds the env lock.
         _home_guard: codesmith_agent_runtime::test_support::EnvVarGuard,
         _smith_home_guard: codesmith_agent_runtime::test_support::EnvVarGuard,
         _config_guard: codesmith_agent_runtime::test_support::EnvVarGuard,
+        _lock: std::sync::MutexGuard<'static, ()>,
+        _home: tempfile::TempDir,
     }
 
     fn scratch_env() -> ScratchEnv {
@@ -1799,13 +2136,294 @@ mod coverage_tests {
         }
     }
 
+    /// `$CODESMITH_HOME` somewhere other than `$HOME/.codesmith`, so a test
+    /// can tell which of the two roots the history code used. Returns the
+    /// guard (bind it after the scratch env so it drops first), the new root
+    /// and a workspace path.
+    fn separate_codesmith_home(
+        env: &ScratchEnv,
+    ) -> (
+        codesmith_agent_runtime::test_support::EnvVarGuard,
+        std::path::PathBuf,
+        std::path::PathBuf,
+    ) {
+        let smith = env._home.path().join("smith-state");
+        let workspace = env._home.path().join("ws");
+        (
+            codesmith_agent_runtime::test_support::EnvVarGuard::set("CODESMITH_HOME", &smith),
+            smith,
+            workspace,
+        )
+    }
+
+    fn history_lines(editor: &ReplEditor) -> Vec<String> {
+        editor.history().iter().cloned().collect()
+    }
+
+    /// Found in the review: the history file lived at `$HOME/history/<key>`,
+    /// so `$CODESMITH_HOME` was ignored. Writes now land under
+    /// `<CODESMITH_HOME>/history/` and never create `~/history`.
+    #[test]
+    fn history_writes_land_under_codesmith_home_and_never_under_home() {
+        let env = scratch_env();
+        let (_smith_guard, smith, workspace) = separate_codesmith_home(&env);
+        let path = history_path(&workspace).expect("a history path");
+        assert_eq!(
+            path,
+            smith
+                .join("history")
+                .join(format!("{:016x}", workspace_key(&workspace)))
+        );
+        std::fs::create_dir_all(path.parent().unwrap()).expect("mkdir");
+        let mut editor = ReplEditor::new().expect("editor");
+        editor
+            .add_history_entry("first prompt")
+            .expect("history is attached");
+        save_history(&mut editor, history_path(&workspace).as_deref()).expect("save");
+        let saved = std::fs::read_to_string(&path).expect("reread");
+        assert!(
+            saved.contains("first prompt"),
+            "the entry landed in the new location: {saved:?}"
+        );
+        let under_home = std::fs::read_dir(env._home.path())
+            .expect("list home")
+            .map(|entry| entry.expect("entry").file_name())
+            .collect::<Vec<_>>();
+        assert!(
+            !under_home.iter().any(|name| name == "history"),
+            "nothing is written under $HOME: {under_home:?}"
+        );
+    }
+
+    /// With nothing at the new location, the older `$HOME/history` layouts
+    /// are read — all three, newest first — and only read: the first save
+    /// lands in the new location and leaves the old file as it was.
+    #[test]
+    fn history_reads_older_home_layouts_only_while_the_new_location_is_empty() {
+        let env = scratch_env();
+        let (_smith_guard, _smith, workspace) = separate_codesmith_home(&env);
+        let home_history = env._home.path().join("history");
+        let current = history_path(&workspace).expect("a history path");
+        std::fs::create_dir_all(current.parent().unwrap()).expect("mkdir");
+        let older = legacy_history_paths(&workspace);
+        assert_eq!(
+            older[0],
+            home_history.join(format!("{:016x}", workspace_key(&workspace))),
+            "the pre-move per-workspace file comes first"
+        );
+        assert_eq!(
+            older[2], home_history,
+            "the pre-per-project shared file last"
+        );
+        assert!(
+            older.iter().all(|path| path.starts_with(&home_history)),
+            "every older layout is under $HOME/history: {older:?}"
+        );
+        // Seed oldest first: `$HOME/history` is a file in the oldest layout
+        // and a directory in the other two, so one cannot follow the other.
+        for path in older.iter().rev() {
+            std::fs::create_dir_all(path.parent().unwrap()).expect("mkdir");
+            std::fs::write(path, "from an older layout\n").expect("seed");
+            let mut editor = ReplEditor::new().expect("editor");
+            load_history_with_fallback(&mut editor, &current, &workspace);
+            assert_eq!(
+                history_lines(&editor),
+                ["from an older layout"],
+                "read from {}",
+                path.display()
+            );
+            std::fs::remove_file(path).expect("unseed");
+            if path.parent() != Some(env._home.path()) {
+                std::fs::remove_dir(path.parent().unwrap()).expect("rmdir");
+            }
+        }
+
+        let pre_move = older[0].clone();
+        std::fs::create_dir_all(pre_move.parent().unwrap()).expect("mkdir");
+        std::fs::write(&pre_move, "older prompt\n").expect("seed");
+        let mut editor = ReplEditor::new().expect("editor");
+        load_history_with_fallback(&mut editor, &current, &workspace);
+        assert_eq!(history_lines(&editor), ["older prompt"]);
+        // Nothing new to save: rustyline skips the write and the old file
+        // stays the only copy.
+        save_history(&mut editor, Some(&current)).expect("save");
+        assert!(!current.exists(), "a save with no new entry writes nothing");
+        // The first new line is when the recovered entries reach the new
+        // location — the whole history is written, old lines included.
+        editor
+            .add_history_entry("typed now")
+            .expect("history is attached");
+        save_history(&mut editor, Some(&current)).expect("save");
+        let saved = std::fs::read_to_string(&current).expect("reread");
+        assert!(
+            saved.contains("older prompt") && saved.contains("typed now"),
+            "the whole history lands in the new location: {saved:?}"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&pre_move).expect("reread"),
+            "older prompt\n",
+            "the old file is neither moved nor deleted"
+        );
+    }
+
+    /// A history already at the new location is the history: nothing from
+    /// `~/history` is merged into it.
+    #[test]
+    fn history_at_the_new_location_is_not_merged_with_older_files() {
+        let env = scratch_env();
+        let (_smith_guard, _smith, workspace) = separate_codesmith_home(&env);
+        let current = history_path(&workspace).expect("a history path");
+        std::fs::create_dir_all(current.parent().unwrap()).expect("mkdir");
+        std::fs::write(&current, "current prompt\n").expect("seed");
+        let pre_move = legacy_history_paths(&workspace).remove(0);
+        std::fs::create_dir_all(pre_move.parent().unwrap()).expect("mkdir");
+        std::fs::write(&pre_move, "older prompt\n").expect("seed");
+        let mut editor = ReplEditor::new().expect("editor");
+        load_history_with_fallback(&mut editor, &current, &workspace);
+        assert_eq!(history_lines(&editor), ["current prompt"]);
+    }
+
+    // === the queue at the prompt ==========================================
+
+    use codesmith_agent_runtime::events::{Event, TurnOutcomeStatus};
+
+    fn turn_complete() -> Event {
+        Event::TurnComplete {
+            usage: Default::default(),
+            status: TurnOutcomeStatus::Completed,
+            error: None,
+            tool_catalog: None,
+            base_url: None,
+            reported_model: None,
+            failed_attempts: Vec::new(),
+        }
+    }
+
+    /// The `SendMessage` contents the mock engine received, in order.
+    fn sent_messages(mock: &mut crate::core::engine::MockEngineHandle) -> Vec<String> {
+        let mut sent = Vec::new();
+        while let Ok(op) = mock.rx_op.try_recv() {
+            if let Op::SendMessage { content, .. } = op {
+                sent.push(content);
+            }
+        }
+        sent
+    }
+
+    /// A REPL state on a mock engine whose event channel already holds the
+    /// turns the test is going to pump.
+    async fn state_on_mock_engine(
+        events: Vec<Event>,
+    ) -> (
+        ReplState,
+        crate::core::engine::MockEngineHandle,
+        unattended::IdlePump,
+    ) {
+        let mock = crate::core::engine::mock_engine_handle();
+        let mut state = test_repl_state();
+        state.engine = Some(mock.handle.clone());
+        for event in events {
+            mock.tx_event.send(event).await.expect("event channel");
+        }
+        let idle_pump = unattended::IdlePump::start(&state);
+        (state, mock, idle_pump)
+    }
+
+    /// A turn's leftovers no longer go out on their own: only what an inbox
+    /// journal restored at startup does. The two are told apart by the
+    /// queue's head, so a leftover typed during a turn that steered the
+    /// recovered messages away is never sent in their place.
+    #[test]
+    fn leftovers_wait_at_the_prompt_unless_recovered_from_a_journal() {
+        let mut recovered = vec!["recovered one", "recovered two"]
+            .into_iter()
+            .map(str::to_string)
+            .collect::<Vec<_>>();
+        let mut queued = recovered.clone();
+        queued.push("typed during a turn".to_string());
+        // Startup: both recovered messages go out, one per pass of the loop.
+        for _ in 0..2 {
+            assert!(head_is_recovered(&recovered, &queued));
+            assert_eq!(queued.remove(0), recovered.remove(0));
+        }
+        // Back at the prompt, the leftover waits.
+        assert!(!head_is_recovered(&recovered, &queued));
+        assert_eq!(queued, ["typed during a turn"]);
+        // The recovered ones steered into a first turn: only that turn's own
+        // leftover is left, and the snapshot's head does not match it.
+        let recovered = vec!["recovered one".to_string()];
+        let leftover = ["typed during a turn"].map(str::to_string);
+        assert!(!head_is_recovered(&recovered, &leftover));
+    }
+
+    /// Submitting a new line sends the leftovers first, oldest first, each
+    /// as its own turn, and only then the new line.
+    #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
+    async fn leftovers_go_out_oldest_first_ahead_of_the_new_line() {
+        let _env = scratch_env();
+        let (mut state, mut mock, idle_pump) =
+            state_on_mock_engine(vec![turn_complete(), turn_complete(), turn_complete()]).await;
+        state.queued_messages = vec!["first".to_string(), "second".to_string()];
+
+        assert_eq!(
+            send_leftovers_first(&mut state, &idle_pump).await,
+            LeftoverFlush::Done
+        );
+        assert!(state.queued_messages.is_empty());
+        submit(&mut state, "new line".to_string())
+            .await
+            .expect("send");
+        assert_eq!(sent_messages(&mut mock), ["first", "second", "new line"]);
+    }
+
+    /// A leftover that an earlier leftover's turn already steered in is not
+    /// sent a second time: the first turn's tool call drains the queue into
+    /// it, exactly as it would mid-turn.
+    #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
+    async fn a_leftover_steered_into_an_earlier_turn_is_not_resent() {
+        let _env = scratch_env();
+        let (mut state, mut mock, idle_pump) = state_on_mock_engine(vec![
+            Event::ToolCallComplete {
+                id: "t1".to_string(),
+                name: "exec_shell".to_string(),
+                result: Ok(codesmith_agent::tools::ToolResult::success("ok")),
+            },
+            turn_complete(),
+            turn_complete(),
+        ])
+        .await;
+        state.queued_messages = vec!["first".to_string(), "second".to_string()];
+
+        assert_eq!(
+            send_leftovers_first(&mut state, &idle_pump).await,
+            LeftoverFlush::Done
+        );
+        assert!(state.queued_messages.is_empty());
+        submit(&mut state, "new line".to_string())
+            .await
+            .expect("send");
+        assert_eq!(sent_messages(&mut mock), ["first", "new line"]);
+        let mut steered = Vec::new();
+        while let Ok(steer) = mock.rx_steer.try_recv() {
+            steered.push(steer.text);
+        }
+        assert_eq!(steered, ["second"], "steered into the first turn");
+    }
+
     #[test]
     fn theme_command_validates_and_switches() {
         let _env = scratch_env();
         let mut state = test_repl_state();
         theme_command(&mut state, "", false); // list
         theme_command(&mut state, "list", false);
+        state.settings.theme = "terminal".to_string();
         theme_command(&mut state, "bubblegum", false); // unknown
+        assert_eq!(
+            state.settings.theme, "terminal",
+            "an unknown theme is rejected"
+        );
         theme_command(&mut state, " dark ", false); // known
         assert_eq!(state.settings.theme, "dark");
     }
@@ -1820,9 +2438,26 @@ mod coverage_tests {
             state.settings.statusline_command.as_deref(),
             Some("echo hi")
         );
+        assert_eq!(
+            crate::settings::Settings::load()
+                .unwrap()
+                .statusline_command
+                .as_deref(),
+            Some("echo hi"),
+            "the command is persisted"
+        );
+        // The cached output of the command being turned off.
+        state.statusline_text = Some("stale output".to_string());
         statusline_command(&mut state, "OFF");
         assert_eq!(state.settings.statusline_command, None);
-        assert_eq!(state.statusline_text, None);
+        assert_eq!(state.statusline_text, None, "off drops the cached output");
+        assert!(
+            crate::settings::Settings::load()
+                .unwrap()
+                .statusline_command
+                .is_none(),
+            "off is persisted"
+        );
     }
 
     #[test]
@@ -1847,11 +2482,23 @@ mod coverage_tests {
 
     #[test]
     fn toggle_and_cycle_thinking_flip_effort() {
+        let _env = scratch_env();
         let mut state = test_repl_state();
-        let before = state.reasoning_effort;
+        // Pinned, so the ring below does not depend on the settings file.
+        state.reasoning_effort = ReasoningEffort::Off;
         toggle_thinking(&mut state);
-        assert_ne!(state.reasoning_effort, before);
+        assert_eq!(state.reasoning_effort, ReasoningEffort::High);
+        toggle_thinking(&mut state);
+        assert_eq!(state.reasoning_effort, ReasoningEffort::Off);
         cycle_thinking_level(&mut state);
-        cycle_thinking_level(&mut state); // walk at least two stops
+        assert_eq!(state.reasoning_effort, ReasoningEffort::High);
+        cycle_thinking_level(&mut state);
+        assert_eq!(state.reasoning_effort, ReasoningEffort::Max);
+        cycle_thinking_level(&mut state);
+        assert_eq!(
+            state.reasoning_effort,
+            ReasoningEffort::Off,
+            "the cycle key walks the whole ring"
+        );
     }
 }

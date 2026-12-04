@@ -566,6 +566,7 @@ impl From<RetryPolicy> for RetryConfig {
             initial_delay: policy.initial_delay,
             max_delay: policy.max_delay,
             exponential_base: policy.exponential_base,
+            total_timeout: policy.total_timeout,
             ..Default::default()
         }
     }
@@ -580,6 +581,7 @@ impl From<RetryConfig> for RetryPolicy {
             initial_delay: config.initial_delay,
             max_delay: config.max_delay,
             exponential_base: config.exponential_base,
+            total_timeout: config.total_timeout,
         }
     }
 }
@@ -967,15 +969,17 @@ mod tests {
         }
     }
 
-    #[test]
-    fn infinite_total_timeout_means_no_total_timeout() {
+    #[tokio::test]
+    async fn infinite_total_timeout_means_no_total_timeout() {
         // `+inf` passes the `> 0.0` guard; constructing the Duration used
-        // to panic. The with_retry loop treats it as unbounded (None), so
-        // this test exercises the config boundary indirectly by asserting
-        // the guard expression's behavior.
+        // to panic. `with_retry` treats it as unbounded (None): the loop
+        // neither panics nor answers a timeout.
         let config = RetryConfig::new().with_total_timeout(f64::INFINITY);
-        assert!(config.total_timeout > 0.0);
-        assert!(!config.total_timeout.is_finite());
+        let result = with_retry::<_, _, ()>(&config, || async { Ok(()) }, None).await;
+        assert!(
+            result.is_ok(),
+            "a +inf budget must behave as 'no total timeout', got {result:?}"
+        );
     }
 
     #[tokio::test]
@@ -1163,6 +1167,7 @@ mod tests {
             initial_delay: 2.0,
             max_delay: 30.0,
             exponential_base: 3.0,
+            total_timeout: 45.5,
         };
 
         let config: RetryConfig = policy.clone().into();
@@ -1171,11 +1176,13 @@ mod tests {
         assert_f64_eq(config.initial_delay, policy.initial_delay);
         assert_f64_eq(config.max_delay, policy.max_delay);
         assert_f64_eq(config.exponential_base, policy.exponential_base);
+        assert_f64_eq(config.total_timeout, policy.total_timeout);
 
         // Convert back
         let policy2: RetryPolicy = config.into();
         assert_eq!(policy2.enabled, policy.enabled);
         assert_eq!(policy2.max_retries, policy.max_retries);
+        assert_f64_eq(policy2.total_timeout, policy.total_timeout);
     }
 
     #[tokio::test]

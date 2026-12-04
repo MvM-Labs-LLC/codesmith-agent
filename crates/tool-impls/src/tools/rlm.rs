@@ -12,7 +12,6 @@ use async_trait::async_trait;
 use serde_json::{Value, json};
 
 use crate::tools::fetch_url::FetchUrlTool;
-use crate::tools::handle::VarHandle;
 use codesmith_agent_runtime::llm_client::LlmClientHandle;
 use codesmith_agent_runtime::repl::PythonRuntime;
 use codesmith_agent_runtime::rlm::RlmBridge;
@@ -23,7 +22,6 @@ use codesmith_agent_runtime::tools::spec::{
     ApprovalRequirement, ToolCapability, ToolContext, ToolError, ToolResult, ToolSpec,
 };
 
-const DEFAULT_CHILD_MODEL: &str = "deepseek-v4-flash";
 const MAX_INLINE_CONTENT_CHARS: usize = 200_000;
 const FULL_STDOUT_HEAD_CHARS: usize = 4_096;
 const FULL_STDOUT_TAIL_CHARS: usize = 1_024;
@@ -175,19 +173,15 @@ impl ToolSpec for RlmOpenTool {
         ]
     }
 
-    fn approval_requirement(&self) -> ApprovalRequirement {
-        ApprovalRequirement::Auto
-    }
-
     async fn execute(&self, input: Value, context: &ToolContext) -> Result<ToolResult, ToolError> {
         let source_count = rlm_open_source_count(&input);
         if source_count != 1 {
             return Err(ToolError::invalid_input(
-                "rlm_open: provide exactly one of `file_path`, `content`, or `url`",
+                "rlm_open: provide exactly one of `file_path`, `content`, `url`, or `session_object`",
             ));
         }
 
-        let (body, source_type, source_hint) = load_source(&input, context).await?;
+        let (body, source_type, source_hint, truncated) = load_source(&input, context).await?;
         if body.trim().is_empty() {
             return Err(ToolError::invalid_input(
                 "rlm_open: input is empty after loading",
@@ -248,29 +242,36 @@ impl ToolSpec for RlmOpenTool {
             sessions.insert(name.clone(), Arc::new(tokio::sync::Mutex::new(session)));
         }
 
-        ToolResult::json(&json!({
+        let mut output = json!({
             "name": name,
             "id": id,
             "length": context_meta.length,
             "type": context_meta.type_name,
             "preview_500": context_meta.preview_500,
             "sha256": context_meta.sha256,
-        }))
-        .map_err(|e| ToolError::execution_failed(e.to_string()))
+        });
+        if truncated {
+            output["truncated"] = json!(true);
+        }
+        ToolResult::json(&output).map_err(|e| ToolError::execution_failed(e.to_string()))
     }
 }
 
 pub struct RlmEvalTool {
     client: Option<LlmClientHandle>,
+    /// Model the child helpers (`sub_query`, `llm_query`, …) call: the
+    /// provider's light tier where the host resolved one.
+    child_model: String,
     /// Wall-clock bound for one eval: [`RLM_EVAL_HARD_TIMEOUT`] outside tests.
     hard_timeout: std::time::Duration,
 }
 
 impl RlmEvalTool {
     #[must_use]
-    pub fn new(client: Option<LlmClientHandle>) -> Self {
+    pub fn new(client: Option<LlmClientHandle>, child_model: String) -> Self {
         Self {
             client,
+            child_model,
             hard_timeout: RLM_EVAL_HARD_TIMEOUT,
         }
     }
@@ -316,10 +317,6 @@ impl ToolSpec for RlmEvalTool {
         vec![ToolCapability::Network, ToolCapability::ExecutesCode]
     }
 
-    fn approval_requirement(&self) -> ApprovalRequirement {
-        ApprovalRequirement::Auto
-    }
-
     async fn execute(&self, input: Value, context: &ToolContext) -> Result<ToolResult, ToolError> {
         let name = required_non_empty_str(&input, "name")?;
         let code = required_non_empty_str(&input, "code")?;
@@ -340,7 +337,7 @@ impl ToolSpec for RlmEvalTool {
         let (outcome, child_usage) = if let Some(client) = self.client.clone() {
             let bridge = RlmBridge::new(
                 client,
-                DEFAULT_CHILD_MODEL.to_string(),
+                self.child_model.clone(),
                 config.sub_rlm_max_depth.min(HARD_SUB_RLM_DEPTH_CAP),
             )
             .with_child_timeout_secs(config.sub_query_timeout_secs);
@@ -477,7 +474,7 @@ impl ToolSpec for RlmEvalTool {
             "child_output_tokens": child_usage.output_tokens,
             "child_prompt_cache_hit_tokens": child_usage.prompt_cache_hit_tokens,
             "child_prompt_cache_miss_tokens": child_usage.prompt_cache_miss_tokens,
-            "child_model": DEFAULT_CHILD_MODEL,
+            "child_model": self.child_model,
         });
 
         Ok(ToolResult::json(&output)
@@ -532,11 +529,11 @@ impl ToolSpec for RlmConfigureTool {
                 }
             };
         }
-        if let Some(timeout) = input.get("sub_query_timeout_secs").and_then(Value::as_u64) {
-            session.config.sub_query_timeout_secs = timeout.clamp(1, 600);
+        if let Some(value) = input.get("sub_query_timeout_secs") {
+            session.config.sub_query_timeout_secs = configure_timeout(value)?;
         }
-        if let Some(depth) = input.get("sub_rlm_max_depth").and_then(Value::as_u64) {
-            session.config.sub_rlm_max_depth = (depth as u32).min(HARD_SUB_RLM_DEPTH_CAP);
+        if let Some(value) = input.get("sub_rlm_max_depth") {
+            session.config.sub_rlm_max_depth = configure_depth(value)?;
         }
 
         ToolResult::json(&json!({
@@ -614,10 +611,34 @@ impl ToolSpec for RlmCloseTool {
     }
 }
 
+/// `sub_query_timeout_secs`: a whole number of seconds, kept within 1..=600.
+fn configure_timeout(value: &Value) -> Result<u64, ToolError> {
+    value
+        .as_u64()
+        .map(|secs| secs.clamp(1, 600))
+        .ok_or_else(|| invalid_configure_value("sub_query_timeout_secs", value))
+}
+
+/// `sub_rlm_max_depth`: a whole number, capped before it is narrowed to
+/// `u32` — `as` alone truncated values above `u32::MAX` first.
+fn configure_depth(value: &Value) -> Result<u32, ToolError> {
+    value
+        .as_u64()
+        .map(|depth| depth.min(u64::from(HARD_SUB_RLM_DEPTH_CAP)) as u32)
+        .ok_or_else(|| invalid_configure_value("sub_rlm_max_depth", value))
+}
+
+fn invalid_configure_value(field: &str, value: &Value) -> ToolError {
+    ToolError::invalid_input(format!(
+        "rlm_configure: invalid {field} value: {value} (expected a whole number)"
+    ))
+}
+
+/// Load the one source the input names: `(body, type, hint, truncated)`.
 async fn load_source(
     input: &Value,
     context: &ToolContext,
-) -> Result<(String, String, Option<String>), ToolError> {
+) -> Result<(String, String, Option<String>, bool), ToolError> {
     if let Some(path) = rlm_open_source_field(input, "file_path").map(str::trim) {
         let resolved = context.resolve_path(path)?;
         // Cap before reading: a multi-gigabyte file would otherwise be fully
@@ -638,7 +659,7 @@ async fn load_source(
         let body = tokio::fs::read_to_string(&resolved).await.map_err(|e| {
             ToolError::execution_failed(format!("rlm_open: read {}: {e}", resolved.display()))
         })?;
-        return Ok((body, "file".to_string(), Some(path.to_string())));
+        return Ok((body, "file".to_string(), Some(path.to_string()), false));
     }
 
     if let Some(content) = rlm_open_source_field(input, "content") {
@@ -648,7 +669,7 @@ async fn load_source(
                 content.chars().count()
             )));
         }
-        return Ok((content.to_string(), "content".to_string(), None));
+        return Ok((content.to_string(), "content".to_string(), None, false));
     }
 
     if let Some(object_ref) = rlm_open_source_field(input, "session_object") {
@@ -662,6 +683,7 @@ async fn load_source(
             object.body,
             format!("session_object:{}", object.kind),
             Some(object.id),
+            false,
         ));
     }
 
@@ -671,6 +693,20 @@ async fn load_source(
     let mut result = FetchUrlTool
         .execute(json!({"url": url, "format": "raw"}), context)
         .await?;
+    // `fetch_url` answers a non-2xx with `Ok` and `success: false` (the
+    // body is the error page, for callers that want to show it). Loading
+    // that page as the context told the model a context was opened.
+    if !result.success {
+        let status = result
+            .canonical
+            .as_ref()
+            .and_then(|canonical| canonical.get("status"))
+            .and_then(Value::as_u64);
+        return Err(ToolError::execution_failed(format!(
+            "rlm_open: fetching {url} failed (HTTP {})",
+            status.map_or_else(|| "?".to_string(), |status| status.to_string())
+        )));
+    }
     // Program caller of a sibling tool: take the canonical value instead of
     // re-parsing the rendered content — the fetch body can be megabytes, so
     // move it rather than clone (Arc::unwrap_or_clone copies only if the
@@ -692,7 +728,13 @@ async fn load_source(
         .and_then(Value::as_str)
         .unwrap_or("url")
         .to_string();
-    Ok((body, source_type, Some(url.to_string())))
+    // `fetch_url` caps the body at its default `max_bytes`: a cut page is a
+    // prefix of the document, and the caller is told so.
+    let truncated = parsed
+        .get("truncated")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    Ok((body, source_type, Some(url.to_string()), truncated))
 }
 
 fn rlm_open_source_count(input: &Value) -> usize {
@@ -749,20 +791,27 @@ fn preview_output(text: &str) -> String {
     )
 }
 
-#[allow(dead_code)]
-fn _assert_var_handle_shape(_: Option<VarHandle>) {}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::tools::handle::HandleReadTool;
-    use codesmith_agent_runtime::models::{ContentBlock, Message, SystemPrompt};
+    use codesmith_agent_runtime::models::{
+        ContentBlock, Message, MessageResponse, SystemPrompt, Usage,
+    };
     use codesmith_agent_runtime::rlm::session::SessionObjectSnapshot;
+    use codesmith_agent_runtime::test_support::mock_llm::MockLlmClient;
     use codesmith_agent_runtime::tools::spec::ToolContext;
+    use codesmith_agent_runtime::web_service::FetchOutcome;
+    use codesmith_agent_runtime::web_service::mock::MockWebService;
+    use std::collections::BTreeMap;
     use std::path::PathBuf;
 
     fn ctx() -> ToolContext {
         ToolContext::new(".")
+    }
+
+    fn eval_tool(client: Option<LlmClientHandle>, child_model: &str) -> RlmEvalTool {
+        RlmEvalTool::new(client, child_model.to_string())
     }
 
     fn ctx_with_session_objects() -> ToolContext {
@@ -794,9 +843,29 @@ mod tests {
     fn schema_uses_new_tool_names() {
         assert_eq!(RlmSessionObjectsTool.name(), "rlm_session_objects");
         assert_eq!(RlmOpenTool.name(), "rlm_open");
-        assert_eq!(RlmEvalTool::new(None).name(), "rlm_eval");
+        assert_eq!(eval_tool(None, "deepseek-v4-flash").name(), "rlm_eval");
         assert_eq!(RlmConfigureTool.name(), "rlm_configure");
         assert_eq!(RlmCloseTool.name(), "rlm_close");
+    }
+
+    /// `rlm_open` and `rlm_eval` run a Python kernel as a plain local
+    /// interpreter — no sandbox — so they are gated like `exec_shell`
+    /// (`ExecutesCode` ⇒ `Required`), never auto-approved. The read-only
+    /// object listing stays `Auto`.
+    #[test]
+    fn kernel_tools_require_approval() {
+        assert_eq!(
+            RlmOpenTool.approval_requirement(),
+            ApprovalRequirement::Required
+        );
+        assert_eq!(
+            eval_tool(None, "deepseek-v4-flash").approval_requirement(),
+            ApprovalRequirement::Required
+        );
+        assert_eq!(
+            RlmSessionObjectsTool.approval_requirement(),
+            ApprovalRequirement::Auto
+        );
     }
 
     #[test]
@@ -825,8 +894,98 @@ mod tests {
         );
     }
 
+    fn fetched(status: u16, body: &str, truncated: bool) -> FetchOutcome {
+        FetchOutcome {
+            url: "https://example.com/final".to_string(),
+            status,
+            headers: BTreeMap::new(),
+            content_type: "text/plain".to_string(),
+            body: body.as_bytes().to_vec(),
+            truncated,
+        }
+    }
+
+    /// `fetch_url` hands a non-2xx back as `Ok` with `success: false`; the
+    /// error page used to become the context and the open succeeded.
     #[tokio::test]
-    async fn rlm_session_objects_lists_active_prompt_object() {
+    async fn rlm_open_refuses_a_url_that_did_not_answer_2xx() {
+        let service = MockWebService::ok().with_fetch(Ok(fetched(404, "Not found", false)));
+        let ctx = ctx().with_web_service(Arc::new(service));
+        let err = RlmOpenTool
+            .execute(
+                json!({"name": "gone", "url": "https://example.com/gone"}),
+                &ctx,
+            )
+            .await
+            .expect_err("a 404 is not a context");
+        assert!(err.to_string().contains("404"), "{err}");
+        assert!(
+            ctx.runtime.rlm_sessions.lock().await.is_empty(),
+            "no session was registered"
+        );
+    }
+
+    /// A document cut by `fetch_url`'s byte cap is a prefix; the result
+    /// says so instead of presenting it as the whole source.
+    #[tokio::test]
+    async fn rlm_open_reports_a_cut_fetch() {
+        let service = MockWebService::ok().with_fetch(Ok(fetched(200, "half a doc", true)));
+        let ctx = ctx().with_web_service(Arc::new(service));
+        let opened = RlmOpenTool
+            .execute(
+                json!({"name": "cut", "url": "https://example.com/big"}),
+                &ctx,
+            )
+            .await
+            .expect("open a prefix");
+        let value: Value = serde_json::from_str(&opened.content).expect("json");
+        assert_eq!(value["truncated"], json!(true), "{value}");
+        RlmCloseTool
+            .execute(json!({"name": "cut"}), &ctx)
+            .await
+            .expect("close");
+    }
+
+    /// Child queries run on the model the host handed the tool — the
+    /// provider's light tier — not on a hardcoded DeepSeek id that another
+    /// provider does not serve.
+    #[tokio::test]
+    async fn rlm_eval_child_queries_run_on_the_configured_child_model() {
+        let mock = Arc::new(MockLlmClient::new(Vec::new()));
+        mock.push_message_response(MessageResponse {
+            id: "mock_msg".to_string(),
+            r#type: "message".to_string(),
+            role: "assistant".to_string(),
+            content: vec![ContentBlock::Text {
+                text: "child answer".to_string(),
+                cache_control: None,
+            }],
+            model: "mock-model".to_string(),
+            stop_reason: Some("end_turn".to_string()),
+            stop_sequence: None,
+            container: None,
+            usage: Usage::default(),
+        });
+        let ctx = ctx();
+        RlmOpenTool
+            .execute(json!({"name": "c", "content": "body"}), &ctx)
+            .await
+            .expect("open");
+        let client: LlmClientHandle = mock.clone();
+        eval_tool(Some(client), "provider-light-model")
+            .execute(
+                json!({"name": "c", "code": "print(sub_query('why?'))"}),
+                &ctx,
+            )
+            .await
+            .expect("eval");
+        let captured = mock.captured_requests();
+        assert_eq!(captured.len(), 1);
+        assert_eq!(captured[0].model, "provider-light-model");
+    }
+
+    #[tokio::test]
+    async fn rlm_session_objects_lists_active_session_prompt_object() {
         let ctx = ctx_with_session_objects();
         let result = RlmSessionObjectsTool
             .execute(json!({}), &ctx)
@@ -921,7 +1080,7 @@ mod tests {
             .await
             .expect("open");
 
-        let eval = RlmEvalTool::new(None)
+        let eval = eval_tool(None, "deepseek-v4-flash")
             .execute(json!({"name": "sample", "code": "print('ok')"}), &ctx)
             .await
             .expect("eval");
@@ -949,7 +1108,7 @@ mod tests {
             .execute(json!({"name": "dying", "content": "alpha\nbeta"}), &ctx)
             .await
             .expect("open");
-        let eval = RlmEvalTool::new(None);
+        let eval = eval_tool(None, "deepseek-v4-flash");
 
         let first = eval
             .execute(
@@ -985,7 +1144,8 @@ mod tests {
             .execute(json!({"name": "wedged", "content": "alpha\nbeta"}), &ctx)
             .await
             .expect("open");
-        let eval = RlmEvalTool::new(None).with_hard_timeout(std::time::Duration::from_millis(300));
+        let eval = eval_tool(None, "deepseek-v4-flash")
+            .with_hard_timeout(std::time::Duration::from_millis(300));
 
         let first = eval
             .execute(json!({"name": "wedged", "code": "while True: pass"}), &ctx)
@@ -1016,7 +1176,7 @@ mod tests {
             .await
             .expect("open");
 
-        let eval = RlmEvalTool::new(None)
+        let eval = eval_tool(None, "deepseek-v4-flash")
             .execute(
                 json!({"name": "finals", "code": "finalize('done', confidence=0.8)"}),
                 &ctx,
@@ -1042,7 +1202,7 @@ mod tests {
             .await
             .expect("open");
 
-        let eval = RlmEvalTool::new(None)
+        let eval = eval_tool(None, "deepseek-v4-flash")
             .execute(
                 json!({"name": "json-final", "code": "finalize({'answer': 42, 'items': ['a', 'b']})"}),
                 &ctx,
@@ -1070,6 +1230,19 @@ mod tests {
             .expect("close");
     }
 
+    #[test]
+    fn rlm_configure_numeric_fields_need_whole_numbers_and_cap_before_narrowing() {
+        assert_eq!(configure_timeout(&json!(0)).ok(), Some(1));
+        assert_eq!(configure_timeout(&json!(900)).ok(), Some(600));
+        assert!(configure_timeout(&json!(1.5)).is_err());
+        assert!(configure_timeout(&json!(-3)).is_err());
+        assert_eq!(
+            configure_depth(&json!(u64::from(u32::MAX) + 1)).ok(),
+            Some(HARD_SUB_RLM_DEPTH_CAP)
+        );
+        assert!(configure_depth(&json!("2")).is_err());
+    }
+
     #[tokio::test]
     async fn rlm_configure_metadata_omits_stdout() {
         let ctx = ctx();
@@ -1085,7 +1258,7 @@ mod tests {
             .await
             .expect("configure");
 
-        let eval = RlmEvalTool::new(None)
+        let eval = eval_tool(None, "deepseek-v4-flash")
             .execute(json!({"name": "quiet", "code": "print('hidden')"}), &ctx)
             .await
             .expect("eval");

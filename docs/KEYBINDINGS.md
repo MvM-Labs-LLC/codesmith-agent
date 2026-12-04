@@ -69,11 +69,11 @@ over the composer's own use of the same bytes, so binding an action to
 | Key | Effect |
 | :- | :- |
 | *any text* | Types into the composer; the row appears under the status line |
-| `Enter` | Queues the message — it is sent when the tool call it waited on finishes, or as the next turn if the turn ends first |
+| `Enter` | Queues the message — it is sent when the tool call it waited on finishes; if the turn ends first, it waits at the prompt (see History) |
 | `Ctrl+J` | Newline inside the composer (`Enter` queues, so this is how to write two lines) |
 | `Ctrl+X Ctrl+S` | Sends everything queued (and the composer) to the running turn right away |
 | `Ctrl+Enter` | The same *send now*, on terminals that report the modifier with Enter (kitty/CSI-u); `Ctrl+X Ctrl+S` works everywhere |
-| `Esc` | Backgrounds the running shell or sub-agent if there is one and sends what you queued; otherwise interrupts the turn, and the queue goes out next |
+| `Esc` | Backgrounds the running shell or sub-agent if there is one and sends what you queued; otherwise interrupts the turn, and the queue waits at the prompt |
 | `Ctrl+B` | Sends the running shell to the background |
 | `Ctrl+X Ctrl+K` | Stops all background work (press twice within 3 seconds) |
 | `Ctrl+O` | Toggles collapsed/expanded tool-call detail |
@@ -157,10 +157,21 @@ real terminal sends, so it never reaches a handler. `Ctrl+J` and a trailing
 | `Up` / `Down`, `Ctrl+P` / `Ctrl+N` | Walk the history; `Up` on an empty prompt recalls a cleared draft first, then queued messages, then history |
 | `Ctrl+R` | Reverse search; `Enter` accepts and sends, `Tab`/`Esc` accept and keep editing, `Ctrl+C` cancels |
 
-History is stored **per workspace** in `~/.codesmith/history/<workspace>`,
-capped by the `max_input_history` setting (default 500). The pre-upgrade
-single-file history at `~/.codesmith/history` is read once for a workspace
-that has no file of its own, and is left in place.
+Messages a turn never picked up stay queued at the prompt — the hint line
+shows how many — instead of going out on their own. `Up` on an empty prompt
+takes the newest back into the prompt for editing (press again for the next
+one); anything you submit sends the rest first, in the order typed, ahead of
+your new line; `/queue` lists them. Messages recovered from an inbox journal
+when the REPL starts are still sent before the first prompt.
+
+History is stored **per workspace** in `~/.codesmith/history/<key>` (one file
+per workspace path, under `$CODESMITH_HOME` when it is set), capped by the
+`max_input_history` setting (default 500). Builds before this layout kept the
+files in `~/history/`; when a workspace has nothing in the new location, those
+older files are read — the per-workspace file, then the pre-FNV key, then the
+single shared `~/history` file — and left in place; they reach the new
+location the first time a new line is typed. New lines are only ever written
+under `~/.codesmith/`.
 
 ### Completion
 

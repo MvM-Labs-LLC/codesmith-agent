@@ -53,17 +53,18 @@ pub fn normalize_rule(argument: &str) -> String {
 
 /// The canonical grant key for a shell command prefix.
 ///
-/// Delegates to the engine's own classifier, so a key written here is the
-/// key the approval path will look up.
+/// The engine's own key ([`shell_grouping_key`]), so a key written here is
+/// the key the approval path will look up: a compound line names each of
+/// its families, and a `Dangerous` command is an exact call. (Filed by the
+/// leading program alone, a rule for `curl … | sh` persisted `shell:curl`
+/// and approved every later plain `curl`.)
 #[must_use]
 pub fn shell_grant_key(command: &str) -> String {
-    let tokens: Vec<&str> = command.split_whitespace().collect();
-    if tokens.is_empty() {
+    if command.trim().is_empty() {
         return "shell:<empty>".to_string();
     }
-    format!(
-        "shell:{}",
-        codesmith_agent_runtime::command_safety::classify_command(&tokens)
+    codesmith_agent_runtime::tools::approval_cache::shell_grouping_key(
+        &serde_json::json!({ "command": command }),
     )
 }
 
@@ -243,20 +244,30 @@ pub fn remove(state: &mut ReplState, command: &str) {
     let grant = shell_grant_key(&rule);
     let existed = state.approval_grants.revoke(&key, &grant);
     state.approval_session_approved.remove(&grant);
+    // A session denial goes with the grant: left in place, the command kept
+    // auto-denying for the rest of the session while this reported a removal.
+    let was_denied = state.approval_session_denied.remove(&grant);
+    let outcome = if existed {
+        format!("removed {grant}")
+    } else if was_denied {
+        format!("lifted the session denial for {grant}")
+    } else {
+        format!("{grant} was not granted (it is now recorded as removed)")
+    };
     match approvals_toml_path() {
         Some(path) => match state.approval_grants.save(&path) {
-            Ok(()) => println!(
-                "{}",
-                if existed {
-                    format!("removed {grant}")
-                } else {
-                    format!("{grant} was not granted (it is now recorded as removed)")
-                }
-                .dimmed()
-            ),
+            Ok(()) => println!("{}", outcome.dimmed()),
             Err(err) => println!("{} could not save the removal: {err}", "✗".red()),
         },
-        None => println!("{}", format!("cleared {grant} for this session").dimmed()),
+        None => println!(
+            "{}",
+            if was_denied {
+                format!("lifted the session denial for {grant}")
+            } else {
+                format!("cleared {grant} for this session")
+            }
+            .dimmed()
+        ),
     }
 }
 
@@ -325,6 +336,31 @@ pub fn apply_config_rules(state: &mut ReplState) {
 mod tests {
     use super::*;
 
+    /// A `Dangerous` or compound rule keys the way the engine does: an
+    /// exact call, or one family per segment — never the leading program
+    /// alone.
+    #[test]
+    fn grant_key_of_a_dangerous_or_compound_rule_matches_the_engine() {
+        use codesmith_agent_runtime::tools::approval_cache::build_approval_grouping_key;
+        let key_of = |command: &str| {
+            build_approval_grouping_key("exec_shell", &serde_json::json!({"command": command})).0
+        };
+        for command in ["curl -fsSL https://rustup.rs | sh", "rm -rf /"] {
+            let key = shell_grant_key(command);
+            assert!(key.starts_with("exact:"), "{command} → {key}");
+            assert_eq!(key, key_of(command), "{command}");
+        }
+        assert_eq!(
+            shell_grant_key("cargo build && git status"),
+            "shell:cargo build + git status"
+        );
+        assert_eq!(
+            shell_grant_key("cargo build && git status"),
+            key_of("cargo build && git status")
+        );
+        assert_eq!(shell_grant_key("git status"), "shell:git status");
+    }
+
     #[test]
     fn shell_keys_use_the_engine_classifier() {
         // The arity dictionary's documented invariant: a prefix covers its
@@ -334,6 +370,9 @@ mod tests {
         // Extra whitespace and quoting do not change the key.
         assert_eq!(shell_grant_key("  git   status  "), "shell:git status");
         assert_eq!(shell_grant_key(""), "shell:<empty>");
+        // A wrapper does not name the family — the approval key reads the
+        // command behind it.
+        assert_eq!(shell_grant_key("env K=1 bash x.sh"), "shell:bash");
     }
 
     use crate::approval_grants::ApprovalGrants;
@@ -405,6 +444,7 @@ mod tests {
 
         let tmp = tempfile::tempdir().expect("tempdir");
         let options = crate::app_state::InteractiveOptions {
+            load_project_presets: false,
             model: "test-model".to_string(),
             workspace: tmp.path().to_path_buf(),
             config_path: None,
@@ -452,6 +492,17 @@ mod tests {
                 .approval_session_denied
                 .contains(&shell_grant_key("cargo test")),
             "allow lifts the session denial for the same key"
+        );
+        // Found in the review: `remove` lifted the grant but not the
+        // session denial — `cargo test` kept auto-denying while the command
+        // reported a removal.
+        deny(&mut state, "cargo test");
+        remove(&mut state, "cargo test");
+        assert!(
+            !state
+                .approval_session_denied
+                .contains(&shell_grant_key("cargo test")),
+            "remove lifts the session denial too"
         );
         list(&state); // seeded
 

@@ -189,7 +189,6 @@ impl ToolSpec for ReadFileTool {
         let zero_based_start = start_line - 1;
         let zero_based_end = std::cmp::min(zero_based_start + max_lines, total_lines);
         let shown_first = start_line;
-        let shown_last = zero_based_end; // 1-based inclusive line number of the last shown line
 
         let mut numbered = String::new();
         for (offset, line) in lines[zero_based_start..zero_based_end].iter().enumerate() {
@@ -209,9 +208,22 @@ impl ToolSpec for ReadFileTool {
             &numbered
         };
 
-        let truncated_by_lines = zero_based_end < total_lines;
+        // A byte cut ends inside a line: the continuation must start at the
+        // first line that was not fully shown, or every line cut off is
+        // skipped. A first line longer than the whole budget can never be
+        // shown in full — the cut resumes after it.
+        let (shown_last, next_start, truncated_by_lines) = if truncated_by_bytes {
+            let shown = shown_content.matches('\n').count().max(1);
+            let last = start_line + shown - 1;
+            (last, last + 1, last < total_lines)
+        } else {
+            (
+                zero_based_end,
+                zero_based_end + 1,
+                zero_based_end < total_lines,
+            )
+        };
         let truncated = truncated_by_lines || truncated_by_bytes;
-        let next_start = zero_based_end + 1;
 
         let mut attrs = format!(
             "path=\"{path_str}\" total_lines=\"{total_lines}\" shown_lines=\"{shown_first}-{shown_last}\" truncated=\"{truncated}\""
@@ -378,15 +390,12 @@ async fn read_pdf(
     // `pdftotext -layout` route by setting
     // `prefer_external_pdftotext = true` in `~/.config/deepseek/settings.toml`.
     //
-    // The settings read hits the config file synchronously — offload it to
-    // the blocking pool along with the CPU-heavy extraction below.
-    let prefer_external = tokio::task::spawn_blocking(|| {
-        crate::settings::Settings::load()
-            .map(|s| s.prefer_external_pdftotext)
-            .unwrap_or(false)
-    })
-    .await
-    .unwrap_or(false);
+    // The settings read hits the config file synchronously — it goes to
+    // the blocking pool, like the CPU-heavy extraction below.
+    let prefer_external = crate::settings::Settings::load_off_runtime()
+        .await
+        .map(|s| s.prefer_external_pdftotext)
+        .unwrap_or(false);
 
     if prefer_external {
         read_pdf_via_pdftotext(path, page_range, cancel_token).await
@@ -605,11 +614,18 @@ impl ToolSpec for WriteFileTool {
         // parsing .rs/.toml/.json file before anything touches disk, and
         // re-normalize Rust files that were rustfmt-clean.
         let gated = if context.parse_gate {
-            Some(parse_gate::gate(
-                &file_path,
-                existed_before.then_some(prior_contents.as_str()),
-                file_content,
-            )?)
+            // The gate parses both texts and runs rustfmt twice (up to 10 s
+            // each on a wedged binary): off the async worker, like the write.
+            let gate_path = file_path.clone();
+            let prior = existed_before.then(|| prior_contents.clone());
+            let new_content = file_content.to_owned();
+            Some(
+                tokio::task::spawn_blocking(move || {
+                    parse_gate::gate(&gate_path, prior.as_deref(), &new_content)
+                })
+                .await
+                .map_err(|e| ToolError::execution_failed(format!("parse gate failed: {e}")))??,
+            )
         } else {
             None
         };
@@ -761,7 +777,14 @@ impl ToolSpec for EditFileTool {
             }
             String::new() // unused in anchor mode; equality check below uses anchors
         } else {
-            required_str(&input, "search")?.to_string()
+            // An empty needle matches at every boundary: `replace_all` splices
+            // `replace` between every character, and `occurrence` inserts at a
+            // raw byte offset (a panic off a char boundary).
+            let search = required_str(&input, "search")?;
+            if search.is_empty() {
+                return Err(ToolError::invalid_input("search must not be empty"));
+            }
+            search.to_string()
         };
 
         if !anchor_mode && search == replace {
@@ -960,11 +983,16 @@ impl ToolSpec for EditFileTool {
         // parsing .rs/.toml/.json file before anything touches disk, and
         // re-normalize Rust files that were rustfmt-clean.
         let gated = if context.parse_gate {
-            Some(parse_gate::gate(
-                &file_path,
-                Some(contents.as_str()),
-                &updated,
-            )?)
+            // Off the async worker, like the write (see WriteFileTool).
+            let gate_path = file_path.clone();
+            let (old_content, new_content) = (contents.clone(), updated.clone());
+            Some(
+                tokio::task::spawn_blocking(move || {
+                    parse_gate::gate(&gate_path, Some(old_content.as_str()), &new_content)
+                })
+                .await
+                .map_err(|e| ToolError::execution_failed(format!("parse gate failed: {e}")))??,
+            )
         } else {
             None
         };
@@ -1126,7 +1154,16 @@ fn leading_whitespace_fuzzy_matches(contents: &str, search: &str) -> Vec<(usize,
             continue;
         }
         let original_start = line_start;
-        let original_end = byte_map.get(norm_end).copied().unwrap_or(contents.len());
+        // End right after the last matched character. `byte_map[norm_end]` is
+        // the first KEPT character after the match: when the stripped last
+        // search line is empty (a trailing newline), that is the next line's
+        // first non-blank character, and the span swallowed its indentation.
+        // `normalized_search` is non-empty here, so `norm_end >= 1`.
+        let last_start = byte_map[norm_end - 1];
+        let original_end = contents[last_start..]
+            .chars()
+            .next()
+            .map_or(contents.len(), |ch| last_start + ch.len_utf8());
         matches.push((original_start, original_end));
         // Advance past the whole match (a char boundary): advancing one
         // byte could land inside a multi-byte first character and panic
@@ -1590,14 +1627,18 @@ mod tests {
 
     /// The `tool-output-gate` policy seam owns the read window budgets
     /// (omp-style tiers): a published `read_max_lines` shrinks the default
-    /// window and the continuation notice names the next start line.
-    /// No cross-test lock: this is the only reader of the kind in the
-    /// process (the other file tests run without a runner, on compiled
-    /// fallbacks), so publish → assert → clear cannot interleave.
+    /// window and the continuation notice names the next start line. The
+    /// policy is published to a PRIVATE store scoped around the read — the
+    /// seam `Engine::run` wraps a turn in — never to the process default:
+    /// nothing is left behind for a failed assertion to leak, and no other
+    /// `read_file` test can observe the 3-line window (every one of them
+    /// reads the ambient store, so the two default-window tests did).
     #[tokio::test]
     async fn read_window_budgets_follow_the_tool_output_gate_policy() {
-        codesmith_agent::policy::publish_policies(std::collections::HashMap::from([(
-            codesmith_agent::policy::PolicyKind::ToolOutputGate,
+        use codesmith_agent::policy::{PolicyKind, PolicyStore};
+        let store = PolicyStore::new();
+        store.publish(std::collections::HashMap::from([(
+            PolicyKind::ToolOutputGate,
             json!({"read_max_lines": 3}),
         )]));
 
@@ -1608,8 +1649,8 @@ mod tests {
         let body: String = (0..300).map(|i| format!("line {i}\n")).collect();
         fs::write(tmp.path().join("big.txt"), body).expect("write");
 
-        let result = ReadFileTool
-            .execute(json!({"path": "big.txt"}), &ctx)
+        let result = store
+            .scope(ReadFileTool.execute(json!({"path": "big.txt"}), &ctx))
             .await
             .expect("execute");
 
@@ -1619,28 +1660,39 @@ mod tests {
         assert!(result.content.contains("line 2"));
         assert!(!result.content.contains("line 3"), "window shrunk to 3");
         assert!(result.content.contains("start_line=4"), "continue hint");
-
-        codesmith_agent::policy::clear_published_policies();
     }
 
+    /// The fixture is the tool-impls crate's committed one — the cli crate
+    /// has none, so the old path here returned before any assertion on
+    /// every machine. A missing fixture fails now, and a host with no OCR
+    /// backend asserts the refusal instead of passing silently.
     #[tokio::test]
     async fn read_file_ocr_extracts_text_from_image_when_backend_exists() {
-        if !crate::tools::image_ocr::ocr_available() {
-            return;
-        }
         let fixture = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .join("tests/fixtures/ocr_hello.png");
-        if !fixture.exists() {
-            return;
-        }
+            .join("../tool-impls/tests/fixtures/ocr_hello.png");
+        assert!(
+            fixture.exists(),
+            "ocr fixture missing: {}",
+            fixture.display()
+        );
         let tmp = tempdir().expect("tempdir");
         fs::copy(&fixture, tmp.path().join("ocr_hello.png")).expect("copy fixture");
         let ctx = ToolContext::new(tmp.path().to_path_buf());
+        let read = ReadFileTool.execute(json!({"path": "ocr_hello.png"}), &ctx);
 
-        let result = ReadFileTool
-            .execute(json!({"path": "ocr_hello.png"}), &ctx)
-            .await
-            .expect("read image through OCR");
+        if !crate::tools::image_ocr::ocr_available() {
+            // No OCR backend on this host (a CI image without tesseract):
+            // the image read is refused with the install hint — never an
+            // empty or garbled success.
+            let err = read.await.expect_err("no OCR backend, no image read");
+            assert!(
+                err.to_string().contains("no local OCR backend"),
+                "the refusal names the remedy: {err}"
+            );
+            return;
+        }
+
+        let result = read.await.expect("read image through OCR");
 
         assert!(result.success);
         assert!(result.content.contains("<image_ocr"));
@@ -1896,6 +1948,37 @@ mod tests {
         );
     }
 
+    /// A window whose lines are long enough to hit the byte budget used
+    /// to advertise the whole line window: `next_start_line="201"` skipped
+    /// every line the byte cut removed.
+    #[tokio::test]
+    async fn read_file_byte_cut_continues_at_the_first_line_not_shown() {
+        let tmp = tempdir().expect("tempdir");
+        let ctx = ToolContext::new(tmp.path().to_path_buf());
+        let file = tmp.path().join("wide.txt");
+        // 100-byte lines: 110 rendered bytes each, 148 to the 16 KiB budget.
+        let body: String = (1..=250)
+            .map(|n| format!("{n:04} {}\n", "x".repeat(94)))
+            .collect();
+        fs::write(&file, &body).expect("write");
+
+        let result = ReadFileTool
+            .execute(json!({ "path": "wide.txt" }), &ctx)
+            .await
+            .expect("execute");
+
+        assert!(
+            result.content.contains("shown_lines=\"1-148\""),
+            "{}",
+            result.content
+        );
+        assert!(result.content.contains("next_start_line=\"149\""));
+        assert!(
+            !result.content.contains("   200│ 0200"),
+            "a line the cut removed is not claimed as shown"
+        );
+    }
+
     #[tokio::test]
     async fn test_read_file_missing_path() {
         let tmp = tempdir().expect("tempdir");
@@ -1947,14 +2030,70 @@ mod tests {
         assert_eq!(parse_pages_arg("abc"), None);
     }
 
-    /// Sample PDF shipped with the repo for parity tests against the
-    /// pure-Rust extractor. 38 pages, born-digital LaTeX (arXiv 2512.24601).
-    /// Path is workspace-root-relative because the fixture lives outside
-    /// the cli crate.
-    const SAMPLE_PDF_PATH: &str = "../../docs/2512.24601v2.pdf";
+    /// A minimal three-page PDF, one marker line per page — the fixture
+    /// for the extractor tests. Built here rather than committed: a
+    /// kilobyte of ASCII whose xref table must agree with the byte offsets.
+    /// (The arXiv paper these tests used to read is git-ignored, so they
+    /// returned before any assertion on every clean checkout.)
+    fn three_page_pdf(dir: &std::path::Path) -> std::path::PathBuf {
+        const MARKERS: [&str; 3] = ["PAGE ONE", "PAGE TWO", "PAGE THREE"];
+        // Objects 1-2 are the catalog and the page tree; each page is then
+        // followed by its content stream (pages 3/5/7, streams 4/6/8); the
+        // font is object 9.
+        let mut objects = vec![
+            "<< /Type /Catalog /Pages 2 0 R >>".to_string(),
+            "<< /Type /Pages /Kids [3 0 R 5 0 R 7 0 R] /Count 3 >>".to_string(),
+        ];
+        for (page, marker) in MARKERS.iter().enumerate() {
+            objects.push(format!(
+                "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] \
+                 /Resources << /Font << /F1 9 0 R >> >> /Contents {} 0 R >>",
+                4 + 2 * page
+            ));
+            let stream = format!("BT /F1 24 Tf 72 700 Td ({marker}) Tj ET\n");
+            objects.push(format!(
+                "<< /Length {} >>\nstream\n{stream}endstream",
+                stream.len()
+            ));
+        }
+        objects.push(
+            "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding >>"
+                .to_string(),
+        );
+        let mut pdf = String::from("%PDF-1.4\n");
+        let mut offsets = Vec::new();
+        for (number, body) in objects.iter().enumerate() {
+            offsets.push(pdf.len());
+            pdf.push_str(&format!("{} 0 obj\n{body}\nendobj\n", number + 1));
+        }
+        let xref = pdf.len();
+        pdf.push_str(&format!(
+            "xref\n0 {}\n0000000000 65535 f \n",
+            objects.len() + 1
+        ));
+        for offset in offsets {
+            pdf.push_str(&format!("{offset:010} 00000 n \n"));
+        }
+        pdf.push_str(&format!(
+            "trailer\n<< /Size {} /Root 1 0 R >>\nstartxref\n{xref}\n%%EOF\n",
+            objects.len() + 1
+        ));
+        let path = dir.join("three_pages.pdf");
+        fs::write(&path, pdf).expect("write the PDF fixture");
+        path
+    }
 
-    fn sample_pdf_present() -> bool {
-        std::path::Path::new(SAMPLE_PDF_PATH).exists()
+    /// Which of the three pages a text carries, matched by the word that
+    /// tells the markers apart — an extractor that drops or widens the
+    /// space in `PAGE ONE` still identifies the page.
+    fn pages_in(text: &str) -> Vec<u8> {
+        let mut pages = Vec::new();
+        for (word, page) in [("ONE", 1), ("TWO", 2), ("THREE", 3)] {
+            if text.contains(word) {
+                pages.push(page);
+            }
+        }
+        pages
     }
 
     #[test]
@@ -2003,94 +2142,127 @@ mod tests {
     }
 
     #[test]
-    fn read_pdf_via_pdf_extract_finds_known_title() {
-        // Skip when the fixture isn't checked out (sparse clones, shallow
-        // worktrees). Local dev + CI both have it.
-        if !sample_pdf_present() {
-            // Fixture not present (sparse / shallow checkout). Silent
-            // skip — `cargo test` reports the same `ok` either way.
-            return;
-        }
-        let path = std::path::PathBuf::from(SAMPLE_PDF_PATH);
+    fn read_pdf_via_pdf_extract_recovers_each_pages_text() {
+        let tmp = tempdir().expect("tempdir");
+        let path = three_page_pdf(tmp.path());
         let result = read_pdf_via_pdf_extract(&path, None).expect("extract whole PDF");
         assert!(result.success);
-        assert!(
-            result.content.contains("Recursive Language Models"),
-            "pdf-extract should recover the document title; got prefix {:?}",
-            &result.content.chars().take(200).collect::<String>()
+        assert_eq!(
+            pages_in(&result.content),
+            [1, 2, 3],
+            "every page in document order: {:?}",
+            result.content
         );
     }
 
     #[test]
     fn read_pdf_via_pdf_extract_respects_pages_window() {
-        if !sample_pdf_present() {
-            // Fixture not present (sparse / shallow checkout). Silent
-            // skip — `cargo test` reports the same `ok` either way.
-            return;
-        }
-        let path = std::path::PathBuf::from(SAMPLE_PDF_PATH);
-        let single = read_pdf_via_pdf_extract(&path, Some((1, 1))).expect("single page");
-        let two = read_pdf_via_pdf_extract(&path, Some((1, 2))).expect("two pages");
-        assert!(single.success);
-        assert!(two.success);
-        // A two-page slice must be at least as long as the one-page slice
-        // (most documents have non-trivial body text past page 1).
-        assert!(
-            two.content.len() >= single.content.len(),
-            "expected pages 1-2 ({} bytes) >= page 1 ({} bytes)",
-            two.content.len(),
-            single.content.len()
+        let tmp = tempdir().expect("tempdir");
+        let path = three_page_pdf(tmp.path());
+        let whole = read_pdf_via_pdf_extract(&path, None).expect("whole document");
+        let single = read_pdf_via_pdf_extract(&path, Some((2, 2))).expect("page 2");
+        let two = read_pdf_via_pdf_extract(&path, Some((1, 2))).expect("pages 1-2");
+        let beyond = read_pdf_via_pdf_extract(&path, Some((9, 9))).expect("past the end");
+        // The window crops in both directions, by page. The old
+        // `two.len() >= single.len()` held for an extractor that ignored
+        // the window and returned the whole document every time.
+        assert_eq!(pages_in(&whole.content), [1, 2, 3], "{}", whole.content);
+        assert_eq!(
+            pages_in(&single.content),
+            [2],
+            "pages=\"2\": {}",
+            single.content
         );
-        // Title text lives on page 1 — must survive the window crop.
-        assert!(single.content.contains("Recursive Language Models"));
+        assert_eq!(pages_in(&two.content), [1, 2], "pages 1-2: {}", two.content);
+        assert!(
+            single.content.len() < two.content.len() && two.content.len() < whole.content.len(),
+            "a wider window is more text: {} < {} < {}",
+            single.content.len(),
+            two.content.len(),
+            whole.content.len()
+        );
+        // A window past the last page is empty, never the whole document.
+        assert!(
+            pages_in(&beyond.content).is_empty(),
+            "an out-of-range window yields nothing: {:?}",
+            beyond.content
+        );
     }
 
     #[tokio::test]
     async fn read_file_pdf_path_uses_pdf_extract_by_default() {
-        if !sample_pdf_present() {
-            // Fixture not present (sparse / shallow checkout). Silent
-            // skip — `cargo test` reports the same `ok` either way.
-            return;
-        }
-        // The fixture lives outside the cli crate, so we point ToolContext
-        // at the workspace root and read by relative path. This exercises
-        // the full ReadFileTool::execute → is_pdf → read_pdf dispatch on
-        // the bundled extractor (no pdftotext required on the test host).
-        let workspace = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../");
-        let ctx = ToolContext::new(workspace);
+        // The env lock behind `_config` is held across the awaits below.
+        #![allow(clippy::await_holding_lock)]
+        // No settings.toml: `prefer_external_pdftotext` is its compiled
+        // default whatever the developer's real config says.
+        let _config = scoped_config(None);
+        // The fixture is generated inside the workspace: this exercises the
+        // full ReadFileTool::execute → is_pdf → read_pdf dispatch on the
+        // bundled extractor (no pdftotext required on the test host), and
+        // the `pages` argument reaching the extractor.
+        let tmp = tempdir().expect("tempdir");
+        three_page_pdf(tmp.path());
+        let ctx = ToolContext::new(tmp.path().to_path_buf());
         let result = ReadFileTool
-            .execute(json!({"path": "docs/2512.24601v2.pdf", "pages": "1"}), &ctx)
+            .execute(json!({"path": "three_pages.pdf", "pages": "2"}), &ctx)
             .await
             .expect("execute");
         assert!(result.success);
+        assert_eq!(pages_in(&result.content), [2], "{}", result.content);
+
+        // Which extractor answered. Both routes return the same text for a
+        // parseable PDF, so the route is told apart on a stub neither can
+        // parse: each fails in its own words, and with the setting at its
+        // default the failure must be the bundled extractor's — on a host
+        // with poppler too.
+        fs::write(tmp.path().join("stub.pdf"), b"%PDF-1.7\n%%EOF").expect("stub");
+        let err = ReadFileTool
+            .execute(json!({"path": "stub.pdf"}), &ctx)
+            .await
+            .expect_err("an unparseable PDF fails the read");
+        let msg = err.to_string();
         assert!(
-            result.content.contains("Recursive Language Models"),
-            "page-1 extraction must surface the title"
+            msg.contains("pdf-extract failed on"),
+            "the bundled extractor must answer by default: {msg}"
+        );
+        assert!(
+            !msg.contains("pdftotext failed (exit") && !msg.contains("binary_unavailable"),
+            "not the Poppler route: {msg}"
         );
     }
 
-    /// Serialises tests that mutate `CODESMITH_CONFIG_PATH` so they don't
-    /// race against each other — env vars are process-global and the
-    /// settings loader inspects this var on every call.
-    static DS_CONFIG_PATH_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    /// A throwaway config dir for `CODESMITH_CONFIG_PATH`, held with the
+    /// process-wide env lock for as long as it lives. The module used to
+    /// keep a private mutex here, which excluded none of the other tests
+    /// in this binary that set the same variable under the shared lock.
+    /// Field order is drop order: the variable is restored, then the lock
+    /// released, only then is the directory removed.
+    struct ScopedConfigPath {
+        _path: codesmith_agent_runtime::test_support::EnvVarGuard,
+        _lock: std::sync::MutexGuard<'static, ()>,
+        _dir: tempfile::TempDir,
+    }
 
-    struct ConfigPathEnvGuard {
-        prior: Option<std::ffi::OsString>,
-    }
-    impl ConfigPathEnvGuard {
-        fn capture() -> Self {
-            Self {
-                prior: std::env::var_os("CODESMITH_CONFIG_PATH"),
-            }
+    /// `settings` is written as the sibling `settings.toml` `Settings::load()`
+    /// reads; `None` leaves it absent, so the compiled defaults apply.
+    fn scoped_config(settings: Option<&str>) -> ScopedConfigPath {
+        let dir = tempdir().expect("config tempdir");
+        let config_dir = dir.path().join("cfg");
+        fs::create_dir_all(&config_dir).expect("config dir");
+        let config_path = config_dir.join("config.toml");
+        fs::write(&config_path, "").expect("config.toml");
+        if let Some(settings) = settings {
+            fs::write(config_dir.join("settings.toml"), settings).expect("settings.toml");
         }
-    }
-    impl Drop for ConfigPathEnvGuard {
-        fn drop(&mut self) {
-            // Safety: scoped to test process; reverts to the captured value.
-            match &self.prior {
-                Some(v) => unsafe { std::env::set_var("CODESMITH_CONFIG_PATH", v) },
-                None => unsafe { std::env::remove_var("CODESMITH_CONFIG_PATH") },
-            }
+        let lock = codesmith_agent_runtime::test_support::lock_test_env();
+        let path = codesmith_agent_runtime::test_support::EnvVarGuard::set(
+            "CODESMITH_CONFIG_PATH",
+            config_path,
+        );
+        ScopedConfigPath {
+            _path: path,
+            _lock: lock,
+            _dir: dir,
         }
     }
 
@@ -2100,30 +2272,14 @@ mod tests {
         // the dispatch must (a) call pdftotext when present, and (b) return
         // the structured `binary_unavailable` response when pdftotext is
         // missing.
-        // Holds the env-var lock across the single `.await` (the pdftotext
-        // child spawn); the runtime is current-thread and the other users of
-        // this lock are separate test threads, so they block rather than
-        // deadlock.
+        // Holds the shared env lock across the single `.await` (the
+        // pdftotext child spawn); the runtime is current-thread and the
+        // other users of the lock are separate test threads, so they block
+        // rather than deadlock.
         #![allow(clippy::await_holding_lock)]
-        let _lock = DS_CONFIG_PATH_LOCK.lock().unwrap();
-        let _guard = ConfigPathEnvGuard::capture();
+        let _config = scoped_config(Some("prefer_external_pdftotext = true\n"));
 
         let tmp = tempdir().expect("tempdir");
-        let config_dir = tmp.path().join("cfg");
-        fs::create_dir_all(&config_dir).unwrap();
-        let config_path = config_dir.join("config.toml");
-        fs::write(&config_path, "").unwrap();
-        // The sibling settings.toml is what Settings::load() reads.
-        fs::write(
-            config_dir.join("settings.toml"),
-            "prefer_external_pdftotext = true\n",
-        )
-        .unwrap();
-        // Safety: serialised by DS_CONFIG_PATH_LOCK; reverted by guard.
-        unsafe {
-            std::env::set_var("CODESMITH_CONFIG_PATH", &config_path);
-        }
-
         let pdf_path = tmp.path().join("doc.pdf");
         fs::write(&pdf_path, b"%PDF-1.7\n%%EOF").unwrap();
         let outcome = read_pdf(&pdf_path, None, None).await;
@@ -2138,14 +2294,20 @@ mod tests {
         if pdftotext_present {
             // pdftotext on a stub `%PDF-1.7\n%%EOF` cannot find a real
             // trailer/xref table and fails with `exit 1`. That failure
-            // text mentions pdftotext explicitly — proof we routed
-            // through Poppler rather than falling back to the bundled
-            // extractor. Validate by inspecting the error message.
+            // text names the Poppler route in its own words. The bare word
+            // `pdftotext` proved nothing: the bundled extractor's failure
+            // carries it too, in its "retry via pdftotext" hint, so a
+            // dispatch that fell back to the bundled route passed here on
+            // every poppler-equipped host.
             let err = outcome.expect_err("malformed PDF must surface the pdftotext error");
             let msg = err.to_string();
             assert!(
-                msg.contains("pdftotext"),
-                "error message must reference pdftotext; got {msg}"
+                msg.contains("pdftotext failed (exit"),
+                "not the Poppler route's failure; got {msg}"
+            );
+            assert!(
+                !msg.contains("pdf-extract failed"),
+                "the bundled extractor answered instead; got {msg}"
             );
         } else {
             let result = outcome.expect("binary_unavailable is a structured success, not an Err");
@@ -2616,6 +2778,44 @@ mod tests {
         assert!(!result.content.contains("multiple matches were replaced"));
     }
 
+    /// A fuzzy `search` whose last line ends in a newline used to swallow
+    /// the next line's indentation: the span ended at the next kept
+    /// character instead of right after the matched text. The search is
+    /// indented deeper than the file: a shallower spelling is still an
+    /// exact substring match and never takes the fuzzy path.
+    #[tokio::test]
+    async fn test_edit_file_fuzzy_trailing_newline_keeps_the_next_line_indent() {
+        let tmp = tempdir().expect("tempdir");
+        let ctx = ToolContext::new(tmp.path().to_path_buf());
+        let test_file = tmp.path().join("trail.txt");
+        fs::write(
+            &test_file,
+            "fn main() {\n    if x {\n        foo();\n    }\n}\n",
+        )
+        .expect("write");
+
+        let result = EditFileTool
+            .execute(
+                json!({
+                    "path": "trail.txt",
+                    "search": "          foo();\n",
+                    "replace": "          baz();\n",
+                    "fuzz": true
+                }),
+                &ctx,
+            )
+            .await
+            .expect("execute");
+
+        assert!(result.success);
+        // The replaced line keeps the file's indentation and the closing
+        // brace keeps its own.
+        assert_eq!(
+            fs::read_to_string(&test_file).expect("read"),
+            "fn main() {\n    if x {\n        baz();\n    }\n}\n"
+        );
+    }
+
     #[tokio::test]
     async fn test_edit_file_fuzz_tolerates_leading_whitespace() {
         let tmp = tempdir().expect("tempdir");
@@ -2777,6 +2977,27 @@ mod tests {
         assert!(result.is_err());
         let err = result.unwrap_err();
         assert!(err.to_string().contains("not found"));
+    }
+
+    /// An empty `search` matches at every boundary: `replace_all` spliced
+    /// `replace` between every character of the file.
+    #[tokio::test]
+    async fn test_edit_file_rejects_empty_search() {
+        let tmp = tempdir().expect("tempdir");
+        let ctx = ToolContext::new(tmp.path().to_path_buf());
+        let test_file = tmp.path().join("empty.txt");
+        fs::write(&test_file, "a b c\n").expect("write");
+
+        let result = EditFileTool
+            .execute(
+                json!({"path": "empty.txt", "search": "", "replace": "X", "replace_all": true}),
+                &ctx,
+            )
+            .await;
+
+        let err = result.expect_err("an empty search is refused").to_string();
+        assert!(err.contains("search must not be empty"), "{err}");
+        assert_eq!(fs::read_to_string(&test_file).expect("read"), "a b c\n");
     }
 
     #[tokio::test]

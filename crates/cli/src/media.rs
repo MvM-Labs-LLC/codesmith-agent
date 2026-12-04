@@ -279,6 +279,27 @@ pub struct EncodedAttachment {
     pub bytes: Vec<u8>,
 }
 
+/// Raw bytes the attachments of one HTTP turn request may total — the
+/// per-message budget, all attachments together (each file is separately
+/// bounded by the store's `MAX_ATTACHMENT_BYTES`). The runtime's
+/// request-body ceiling is derived from this number
+/// (`runtime_api.rs::MAX_REQUEST_BODY_BYTES`), so it is the one to raise.
+/// The desktop bridge mirrors it (`MAX_MESSAGE_ATTACHMENT_BYTES` in
+/// `desktop/src-tauri/src/host/uploads.rs`): that crate cannot import this
+/// one, and a message it lets through must be one this intake admits.
+///
+/// Only the HTTP path is bounded: REPL intake hands the engine store paths,
+/// not a request body.
+pub const MAX_MESSAGE_ATTACHMENT_BYTES: usize = 16 * 1024 * 1024;
+
+/// The length `raw_bytes` take as canonical base64 — 4 characters per 3
+/// bytes, padding included. The one conversion the request-body ceiling is
+/// derived with.
+#[must_use]
+pub const fn base64_len(raw_bytes: usize) -> usize {
+    raw_bytes.div_ceil(3) * 4
+}
+
 /// Per-attachment record for the turn item's additive metadata: what the
 /// transcript echoes so a client can render the settled message's
 /// attachments (kind, content address, display fields). `camelCase` wire —
@@ -337,7 +358,8 @@ pub async fn ingest_encoded_attachments(
 /// caller never sends half its attachments — and writes no session
 /// context-reference records (the evidence rides the message text itself:
 /// appendix lines for files, the engine's media-attachment record for
-/// images).
+/// images). A message is bounded by [`MAX_MESSAGE_ATTACHMENT_BYTES`] in
+/// total, the number the request-body ceiling is sized from.
 ///
 /// Blocking I/O (temp files, hashing, the store copy) — runs under
 /// `spawn_blocking`, like [`ingest_for_message`].
@@ -347,6 +369,23 @@ pub async fn ingest_encoded_into(
 ) -> Result<EncodedIntake, String> {
     if encoded.is_empty() {
         return Ok(EncodedIntake::default());
+    }
+
+    // The per-message budget, before anything is verified or written: the
+    // request body that carried these bytes was sized to fit exactly this
+    // much, and a caller that skips its own check hears it named here
+    // instead of as the router's bare 413.
+    let total: usize = encoded
+        .iter()
+        .map(|attachment| attachment.bytes.len())
+        .sum();
+    if total > MAX_MESSAGE_ATTACHMENT_BYTES {
+        return Err(format!(
+            "attachments refused: {} attachments total {total} bytes; one message carries at most \
+             {} MiB of attachments — send fewer or smaller ones; no attachments were sent",
+            encoded.len(),
+            MAX_MESSAGE_ATTACHMENT_BYTES / (1024 * 1024)
+        ));
     }
 
     // Resolve names and extensions, and verify declared image bytes against
@@ -364,9 +403,10 @@ pub async fn ingest_encoded_into(
         prepared.push((attachment.clone(), ext, label));
     }
 
-    // A private temp dir per message: the temp file keeps the display name,
-    // so the appendix's label is the name the caller sent, and a leaf-only
-    // name can never escape the dir.
+    // A private temp dir per message: the temp file keeps the display name
+    // (extended with the resolved extension when the name carries none), so
+    // the appendix's label is the name the caller sent, and a leaf-only name
+    // can never escape the dir.
     let dir = std::env::temp_dir().join(format!(
         "codesmith-encoded-{}",
         uuid::Uuid::new_v4().simple()
@@ -381,10 +421,19 @@ pub async fn ingest_encoded_into(
         }
         let mut intake = EncodedIntake::default();
         let mut rejections: Vec<String> = Vec::new();
-        for (position, (attachment, _ext, label)) in prepared.iter().enumerate() {
-            let tmp = dir.join(label);
+        for (position, (attachment, ext, label)) in prepared.iter().enumerate() {
+            // The store classifies by the temp file's extension. A display
+            // name without the resolved one (`screenshot` + `image/png`)
+            // landed as `<dir>/screenshot`, read back as an opaque file, and
+            // the image the caller sent never reached the wire.
+            let leaf = match Path::new(label).extension().and_then(|e| e.to_str()) {
+                Some("jpeg") if ext == "jpg" => label.clone(),
+                Some(e) if e.eq_ignore_ascii_case(ext) => label.clone(),
+                _ => format!("{label}.{ext}"),
+            };
+            let tmp = dir.join(&leaf);
             if let Err(err) = std::fs::write(&tmp, &attachment.bytes) {
-                rejections.push(format!("attachment refused: {err} ({label})"));
+                rejections.push(format!("attachment refused: {err} ({leaf})"));
                 continue;
             }
             let admitted = AttachmentStore::check_message_count(position + 1)
@@ -404,7 +453,7 @@ pub async fn ingest_encoded_into(
                         // The transcript's label — the same name the
                         // appendix line uses, so the record and the message
                         // text agree.
-                        name: Some(label.clone()),
+                        name: Some(leaf.clone()),
                         media_type: stored.media_type.clone(),
                         bytes: stored.bytes,
                         width: attachment.width.filter(|_| wire_image),
@@ -412,7 +461,7 @@ pub async fn ingest_encoded_into(
                     });
                 }
                 Err(err) => {
-                    rejections.push(format!("attachment refused: {err} ({label})"));
+                    rejections.push(format!("attachment refused: {err} ({leaf})"));
                 }
             }
         }
@@ -840,6 +889,35 @@ mod tests {
         );
     }
 
+    /// Found in the review: a wire image whose display name has no image
+    /// extension (`screenshot` + `image/png`) was written to a temp file
+    /// without one, and the store classifies by extension — the image came
+    /// back as an opaque file and never reached the wire.
+    #[tokio::test]
+    async fn an_extensionless_image_name_keeps_the_wire_path() {
+        let store_dir = tempdir().unwrap();
+        let store = AttachmentStore::new(store_dir.path().to_path_buf());
+        let intake = ingest_encoded_into(
+            &store,
+            vec![encoded(Some("screenshot"), Some("image/png"), &png_magic())],
+        )
+        .await
+        .expect("a magic-matching PNG admits");
+
+        assert_eq!(intake.image_paths.len(), 1, "the image takes the wire path");
+        assert!(
+            intake.content_appendix.is_empty(),
+            "images add no message text"
+        );
+        assert_eq!(intake.records.len(), 1);
+        assert_eq!(intake.records[0].kind, "image");
+        assert_eq!(
+            intake.records[0].name.as_deref(),
+            Some("screenshot.png"),
+            "the record carries the leaf the store read"
+        );
+    }
+
     #[tokio::test]
     async fn encoded_files_fold_into_the_message_and_record_their_kind() {
         let store_dir = tempdir().unwrap();
@@ -924,6 +1002,67 @@ mod tests {
                 .unwrap_or(false),
             "a magic mismatch never reaches the store"
         );
+    }
+
+    /// The budget is the number the request-body ceiling is derived from: a
+    /// message at exactly 16 MiB admits, and one byte more is refused with
+    /// the budget named before anything reaches the store.
+    #[tokio::test]
+    async fn encoded_intake_admits_a_full_budget_and_refuses_one_byte_more() {
+        let mib = 1024 * 1024;
+        let ten_mib = vec![0u8; 10 * mib];
+        let store_dir = tempdir().unwrap();
+        let store = AttachmentStore::new(store_dir.path().to_path_buf());
+        let intake = ingest_encoded_into(
+            &store,
+            vec![
+                encoded(Some("a.bin"), None, &ten_mib),
+                encoded(
+                    Some("b.bin"),
+                    None,
+                    &vec![0u8; MAX_MESSAGE_ATTACHMENT_BYTES - 10 * mib],
+                ),
+            ],
+        )
+        .await
+        .expect("a message at the budget admits");
+        assert_eq!(intake.records.len(), 2);
+
+        let fresh = tempdir().unwrap();
+        let store = AttachmentStore::new(fresh.path().to_path_buf());
+        let err = ingest_encoded_into(
+            &store,
+            vec![
+                encoded(Some("a.bin"), None, &ten_mib),
+                encoded(
+                    Some("b.bin"),
+                    None,
+                    &vec![0u8; MAX_MESSAGE_ATTACHMENT_BYTES - 10 * mib + 1],
+                ),
+            ],
+        )
+        .await
+        .expect_err("one byte past the budget is refused");
+        assert!(err.contains("16 MiB"), "{err}");
+        assert!(err.contains("no attachments were sent"), "{err}");
+        assert!(
+            fresh
+                .path()
+                .read_dir()
+                .map(|mut it| it.next().is_none())
+                .unwrap_or(false),
+            "an over-budget message never reaches the store"
+        );
+    }
+
+    #[test]
+    fn base64_len_is_four_characters_per_three_bytes() {
+        assert_eq!(base64_len(0), 0);
+        assert_eq!(base64_len(1), 4);
+        assert_eq!(base64_len(3), 4);
+        assert_eq!(base64_len(4), 8);
+        // 16 MiB: the number the request-body ceiling is derived from.
+        assert_eq!(base64_len(MAX_MESSAGE_ATTACHMENT_BYTES), 22_369_624);
     }
 
     #[test]

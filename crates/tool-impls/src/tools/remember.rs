@@ -72,12 +72,21 @@ impl ToolSpec for RememberTool {
 
     async fn execute(&self, input: Value, context: &ToolContext) -> Result<ToolResult, ToolError> {
         let note = required_str(&input, "note")?;
-        let memory_type_str = input
-            .get("memory_type")
-            .and_then(|v| v.as_str())
-            .unwrap_or("feedback");
-        let memory_type =
-            MemoryType::from_str_loose(memory_type_str).unwrap_or(MemoryType::Feedback);
+        // Absent keeps the default; an unrecognized value is refused — it
+        // used to be written as a `feedback` memory.
+        let memory_type = match input.get("memory_type") {
+            None | Some(Value::Null) => MemoryType::Feedback,
+            Some(Value::String(name)) => MemoryType::from_str_loose(name).ok_or_else(|| {
+                ToolError::invalid_input(format!(
+                    "invalid 'memory_type' value: {name} (expected user, feedback, project, or reference)"
+                ))
+            })?,
+            Some(other) => {
+                return Err(ToolError::invalid_input(format!(
+                    "invalid 'memory_type' value: {other} (expected a string)"
+                )));
+            }
+        };
         let name = input
             .get("name")
             .and_then(|v| v.as_str())
@@ -104,7 +113,7 @@ impl ToolSpec for RememberTool {
         let path = context.memory_path.as_ref().ok_or_else(|| {
             ToolError::execution_failed(
                 "user memory is disabled — set `[memory] enabled = true` in config.toml or \
-                 `DEEPSEEK_MEMORY=on` in the environment to enable",
+                 `CODESMITH_MEMORY=on` in the environment to enable",
             )
         })?;
 
@@ -309,7 +318,11 @@ fn append_to_entrypoint(path: &std::path::Path, line: &str) -> std::io::Result<(
     let mut file = std::fs::OpenOptions::new()
         .create(true)
         .append(true)
+        .read(true)
         .open(path)?;
+    // Same hazard as `memory::append_entry`: a file saved without a final
+    // newline used to have the pointer line spliced onto its last line.
+    codesmith_agent_runtime::memory::ensure_trailing_newline(&mut file)?;
     use std::io::Write;
     writeln!(file, "{line}")?;
     Ok(())
@@ -385,6 +398,24 @@ mod tests {
         let body = std::fs::read_to_string(&path).expect("read");
         assert!(body.contains("4 spaces"));
         assert!(body.starts_with("- ("), "{body}");
+    }
+
+    #[tokio::test]
+    async fn refuses_an_unrecognized_memory_type() {
+        let tmp = tempdir().unwrap();
+        let dir = tmp.path().join("memory");
+        std::fs::create_dir_all(&dir).unwrap();
+        let ctx = ctx_with_kod(dir.clone());
+        let err = RememberTool
+            .execute(json!({"note": "a note", "memory_type": "opinion"}), &ctx)
+            .await
+            .expect_err("an unrecognized memory_type is refused, not written as feedback");
+        assert!(matches!(err, ToolError::InvalidInput { .. }), "{err:?}");
+        assert_eq!(
+            std::fs::read_dir(&dir).unwrap().count(),
+            0,
+            "nothing was written"
+        );
     }
 
     #[tokio::test]
@@ -588,6 +619,20 @@ mod tests {
             entry.matches("](").count(),
             1,
             "pointer line must contain exactly one link target: {entry}"
+        );
+    }
+
+    #[test]
+    fn append_to_entrypoint_starts_a_new_line_after_a_file_without_a_trailing_newline() {
+        let tmp = tempdir().unwrap();
+        let entrypoint = tmp.path().join("MEMORY.md");
+        std::fs::write(&entrypoint, "# Memory").unwrap();
+        append_to_entrypoint(&entrypoint, "- [ptr](ptr.md) — desc").unwrap();
+        let body = std::fs::read_to_string(&entrypoint).unwrap();
+        assert_eq!(body.lines().count(), 2, "{body}");
+        assert!(
+            body.lines().last().unwrap().starts_with("- [ptr]"),
+            "{body}"
         );
     }
 

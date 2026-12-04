@@ -13,7 +13,7 @@ fn make_snapshot(status: SubAgentStatus) -> SubAgentResult {
         fork_context: false,
         agent_type: SubAgentType::General,
         assignment: make_assignment(),
-        model: "deepseek-v4-flash".to_string(),
+        model: Some("deepseek-v4-flash".to_string()),
         nickname: None,
         status,
         agent_memory: None,
@@ -499,7 +499,8 @@ Use the project research playbook.
         "prompt": "Find parser notes",
         "agent_type": "researcher"
     });
-    let parsed = parse_spawn_request_with_workspace(&input, tmp.path()).expect("definition parses");
+    let parsed =
+        parse_spawn_request_with_workspace(&input, tmp.path(), None).expect("definition parses");
     assert_eq!(parsed.agent_type, SubAgentType::Explore);
     assert_eq!(parsed.assignment.role.as_deref(), Some("researcher"));
     assert!(
@@ -544,8 +545,6 @@ fn forked_subagent_messages_preserve_parent_prefix_then_append_task() {
         structured_state_block: Some(
             "## Cycle State (Auto-Preserved)\n- Mode: `AGENT`".to_string(),
         ),
-        current_assistant_text: None,
-        current_turn_tool_calls: None,
     };
 
     let assignment = SubAgentAssignment::new("inspect parser".to_string(), Some("worker".into()));
@@ -796,11 +795,19 @@ fn subagent_auto_route_respects_explicit_or_role_model() {
     );
 }
 
+/// A `tool_agent` child takes the light tier of the configured pair, with
+/// thinking off whatever effort the parent runs — not the main model, and
+/// not a DeepSeek id hardcoded for every provider.
 #[tokio::test]
-async fn tool_agent_route_forces_flash_with_thinking_off() {
-    let runtime = stub_runtime()
+async fn tool_agent_route_takes_the_light_tier_with_thinking_off() {
+    let mut runtime = stub_runtime()
         .with_auto_model(false)
         .with_reasoning_effort(Some("max".to_string()), false);
+    runtime.model = "deepseek-v4-pro".to_string();
+    runtime.auto_route.tier_models = Some(crate::config::TierModels {
+        heavy: "deepseek-v4-pro".to_string(),
+        light: "deepseek-v4-flash".to_string(),
+    });
 
     let route = resolve_subagent_assignment_route(
         &runtime,
@@ -812,6 +819,24 @@ async fn tool_agent_route_forces_flash_with_thinking_off() {
 
     assert_eq!(route.model, "deepseek-v4-flash");
     assert_eq!(route.reasoning_effort.as_deref(), Some("off"));
+}
+
+/// With no tier pair configured the route is the main model as it is: a
+/// non-DeepSeek provider's own id passes through unchanged.
+#[tokio::test]
+async fn tool_agent_route_without_a_tier_pair_is_the_main_model() {
+    let mut runtime = stub_runtime();
+    runtime.model = "kimi-k2-0905-preview".to_string();
+
+    let route = resolve_subagent_assignment_route(
+        &runtime,
+        None,
+        "run OCR on this screenshot",
+        &SubAgentType::ToolAgent,
+    )
+    .await;
+
+    assert_eq!(route.model, "kimi-k2-0905-preview");
 }
 
 #[test]
@@ -1054,6 +1079,10 @@ fn subagent_ext_tool_origin_tiering() {
 /// child's path. Goes through the production path: `SubAgentToolRegistry::new`
 /// stamps the runtime's `dispatch_scope`, `into_surface` wraps the tool, and
 /// `finalize(1)` spawns no child, so the real spawner is never reached.
+/// `workflow` requires approval (its kernel runs model-authored Python
+/// unsandboxed), so the parent is auto-approved here: a child of any other
+/// parent never reaches the run (see
+/// `subagent_registry_blocks_approval_tools_without_parent_auto_approve`).
 #[tokio::test]
 async fn workflow_events_from_a_child_dispatch_at_its_scope() {
     use codesmith_agent::extension::{ExtensionEvent, ExtensionEventKind, HandlerOutcome};
@@ -1133,6 +1162,9 @@ async fn workflow_events_from_a_child_dispatch_at_its_scope() {
     let tmp = tempdir().expect("tempdir");
     let mut runtime = stub_runtime().with_extension_runner(Some(runner));
     runtime.context = ToolContext::new(tmp.path().to_path_buf());
+    // `workflow` is approval-gated: only an auto-approved parent's child
+    // gets as far as the run.
+    runtime.context.auto_approve = true;
     runtime.workflow_timeout = Duration::from_secs(60);
     let registry = SubAgentToolRegistry::new(
         runtime,
@@ -1321,6 +1353,41 @@ fn subagent_scoped_ext_tool_resolves_per_agent_type() {
     );
 }
 
+// `[features] web_search = false` / `apply_patch = false` / `shell_tool =
+// false` reach the children: the full surface a child builds reads the
+// session's feature set off the runtime's context — the parent's, cloned at
+// dispatch — so a family the parent dropped is not resurrected below it.
+
+#[test]
+fn subagent_registry_follows_the_web_search_apply_patch_and_shell_tool_switches() {
+    use codesmith_agent_runtime::features::{Feature, Features};
+
+    let tmp = tempdir().expect("tempdir");
+    let mut features = Features::with_defaults();
+    features.disable(Feature::WebSearch);
+    features.disable(Feature::ApplyPatch);
+    features.disable(Feature::ShellTool);
+    let mut runtime = stub_runtime();
+    runtime.context = ToolContext::new(tmp.path().to_path_buf()).with_features(features);
+    let registry = SubAgentToolRegistry::new(
+        runtime,
+        SubAgentType::General,
+        None,
+        Arc::new(Mutex::new(TodoList::new())),
+        Arc::new(Mutex::new(PlanState::default())),
+    );
+    for tool in ["web_search", "apply_patch", "exec_shell"] {
+        assert!(
+            !registry.registry.contains(tool),
+            "{tool} follows the session's [features] switch in a sub-agent"
+        );
+    }
+    assert!(
+        registry.registry.contains("read_file"),
+        "the rest stays registered"
+    );
+}
+
 // === Capability manifest on the sub-agent path (slice 2b) =================
 //
 // `capabilities.toml [tools] disabled` is a session-level baseline. The
@@ -1407,7 +1474,7 @@ async fn test_wait_for_result_reports_timeout_when_still_running() {
         SubAgentType::Explore,
         "prompt".to_string(),
         make_assignment(),
-        "deepseek-v4-flash".to_string(),
+        Some("deepseek-v4-flash".to_string()),
         Some("Blue".to_string()),
         Some(vec!["read_file".to_string()]),
         input_tx,
@@ -1439,7 +1506,7 @@ async fn agent_eval_on_completed_session_returns_full_projection_not_running_err
         SubAgentType::Explore,
         "analyze 14 issues".to_string(),
         make_assignment(),
-        "deepseek-v4-flash".to_string(),
+        Some("deepseek-v4-flash".to_string()),
         Some("Blue".to_string()),
         Some(vec!["read_file".to_string()]),
         input_tx,
@@ -1493,7 +1560,7 @@ async fn test_running_count_counts_only_agents_with_live_task_handles() {
         SubAgentType::Explore,
         "prompt".to_string(),
         make_assignment(),
-        "deepseek-v4-flash".to_string(),
+        Some("deepseek-v4-flash".to_string()),
         Some("Blue".to_string()),
         Some(vec!["read_file".to_string()]),
         input_tx,
@@ -1525,7 +1592,7 @@ async fn test_live_running_snapshots_return_only_agents_with_live_task_handles()
         SubAgentType::Explore,
         "prompt".to_string(),
         make_assignment(),
-        "deepseek-v4-flash".to_string(),
+        Some("deepseek-v4-flash".to_string()),
         Some("Blue".to_string()),
         Some(vec!["read_file".to_string()]),
         input_tx,
@@ -1545,7 +1612,7 @@ async fn test_live_running_snapshots_return_only_agents_with_live_task_handles()
         SubAgentType::Explore,
         "prompt".to_string(),
         make_assignment(),
-        "deepseek-v4-flash".to_string(),
+        Some("deepseek-v4-flash".to_string()),
         Some("Green".to_string()),
         Some(vec!["read_file".to_string()]),
         input_tx,
@@ -1575,7 +1642,7 @@ fn test_running_count_ignores_running_status_without_task_handle() {
         SubAgentType::Explore,
         "prompt".to_string(),
         make_assignment(),
-        "deepseek-v4-flash".to_string(),
+        Some("deepseek-v4-flash".to_string()),
         Some("Blue".to_string()),
         Some(vec!["read_file".to_string()]),
         input_tx,
@@ -1596,7 +1663,7 @@ async fn test_running_count_ignores_finished_task_handles() {
         SubAgentType::Explore,
         "prompt".to_string(),
         make_assignment(),
-        "deepseek-v4-flash".to_string(),
+        Some("deepseek-v4-flash".to_string()),
         Some("Blue".to_string()),
         Some(vec!["read_file".to_string()]),
         input_tx,
@@ -1625,7 +1692,7 @@ fn test_assign_updates_running_agent_and_sends_message() {
         SubAgentType::General,
         "work".to_string(),
         make_assignment(),
-        "deepseek-v4-flash".to_string(),
+        Some("deepseek-v4-flash".to_string()),
         Some("Blue".to_string()),
         Some(vec!["read_file".to_string()]),
         input_tx,
@@ -1661,7 +1728,7 @@ fn test_assign_rejects_message_for_non_running_agent() {
         SubAgentType::Explore,
         "prompt".to_string(),
         make_assignment(),
-        "deepseek-v4-flash".to_string(),
+        Some("deepseek-v4-flash".to_string()),
         Some("Blue".to_string()),
         Some(vec!["read_file".to_string()]),
         input_tx,
@@ -1686,7 +1753,7 @@ fn test_assign_updates_non_running_metadata_without_message() {
         SubAgentType::Plan,
         "prompt".to_string(),
         make_assignment(),
-        "deepseek-v4-flash".to_string(),
+        Some("deepseek-v4-flash".to_string()),
         Some("Blue".to_string()),
         Some(vec!["read_file".to_string()]),
         input_tx,
@@ -1721,7 +1788,7 @@ fn test_persist_and_reload_marks_running_agent_as_interrupted() {
         SubAgentType::General,
         "work".to_string(),
         make_assignment(),
-        "deepseek-v4-flash".to_string(),
+        Some("deepseek-v4-flash".to_string()),
         Some("Blue".to_string()),
         Some(vec!["read_file".to_string()]),
         input_tx,
@@ -1751,40 +1818,6 @@ fn test_interrupted_status_name_and_summary() {
     ));
     assert_eq!(subagent_status_name(&snapshot.status), "interrupted");
     assert!(summarize_subagent_result(&snapshot).contains(SUBAGENT_RESTART_REASON));
-}
-
-// === Finding F4 / plan 04 §4.1 — shared-state回流 via Arc ===
-
-/// A child's mutation to a shared `Arc<Mutex<…>>` handle is atomically
-/// visible to the parent with no explicit回流 call. This is the回流
-/// equivalent of Claude Code's `contextModifier` for shared state — the
-/// `Shared*` handles (`SharedTodoList`, `SharedPlanState`, …) are cloned by
-/// `Arc::clone` at spawn, so parent and child mutate the same allocation.
-#[test]
-fn child_todo_mutation_is_visible_to_parent_via_shared_arc() {
-    use crate::tools::todo::{SharedTodoList, TodoList, TodoStatus};
-
-    // The parent holds the shared handle; the child clones the Arc.
-    let parent_todo: SharedTodoList = Arc::new(Mutex::new(TodoList::new()));
-    let child_todo = Arc::clone(&parent_todo);
-
-    // The child mutates the shared list — no return channel, no queue.
-    {
-        let mut child_list = child_todo.blocking_lock();
-        child_list.add(
-            "land the parser refactor".to_string(),
-            TodoStatus::InProgress,
-        );
-    }
-
-    // The parent observes the mutation immediately, through its own clone.
-    let snapshot = {
-        let parent_list = parent_todo.blocking_lock();
-        parent_list.snapshot()
-    };
-    assert_eq!(snapshot.items.len(), 1);
-    assert_eq!(snapshot.items[0].content, "land the parser refactor");
-    assert_eq!(snapshot.items[0].status, TodoStatus::InProgress);
 }
 
 // === v0.6.6 — sub-agent authority unification ===
@@ -2545,6 +2578,33 @@ async fn subagent_registry_blocks_approval_tools_without_parent_auto_approve() {
         err.to_string().contains("requires approval"),
         "unexpected error: {err}"
     );
+
+    // `workflow` sits on the same tier: its kernel runs model-authored
+    // Python unsandboxed. A child of a non-auto-approved parent is stopped
+    // at the gate, before any script runs.
+    let mut runtime = stub_runtime();
+    runtime.context.auto_approve = false;
+    let registry = SubAgentToolRegistry::new(
+        runtime,
+        SubAgentType::General,
+        Some(vec!["workflow".to_string()]),
+        Arc::new(Mutex::new(TodoList::new())),
+        Arc::new(Mutex::new(PlanState::default())),
+    );
+
+    let err = delegated_call(
+        registry,
+        "agent_test",
+        "workflow",
+        json!({"script": "finalize(1)"}),
+    )
+    .await
+    .expect_err("approval-gated child tool should be blocked");
+
+    assert!(
+        err.to_string().contains("requires approval"),
+        "unexpected error: {err}"
+    );
 }
 
 #[tokio::test]
@@ -2692,10 +2752,10 @@ async fn delegated_write_role_still_blocks_required_tools() {
     );
 }
 
+/// An auto-approved parent's approval gate is off for a `Suggest`-level
+/// tool: the write runs and lands.
 #[tokio::test]
-async fn auto_approved_parent_runs_required_tools_in_subagent() {
-    // Baseline: when the parent runtime IS auto-approved, every approval
-    // class is permitted (same as before the delegation hardening).
+async fn auto_approved_parent_runs_write_tools_in_subagent() {
     let tmp = tempdir().expect("tempdir");
     let mut runtime = stub_runtime();
     runtime.context = ToolContext::new(tmp.path().to_path_buf());
@@ -2708,9 +2768,6 @@ async fn auto_approved_parent_runs_required_tools_in_subagent() {
         Arc::new(Mutex::new(PlanState::default())),
     );
 
-    // Calling exec_shell with interactive=true is what we block via the
-    // separate terminal-takeover guard; pick the simpler write-file path
-    // to assert that approval gating is off when auto_approve is set.
     delegated_call(
         registry,
         "agent_test",
@@ -2719,6 +2776,41 @@ async fn auto_approved_parent_runs_required_tools_in_subagent() {
     )
     .await
     .expect("auto-approved parent should allow writes");
+}
+
+/// A `Required`-level tool (`exec_shell`) is refused in a sub-agent unless
+/// the parent is auto-approved. Here it really runs, through the delegated
+/// surface.
+#[tokio::test]
+async fn auto_approved_parent_runs_required_tools_in_subagent() {
+    let tmp = tempdir().expect("tempdir");
+    let mut runtime = stub_runtime();
+    runtime.context = ToolContext::new(tmp.path().to_path_buf());
+    runtime.context.auto_approve = true;
+    // With the exec policy on, the run resolves `CODESMITH_HOME` (the real
+    // `~/.codesmith` here) for `execpolicy.toml`; this is about the
+    // delegation gate, so the policy stays out of it.
+    runtime
+        .context
+        .features
+        .disable(codesmith_agent_runtime::features::Feature::ExecPolicy);
+    let registry = SubAgentToolRegistry::new(
+        runtime,
+        SubAgentType::General,
+        None,
+        Arc::new(Mutex::new(TodoList::new())),
+        Arc::new(Mutex::new(PlanState::default())),
+    );
+
+    let output = delegated_call(
+        registry,
+        "agent_test",
+        "exec_shell",
+        json!({"command": "echo from-the-sub-agent"}),
+    )
+    .await
+    .expect("an auto-approved parent lets a sub-agent run a Required-level tool");
+    assert!(output.contains("from-the-sub-agent"), "{output}");
 }
 
 #[test]
@@ -3057,7 +3149,7 @@ fn insert_prior_session_agent(
         SubAgentType::General,
         "old prompt".to_string(),
         make_assignment(),
-        "deepseek-v4-flash".to_string(),
+        Some("deepseek-v4-flash".to_string()),
         None,
         None,
         input_tx,
@@ -3217,6 +3309,101 @@ fn persist_round_trip_preserves_session_boot_id() {
         .find(|s| s.agent_id == "agent_persist")
         .unwrap();
     assert!(snap.from_prior_session);
+
+    // `agent_eval` / `agent_result` read through `get_result`, which used
+    // to return the bare snapshot: the same agent, reported as current.
+    let fetched = reader
+        .get_result("agent_persist")
+        .expect("the reload keeps the record");
+    assert!(fetched.from_prior_session);
+}
+
+/// `model` stays a string in the state file: an unknown one is written
+/// empty (not `null` — an older build still reads the file) and reads back
+/// unknown, the `"unknown"` placeholder an earlier build wrote for it reads
+/// back unknown too, and a known one survives the round trip.
+#[test]
+fn persisted_model_reads_back_as_known_or_unknown() {
+    let dir = tempdir().expect("tempdir");
+    let state_path = dir.path().join(SUBAGENT_STATE_FILE);
+    {
+        let mut writer =
+            SubAgentManager::new(dir.path().to_path_buf(), 2).with_state_path(state_path.clone());
+        let boot = writer.session_boot_id().to_string();
+        insert_prior_session_agent(&mut writer, "agent_known", SubAgentStatus::Completed, &boot);
+        let (input_tx, _input_rx) = mpsc::channel(CHILD_INPUT_CAPACITY);
+        writer.agents.insert(
+            "agent_unknown".to_string(),
+            SubAgent::new(
+                "agent_unknown".to_string(),
+                SubAgentType::General,
+                "old prompt".to_string(),
+                make_assignment(),
+                None,
+                None,
+                None,
+                input_tx,
+                boot,
+            ),
+        );
+        writer
+            .persist_state()
+            .expect("persist round-trip should write");
+    }
+    let on_disk: Value =
+        serde_json::from_str(&std::fs::read_to_string(&state_path).expect("state file"))
+            .expect("state json");
+    let model_of = |id: &str| {
+        on_disk["agents"]
+            .as_array()
+            .expect("agents array")
+            .iter()
+            .find(|agent| agent["id"] == id)
+            .expect("agent on disk")["model"]
+            .clone()
+    };
+    assert_eq!(model_of("agent_known"), json!("deepseek-v4-flash"));
+    assert_eq!(
+        model_of("agent_unknown"),
+        json!(""),
+        "unknown is written as an empty string, not null"
+    );
+
+    let mut reader =
+        SubAgentManager::new(dir.path().to_path_buf(), 2).with_state_path(state_path.clone());
+    reader.load_state().expect("reload should succeed");
+    assert_eq!(
+        reader.agents["agent_known"].model.as_deref(),
+        Some("deepseek-v4-flash")
+    );
+    assert_eq!(reader.agents["agent_unknown"].model, None);
+
+    // The placeholder an earlier build wrote back out after reading an
+    // empty model is unknown as well, not a model named "unknown".
+    std::fs::write(
+        &state_path,
+        json!({
+            "schema_version": SUBAGENT_STATE_SCHEMA_VERSION,
+            "agents": [{
+                "id": "agent_legacy",
+                "agent_type": "general",
+                "prompt": "p",
+                "assignment": { "objective": "p" },
+                "model": "unknown",
+                "status": "Completed",
+                "result": null,
+                "steps_taken": 0,
+                "duration_ms": 0,
+                "allowed_tools": [],
+                "updated_at_ms": 0
+            }]
+        })
+        .to_string(),
+    )
+    .expect("rewrite state file");
+    reader.load_state().expect("reload should succeed");
+    assert_eq!(reader.agents["agent_legacy"].model, None);
+    assert_eq!(reader.list()[0].model, None);
 }
 
 // === Issue #756: parent-completion wakeup ===
@@ -3332,7 +3519,7 @@ async fn run_subagent_task_emits_parent_completion_before_terminal_update() {
         SubAgentType::General,
         "noop".to_string(),
         make_assignment(),
-        "deepseek-v4-flash".to_string(),
+        Some("deepseek-v4-flash".to_string()),
         None,
         None,
         task_input_tx,
@@ -3892,9 +4079,9 @@ async fn session_before_fork_cancel_vetoes_agent_spawn() {
 
 #[tokio::test]
 async fn session_before_fork_continue_proceeds_past_the_seam() {
-    // Continue (the default): the spawn runs its normal course — on the
-    // stub client it may fail later, but never with the veto error, and
-    // the seam was observed.
+    // Continue (the default): the seam was observed and the spawn is
+    // accepted. `execute` returns once the child is spawned and does not
+    // run it, so a refusal here is a refused spawn, whatever its reason.
     let (runner, seen) = runner_with_fork_handler(false).await;
     let tmp = tempdir().expect("tempdir");
     let mut runtime = stub_runtime();
@@ -3905,16 +4092,12 @@ async fn session_before_fork_continue_proceeds_past_the_seam() {
     )));
     let tool = AgentSpawnTool::new(manager, runtime).with_extension_runner(runner);
 
-    let outcome = tool
-        .execute(
-            serde_json::json!({"prompt": "map the repo"}),
-            &ToolContext::new(tmp.path().to_path_buf()),
-        )
-        .await;
-    assert!(
-        !matches!(&outcome, Err(e) if e.to_string().contains("vetoed")),
-        "no veto on Continue: {outcome:?}"
-    );
+    tool.execute(
+        serde_json::json!({"prompt": "map the repo"}),
+        &ToolContext::new(tmp.path().to_path_buf()),
+    )
+    .await
+    .expect("Continue does not refuse the spawn");
     assert!(
         seen.lock()
             .unwrap()
@@ -3922,6 +4105,319 @@ async fn session_before_fork_continue_proceeds_past_the_seam() {
             .any(|k| k.contains("SessionBeforeFork")),
         "the fork seam fired: {:?}",
         seen.lock().unwrap()
+    );
+}
+
+/// `<trusted>/../../<dir>` passes the trust check as text — `Path::starts_with`
+/// compares components literally — while resolving anywhere on disk. The
+/// child's workspace root must never be that directory.
+#[tokio::test]
+async fn cwd_through_a_trusted_root_with_dotdot_is_refused() {
+    let tmp = tempdir().expect("tempdir");
+    let workspace = tmp.path().join("ws");
+    let trusted = tmp.path().join("trusted");
+    let secret = tmp.path().join("secret");
+    for dir in [&workspace, &trusted, &secret] {
+        std::fs::create_dir_all(dir).expect("mkdir");
+    }
+    let context =
+        ToolContext::new(workspace.clone()).with_trusted_external_paths(vec![trusted.clone()]);
+    let manager = Arc::new(tokio::sync::RwLock::new(SubAgentManager::new(
+        workspace.clone(),
+        4,
+    )));
+    let mut runtime = stub_runtime();
+    runtime.context = ToolContext::new(workspace.clone());
+    let escaping = format!("{}/../{}", trusted.display(), "secret");
+
+    let spawn = AgentSpawnTool::new(manager.clone(), runtime.clone());
+    let err = spawn
+        .execute(json!({"prompt": "x", "cwd": escaping}), &context)
+        .await
+        .expect_err("a cwd that climbs out of the trusted root is refused");
+    assert!(err.to_string().contains("cwd must be inside"), "{err}");
+
+    let run = SubagentRunTool::new(manager, runtime);
+    let err = run
+        .execute(json!({"prompt": "x", "cwd": escaping}), &context)
+        .await
+        .expect_err("the foreground run applies the same rule");
+    assert!(err.to_string().contains("cwd must be inside"), "{err}");
+
+    // The trusted root itself is still allowed.
+    let outcome = AgentSpawnTool::new(
+        Arc::new(tokio::sync::RwLock::new(SubAgentManager::new(workspace, 4))),
+        stub_runtime(),
+    )
+    .execute(
+        json!({"prompt": "x", "cwd": trusted.display().to_string()}),
+        &context,
+    )
+    .await;
+    assert!(
+        !outcome
+            .as_ref()
+            .err()
+            .is_some_and(|e| e.to_string().contains("cwd must be inside")),
+        "{outcome:?}"
+    );
+}
+
+/// `resident_file` is model-supplied and `agent_open` is auto-approved:
+/// an absolute path, or one that climbs out, must meet the same boundary
+/// as `read_file`. It used to read any path and splice it into the prompt.
+#[tokio::test]
+async fn resident_file_outside_the_workspace_is_refused() {
+    let tmp = tempdir().expect("tempdir");
+    let workspace = tmp.path().join("ws");
+    std::fs::create_dir_all(&workspace).expect("mkdir");
+    let outside = tmp.path().join("secret.txt");
+    std::fs::write(&outside, "token").expect("write secret");
+    let context = ToolContext::new(workspace.clone());
+    let mut runtime = stub_runtime();
+    runtime.context = ToolContext::new(workspace.clone());
+    let tool = AgentSpawnTool::new(
+        Arc::new(tokio::sync::RwLock::new(SubAgentManager::new(workspace, 4))),
+        runtime,
+    );
+    for path in [outside.display().to_string(), "../secret.txt".to_string()] {
+        let err = tool
+            .execute(json!({"prompt": "x", "resident_file": path}), &context)
+            .await
+            .expect_err("a resident file outside the workspace is refused");
+        assert!(matches!(err, ToolError::PathEscape { .. }), "{path}: {err}");
+    }
+}
+
+/// A background `agent_run` emits the fork veto once. `execute` and the
+/// `AgentSpawnTool` it delegates to both emitted it, so a handler that
+/// budgets forks saw two for one spawn.
+#[tokio::test]
+async fn session_before_fork_fires_once_for_a_background_run() {
+    let (runner, seen) = runner_with_fork_handler(false).await;
+    let (runtime, workspace) = mock_child_runtime("bg report text");
+    let tool = SubagentRunTool::new(runtime.manager.clone(), runtime).with_extension_runner(runner);
+    tool.execute(
+        json!({"prompt": "bg line", "run_in_background": true}),
+        &ToolContext::new(workspace.path().to_path_buf()),
+    )
+    .await
+    .expect("background spawn accepted");
+
+    let fired = seen
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|k| k.contains("SessionBeforeFork"))
+        .count();
+    assert_eq!(fired, 1, "{:?}", seen.lock().unwrap());
+}
+
+/// `tool_agent` builds its own `agent_open` with no runner attached, so
+/// the `SessionBeforeFork` veto never fired on that spawn path — a mod that
+/// forbids forks in a repository was not asked.
+#[tokio::test]
+async fn session_before_fork_cancel_vetoes_a_tool_agent_spawn() {
+    let (runner, _seen) = runner_with_fork_handler(true).await;
+    let tmp = tempdir().expect("tempdir");
+    let mut runtime = stub_runtime().with_extension_runner(Some(runner));
+    runtime.context = ToolContext::new(tmp.path().to_path_buf());
+    let manager = Arc::new(tokio::sync::RwLock::new(SubAgentManager::new(
+        tmp.path().to_path_buf(),
+        4,
+    )));
+    let err = ToolAgentTool::new(manager, runtime)
+        .execute(
+            json!({"prompt": "ocr the chart"}),
+            &ToolContext::new(tmp.path().to_path_buf()),
+        )
+        .await
+        .expect_err("Cancel must abort the spawn");
+    assert!(err.to_string().contains("vetoed"), "{err}");
+}
+
+/// A custom-agent definition names the assignment role. A background
+/// `agent_run` forwarded that name to the spawn tool, whose parser rejects
+/// any role that is not an alias — the foreground run of the same call
+/// worked.
+#[tokio::test]
+async fn background_run_of_a_custom_agent_definition_spawns() {
+    let (runtime, workspace) = mock_child_runtime("definition done");
+    let agents = workspace.path().join(".codesmith").join("agents");
+    std::fs::create_dir_all(&agents).expect("agents dir");
+    std::fs::write(
+        agents.join("plain.json"),
+        r#"{"name": "plain", "type": "general", "prompt": "just a prompt"}"#,
+    )
+    .expect("definition");
+
+    let manager = runtime.manager.clone();
+    let tool = SubagentRunTool::new(manager.clone(), runtime);
+    let result = tool
+        .execute(
+            json!({"prompt": "x", "type": "plain", "run_in_background": true}),
+            &ToolContext::new(workspace.path().to_path_buf()),
+        )
+        .await
+        .expect("a background run of a definition spawns");
+    let spawned: Value =
+        serde_json::from_str(&result.content).expect("background result is snapshot json");
+    let agent_id = spawned["agent_id"].as_str().expect("agent_id").to_string();
+    let terminal = wait_until_terminal(&manager, &agent_id).await;
+    assert_eq!(terminal.status, SubAgentStatus::Completed, "{terminal:?}");
+}
+
+/// A failed spawn must not leave a "pending" lease behind. The placeholder
+/// was written before the spawn and stayed until the process ended (a
+/// successful spawn's lease is released when its child ends), so every later
+/// spawn on that file reported a conflict.
+#[tokio::test]
+async fn a_failed_spawn_takes_no_resident_lease() {
+    let tmp = tempdir().expect("tempdir");
+    let workspace = tmp.path().join("ws");
+    std::fs::create_dir_all(&workspace).expect("mkdir");
+    std::fs::write(workspace.join("lease-leak-probe.txt"), "notes\n").expect("resident");
+    std::fs::write(workspace.join("lease-leak-second.txt"), "notes\n").expect("resident");
+    let (runtime, _dir) = mock_child_runtime("unused");
+    let manager = runtime.manager.clone();
+    let context = ToolContext::new(workspace.clone());
+    let tool = AgentSpawnTool::new(manager, runtime);
+
+    // The first spawn claims the session name…
+    tool.execute(
+        json!({"prompt": "x", "name": "lease-dup", "resident_file": "lease-leak-probe.txt"}),
+        &context,
+    )
+    .await
+    .expect("first spawn");
+    // …and the second fails on it, after its own resident file was read.
+    let err = tool
+        .execute(
+            json!({"prompt": "y", "name": "lease-dup", "resident_file": "lease-leak-second.txt"}),
+            &context,
+        )
+        .await
+        .expect_err("duplicate session name");
+    assert!(err.to_string().contains("already in use"), "{err}");
+
+    assert!(
+        super::resident_lease_owner("lease-leak-second.txt").is_none(),
+        "a failed spawn left a lease behind"
+    );
+    assert_ne!(
+        super::resident_lease_owner("lease-leak-probe.txt").as_deref(),
+        Some("pending"),
+        "a lease is held under an agent id, never as the placeholder"
+    );
+}
+
+/// A `review` or `tool_agent` child is shown no spawn tools, but the
+/// dispatcher wraps every registered tool: a call to `agent_open` it imitated
+/// from the parent's transcript used to run — the recursion the exclusion
+/// exists to prevent.
+#[test]
+fn an_excluded_tool_is_refused_at_dispatch_too() {
+    for agent_type in [SubAgentType::Review, SubAgentType::ToolAgent] {
+        let policy = DelegationPolicy {
+            agent_id: "agent-child".to_string(),
+            agent_type: agent_type.clone(),
+            allowed_tools: None,
+            auto_approve: true,
+            path_ask: None,
+            asks: Default::default(),
+            ticket: None,
+        };
+        assert!(
+            !policy.is_tool_allowed("agent_open"),
+            "{agent_type:?}: the catalog hides agent_open"
+        );
+    }
+    let general = DelegationPolicy {
+        agent_id: "agent-child".to_string(),
+        agent_type: SubAgentType::General,
+        allowed_tools: None,
+        auto_approve: true,
+        path_ask: None,
+        asks: Default::default(),
+        ticket: None,
+    };
+    assert!(general.is_tool_allowed("agent_open"));
+}
+
+/// `type: "../../notes/scratch"` used to probe
+/// `<workspace>/.codesmith/agents/../../notes/scratch.md` — a file outside
+/// every definition root, read into the child's prompt.
+#[test]
+fn a_type_with_a_separator_stays_inside_the_definition_roots() {
+    use std::path::Component;
+
+    let candidates = agent_definition_candidates(Path::new("/ws/agents-probe"), "../../etc/x");
+    assert!(!candidates.is_empty());
+    for candidate in &candidates {
+        assert!(
+            !candidate
+                .components()
+                .any(|part| part == Component::ParentDir),
+            "{candidate:?} escapes its root"
+        );
+        assert!(
+            candidate.to_string_lossy().ends_with("agents/etc-x.json")
+                || candidate.to_string_lossy().ends_with("agents/etc-x.md"),
+            "{candidate:?} is not the sanitized stem under a root"
+        );
+    }
+}
+
+/// Plan mode refused a `general` child's `write_file` with the `explore`
+/// text — and advised spawning "a write-capable type instead", which is what
+/// the caller had just done.
+#[test]
+fn a_read_only_session_names_the_real_cause_of_the_refusal() {
+    let refused = ["write_file".to_string()];
+    let message = read_only_refusal_message(&SubAgentType::General, &refused);
+    assert!(message.contains("read-only in this session"), "{message}");
+    assert!(message.contains("sub-agent type 'general'"), "{message}");
+    assert!(!message.contains("'explore'"), "{message}");
+    assert!(read_only_refusal_message(&SubAgentType::Explore, &refused).contains("'explore'"));
+}
+
+/// Plan mode refuses a `general` child's write tool. The message used to
+/// blame `'explore'` and advise spawning "a write-capable type instead" —
+/// what the caller had just done.
+#[tokio::test]
+async fn a_read_only_run_names_plan_mode_as_the_cause() {
+    let recorder = Arc::new(RecordingJournal(std::sync::Mutex::new(Vec::new())));
+    let mut runtime = stub_runtime().with_children_read_only(true);
+    runtime.parent_agent_id = Some("agent_parent".to_string());
+    runtime.child_journal_factory = Some(Arc::new(RecordingJournalFactory(recorder.clone())));
+    let (_tx, rx) = mpsc::channel(4);
+
+    let err = run_subagent(
+        &runtime,
+        "agent-child".to_string(),
+        SubAgentType::General,
+        ChildSessionMode::OneShot,
+        "task".to_string(),
+        make_assignment(),
+        Some(vec!["read_file".to_string(), "edit_file".to_string()]),
+        false,
+        None,
+        Instant::now(),
+        10,
+        rx,
+    )
+    .await
+    .expect_err("a write tool is refused in a read-only session");
+
+    let message = err.to_string();
+    assert!(message.contains("read-only in this session"), "{message}");
+    assert!(!message.contains("'explore'"), "{message}");
+    // The journal the spawn opened is closed with the same cause.
+    let events = recorder.0.lock().unwrap();
+    assert_eq!(
+        events.as_slice(),
+        ["started".to_string(), format!("failed:{message}")],
+        "a refused read-only spawn leaves a durable Started -> Failed pair"
     );
 }
 
@@ -4085,6 +4581,13 @@ impl MockExternalProvider {
         self.gate = Some(gate);
         self
     }
+
+    /// The same run, with the provider reporting `model` for the child
+    /// (`None`: it reports nothing).
+    fn reporting_model(mut self, model: Option<&str>) -> Self {
+        self.outcome.as_mut().expect("a completed provider").model = model.map(str::to_string);
+        self
+    }
 }
 
 #[async_trait]
@@ -4177,6 +4680,86 @@ async fn external_provider_result_lands_in_manager() {
     assert!(!request.auto_approve, "stub context is not auto-approved");
 }
 
+/// The provider is the only source of an external child's model. One that
+/// reports none leaves the record not knowing it — at spawn and after the
+/// run — where the parent runtime's model used to stand in.
+#[tokio::test]
+async fn external_child_without_a_reported_model_stays_unknown() {
+    let provider =
+        Arc::new(MockExternalProvider::completed("external says hi", 1).reporting_model(None));
+    let runtime = runtime_with_external_provider(provider);
+    assert_eq!(
+        runtime.model, "deepseek-v4-flash",
+        "the parent runtime's model — the one that must not stand in"
+    );
+    let manager_handle = runtime.manager.clone();
+
+    let spawned = {
+        let mut manager = manager_handle.write().await;
+        manager
+            .spawn_background_with_assignment(
+                manager_handle.clone(),
+                runtime,
+                SubAgentType::Explore,
+                "map the repo".to_string(),
+                SubAgentAssignment::new("map the repo".to_string(), Some("scout".to_string())),
+                None,
+            )
+            .expect("spawn should be accepted")
+    };
+    assert_eq!(
+        spawned.model, None,
+        "the spawn snapshot does not know an external child's model"
+    );
+
+    let settled = wait_until_terminal(&manager_handle, &spawned.agent_id).await;
+    assert_eq!(settled.status, SubAgentStatus::Completed);
+    assert_eq!(
+        settled.model, None,
+        "no report, no model — not the parent's: {settled:?}"
+    );
+    let listed = serde_json::to_value(&settled).expect("the snapshot serializes");
+    assert_eq!(listed["model"], Value::Null, "{listed}");
+}
+
+/// What the provider announces is what the record ends on: `vendor/default`
+/// is neither the parent runtime's model nor an answer the request carried,
+/// so the record can only have it from the run's report.
+#[tokio::test]
+async fn external_child_ends_on_the_model_its_provider_announces() {
+    let provider = Arc::new(
+        MockExternalProvider::completed("external says hi", 1)
+            .reporting_model(Some("vendor/default")),
+    );
+    let runtime = runtime_with_external_provider(provider);
+    let manager_handle = runtime.manager.clone();
+
+    let spawned = {
+        let mut manager = manager_handle.write().await;
+        manager
+            .spawn_background_with_assignment(
+                manager_handle.clone(),
+                runtime,
+                SubAgentType::Explore,
+                "map the repo".to_string(),
+                SubAgentAssignment::new("map the repo".to_string(), Some("scout".to_string())),
+                None,
+            )
+            .expect("spawn should be accepted")
+    };
+    assert_eq!(spawned.model, None, "not known until the run reports it");
+
+    let settled = wait_until_terminal(&manager_handle, &spawned.agent_id).await;
+    assert_eq!(settled.status, SubAgentStatus::Completed);
+    assert_eq!(settled.model.as_deref(), Some("vendor/default"));
+    let listed = manager_handle.read().await.list();
+    assert_eq!(
+        listed[0].model.as_deref(),
+        Some("vendor/default"),
+        "{listed:?}"
+    );
+}
+
 #[tokio::test]
 async fn external_provider_failure_marks_agent_failed() {
     let provider = Arc::new(MockExternalProvider::failing("child exploded"));
@@ -4210,7 +4793,10 @@ async fn external_provider_respects_capacity_limit() {
     let gate = Arc::new(tokio::sync::Notify::new());
     let provider = Arc::new(MockExternalProvider::completed("held", 0).gated(gate.clone()));
     let mut runtime = stub_runtime();
-    runtime.manager = new_shared_subagent_manager(std::env::temp_dir(), 1);
+    // Its own workspace: the shared manager persists `subagents.v1.json`
+    // under it, and the system temp dir is everyone's.
+    let tmp = tempdir().expect("tempdir");
+    runtime.manager = new_shared_subagent_manager(tmp.path().to_path_buf(), 1);
     let mut runtime = runtime.background_runtime();
     runtime.external_provider = Some(provider.clone());
     let manager_handle = runtime.manager.clone();
@@ -4471,6 +5057,11 @@ async fn child_run_streams_on_the_shared_loop() {
     assert_eq!(result.status, SubAgentStatus::Completed, "{result:?}");
     assert_eq!(result.result.as_deref(), Some("child final answer"));
     assert_eq!(result.steps_taken, 1);
+    assert_eq!(
+        result.model.as_deref(),
+        Some("child-routed-model"),
+        "the result names the model the request rode on"
+    );
     let requests = mock.captured_requests();
     assert_eq!(requests.len(), 1, "one model request");
     assert_eq!(
@@ -4670,6 +5261,12 @@ async fn background_child_keeps_the_completion_contract() {
     }
     .expect("spawn in-process child");
 
+    assert_eq!(
+        spawned.model.as_deref(),
+        Some("deepseek-v4-flash"),
+        "an in-process child is known to run on its runtime's model"
+    );
+
     let completion = tokio::time::timeout(Duration::from_secs(20), completion_rx.recv())
         .await
         .expect("the completion arrives")
@@ -4691,6 +5288,10 @@ async fn background_child_keeps_the_completion_contract() {
     assert_eq!(settled.status, SubAgentStatus::Completed);
     assert_eq!(settled.result.as_deref(), Some("notes say contract"));
     assert_eq!(settled.steps_taken, 2);
+    assert_eq!(
+        settled.model, spawned.model,
+        "the record keeps the model it was spawned with"
+    );
     let requests = mock.captured_requests();
     assert_eq!(requests.len(), 2);
     let fed_back = serde_json::to_string(&requests[1].messages).unwrap();
@@ -4885,6 +5486,10 @@ async fn coordinator_spawn_defaults_to_coordinator_worker() {
     let tmp = tempdir().expect("tempdir");
     let mut runtime = stub_runtime();
     runtime.context = ToolContext::new(tmp.path().to_path_buf());
+    // These spawns really start children: give them a client that never
+    // answers, or they run on `stub_runtime()`'s real provider client and
+    // open a model request to the network while the test polls them.
+    runtime.client = Arc::new(HangingClient);
     let manager = Arc::new(tokio::sync::RwLock::new(SubAgentManager::new(
         tmp.path().to_path_buf(),
         4,
@@ -4894,12 +5499,12 @@ async fn coordinator_spawn_defaults_to_coordinator_worker() {
     let coordinator_context = ToolContext::new(tmp.path().to_path_buf())
         .with_mode(crate::app_state::AppMode::Coordinator);
     let tool = AgentSpawnTool::new(manager.clone(), runtime.clone());
-    let _ = tool
-        .execute(
-            serde_json::json!({"prompt": "probe the repo"}),
-            &coordinator_context,
-        )
-        .await;
+    tool.execute(
+        serde_json::json!({"prompt": "probe the repo"}),
+        &coordinator_context,
+    )
+    .await
+    .expect("the coordinator spawn is accepted");
     let spawned = manager.read().await.list();
     assert!(
         spawned
@@ -4915,17 +5520,18 @@ async fn coordinator_spawn_defaults_to_coordinator_worker() {
     // Agent context, no explicit type → stays general.
     let mut runtime_agent = stub_runtime();
     runtime_agent.context = ToolContext::new(tmp.path().to_path_buf());
+    runtime_agent.client = Arc::new(HangingClient);
     let manager_agent = Arc::new(tokio::sync::RwLock::new(SubAgentManager::new(
         tmp.path().to_path_buf(),
         4,
     )));
     let tool = AgentSpawnTool::new(manager_agent.clone(), runtime_agent);
-    let _ = tool
-        .execute(
-            serde_json::json!({"prompt": "probe the repo"}),
-            &ToolContext::new(tmp.path().to_path_buf()),
-        )
-        .await;
+    tool.execute(
+        serde_json::json!({"prompt": "probe the repo"}),
+        &ToolContext::new(tmp.path().to_path_buf()),
+    )
+    .await
+    .expect("the agent-mode spawn is accepted");
     let spawned = manager_agent.read().await.list();
     assert!(
         spawned
@@ -4944,18 +5550,23 @@ async fn coordinator_spawn_defaults_to_coordinator_worker() {
     let mut runtime_worker = stub_runtime();
     runtime_worker.spawn_depth = 1;
     runtime_worker.context = ToolContext::new(tmp.path().to_path_buf());
+    runtime_worker.client = Arc::new(HangingClient);
     let manager_worker = Arc::new(tokio::sync::RwLock::new(SubAgentManager::new(
         tmp.path().to_path_buf(),
         4,
     )));
     let tool = AgentSpawnTool::new(manager_worker.clone(), runtime_worker);
-    let _ = tool
-        .execute(
-            serde_json::json!({"prompt": "probe from a worker"}),
-            &coordinator_context,
-        )
-        .await;
+    tool.execute(
+        serde_json::json!({"prompt": "probe from a worker"}),
+        &coordinator_context,
+    )
+    .await
+    .expect("the worker's spawn is accepted");
     let spawned = manager_worker.read().await.list();
+    assert!(
+        !spawned.is_empty(),
+        "the worker's spawn was accepted, so it is listed"
+    );
     assert!(
         spawned
             .iter()
@@ -5040,7 +5651,7 @@ fn live_agent_with_channel(
         SubAgentType::General,
         "objective".to_string(),
         make_assignment(),
-        "deepseek-v4-flash".to_string(),
+        Some("deepseek-v4-flash".to_string()),
         Some("Blue".to_string()),
         Some(vec!["read_file".to_string()]),
         input_tx,
@@ -5437,6 +6048,40 @@ fn parse_definition_document_supports_json_markdown_and_frontmatter() {
     );
     assert_eq!(def.model.as_deref(), Some("deepseek-v4-pro"));
 
+    // The `.claude/agents` shape: `description` is the listing's one
+    // line, the body is the prompt, and `tools:` is a string.
+    let claude_path = dir.path().join("reviewer.md");
+    std::fs::write(
+        &claude_path,
+        "---\nname: reviewer\ndescription: Reviews code for quality\ntools: Read, Grep\n---\nYou are a senior code reviewer.\n",
+    )
+    .expect("write claude-style def");
+    let def = parse_definition_document(&claude_path, "fallback").expect("frontmatter parses");
+    assert_eq!(def.name, "reviewer");
+    assert!(
+        def.prompt
+            .as_deref()
+            .is_some_and(|p| p.contains("senior code reviewer") && !p.contains("Reviews code")),
+        "the body is the prompt: {:?}",
+        def.prompt
+    );
+    assert_eq!(
+        def.allowed_tools,
+        Some(vec!["Read".to_string(), "Grep".to_string()])
+    );
+    // A YAML block list is not a tool list this format can read: loud, not
+    // a child with the full surface.
+    let block_path = dir.path().join("blocky.md");
+    std::fs::write(
+        &block_path,
+        "---\nname: blocky\ntools:\n  - Read\n  - Grep\n---\nDo things.\n",
+    )
+    .expect("write block-list def");
+    let err = parse_definition_document(&block_path, "fallback")
+        .expect_err("a block list names no tools")
+        .to_string();
+    assert!(err.contains("lists no usable tools"), "{err}");
+
     // Plain markdown: whole file is the prompt; the direct call keeps the
     // caller's fallback name, while the loader derives it from the stem.
     let plain_path = dir.path().join("plain.md");
@@ -5617,25 +6262,83 @@ fn resolve_agent_memory_for_spawn_creates_workspace_scoped_dir() {
     assert!(again.dir.is_dir());
 }
 
+/// The DeepSeek id normalizer only knows DeepSeek-served ids. It stays
+/// on the DeepSeek provider (aliases fold, foreign ids are refused);
+/// every other provider — and a host that stated none — takes the id as
+/// its endpoint names it, the way the main turn does.
 #[test]
-fn normalize_requested_subagent_model_rejects_non_deepseek_ids() {
+fn subagent_model_normalizes_on_deepseek_and_passes_through_elsewhere() {
+    use crate::config::ApiProvider;
+    let deepseek = Some(ApiProvider::Deepseek);
     assert_eq!(
-        normalize_requested_subagent_model("  deepseek-v4-pro ", "model").unwrap(),
+        normalize_requested_subagent_model("  deepseek-v4-pro ", "model", deepseek).unwrap(),
         "deepseek-v4-pro"
     );
     assert_eq!(
-        normalize_requested_subagent_model("deepseek-v4-flash", "model").unwrap(),
+        normalize_requested_subagent_model("deepseek-v4flash", "model", deepseek).unwrap(),
         "deepseek-v4-flash"
     );
-
-    let blank = normalize_requested_subagent_model("   ", "model").expect_err("blank");
-    assert!(blank.to_string().contains("cannot be blank"), "{blank}");
-
-    let foreign = normalize_requested_subagent_model("gpt-4o", "model").expect_err("foreign id");
+    let foreign =
+        normalize_requested_subagent_model("gpt-4o", "model", deepseek).expect_err("foreign id");
     assert!(
         foreign.to_string().contains("Invalid model"),
-        "non-DeepSeek ids are refused everywhere: {foreign}"
+        "the DeepSeek provider refuses what it does not serve: {foreign}"
     );
+
+    for provider in [
+        ApiProvider::Moonshot,
+        ApiProvider::Ollama,
+        ApiProvider::Openai,
+        ApiProvider::Anthropic,
+    ] {
+        assert_eq!(
+            normalize_requested_subagent_model(" kimi-k2.6 ", "model", Some(provider)).unwrap(),
+            "kimi-k2.6",
+            "{provider:?} takes the id verbatim"
+        );
+    }
+    assert_eq!(
+        normalize_requested_subagent_model("llama3.1", "model", None).unwrap(),
+        "llama3.1"
+    );
+
+    for provider in [deepseek, Some(ApiProvider::Moonshot), None] {
+        let blank =
+            normalize_requested_subagent_model("   ", "model", provider).expect_err("blank");
+        assert!(blank.to_string().contains("cannot be blank"), "{blank}");
+    }
+}
+
+/// Both call sites read the provider off the session runtime: the
+/// `model` input of an `agent_open` request, and `[subagents.<role>] model`.
+#[test]
+fn subagent_model_call_sites_follow_the_session_provider() {
+    use crate::config::ApiProvider;
+    let input = json!({ "prompt": "map the repo", "model": "kimi-k2.6" });
+    let request =
+        parse_spawn_request_with_workspace(&input, Path::new("."), Some(ApiProvider::Moonshot))
+            .expect("Moonshot takes the id its endpoint serves");
+    assert_eq!(request.model.as_deref(), Some("kimi-k2.6"));
+    let err =
+        parse_spawn_request_with_workspace(&input, Path::new("."), Some(ApiProvider::Deepseek))
+            .expect_err("DeepSeek refuses a foreign id");
+    assert!(err.to_string().contains("Invalid model"), "{err}");
+
+    let mut runtime = stub_runtime().with_api_provider(Some(ApiProvider::Moonshot));
+    runtime
+        .role_models
+        .insert("default".to_string(), "kimi-k2.6".to_string());
+    assert_eq!(
+        configured_model_for_role_or_type(&runtime, None, &SubAgentType::General).unwrap(),
+        Some("kimi-k2.6".to_string())
+    );
+    let mut runtime = stub_runtime().with_api_provider(Some(ApiProvider::Deepseek));
+    runtime
+        .role_models
+        .insert("default".to_string(), "kimi-k2.6".to_string());
+    let err = configured_model_for_role_or_type(&runtime, None, &SubAgentType::General)
+        .expect_err("DeepSeek refuses a foreign role model");
+    assert!(err.to_string().contains("subagents.default.model"), "{err}");
 }
 
 #[tokio::test]
@@ -5725,65 +6428,6 @@ fn inline_report_summary_names_the_recovery_pointer() {
     assert!(missing.contains("agent_eval id 'agent_test'"), "{missing}");
 }
 
-#[test]
-fn build_forked_messages_carves_placeholder_results_for_sibling_calls() {
-    let fork_context = SubAgentForkContext {
-        system: Some(SystemPrompt::Text("parent system".to_string())),
-        messages: vec![Message {
-            role: "user".to_string(),
-            content: vec![ContentBlock::Text {
-                text: "parent turn".to_string(),
-                cache_control: None,
-            }],
-        }],
-        structured_state_block: Some("MODE: AGENT".to_string()),
-        current_assistant_text: Some("running a tool".to_string()),
-        current_turn_tool_calls: Some(vec![ForkedToolCall {
-            id: "call_9".to_string(),
-            name: "read_file".to_string(),
-        }]),
-    };
-    let assignment = SubAgentAssignment::new("inspect parser".to_string(), Some("worker".into()));
-    let messages = build_forked_messages(
-        &fork_context,
-        "inspect parser",
-        &assignment,
-        &SubAgentType::General,
-        None,
-    );
-
-    assert_eq!(messages.len(), 5, "{messages:?}");
-    // 1. Parent prefix stays byte-identical and first.
-    assert_eq!(message_text(&messages[0]), "parent turn");
-    // 2. Preserved fork state, then the subagent context overlay.
-    assert_eq!(messages[1].role, "system");
-    assert!(message_text(&messages[1]).contains("<codesmith:fork_state>"));
-    assert!(message_text(&messages[1]).contains("MODE: AGENT"));
-    assert_eq!(messages[2].role, "system");
-    assert!(message_text(&messages[2]).contains("<codesmith:subagent_context>"));
-    // 3. The in-flight assistant turn is reconstructed with a placeholder
-    //    tool_result so the byte prefix survives to the fork point.
-    assert_eq!(messages[3].role, "assistant");
-    assert_eq!(message_text(&messages[3]), "running a tool");
-    match messages[3].content.get(1) {
-        Some(ContentBlock::ToolResult {
-            tool_use_id,
-            content,
-            ..
-        }) => {
-            assert_eq!(tool_use_id, "call_9");
-            assert_eq!(
-                content,
-                "[Result of read_file from parent context — available if needed]"
-            );
-        }
-        other => panic!("expected placeholder tool result, got {other:?}"),
-    }
-    // 4. The child directive lands last as a user message.
-    assert_eq!(messages[4].role, "user");
-    assert!(message_text(&messages[4]).contains("inspect parser"));
-}
-
 /// A journal that records the event labels it was handed.
 #[derive(Debug)]
 struct RecordingJournal(std::sync::Mutex<Vec<String>>);
@@ -5824,28 +6468,30 @@ async fn close_child_journal_with_failure_records_started_then_failed() {
     );
 }
 
-/// A factory whose journals are always opened — proves the spawn path wires
-/// the journal in before the tool surface is validated.
+/// A factory that hands every child the one journal it was built with, so a
+/// test holds the events a refused spawn writes.
 #[derive(Debug)]
-struct RecordingJournalFactory;
+struct RecordingJournalFactory(Arc<dyn ChildSessionJournal>);
 
 impl ChildSessionJournalFactory for RecordingJournalFactory {
     fn open(
         &self,
         _descriptor: ChildSessionDescriptor,
     ) -> Option<std::sync::Arc<dyn ChildSessionJournal>> {
-        Some(Arc::new(RecordingJournal(
-            std::sync::Mutex::new(Vec::new()),
-        )))
+        Some(self.0.clone())
     }
 }
 
 #[tokio::test]
 async fn run_subagent_refuses_unavailable_tools_and_closes_the_journal() {
     let workspace = tempdir().expect("tempdir");
+    let recorder = Arc::new(RecordingJournal(std::sync::Mutex::new(Vec::new())));
     let mut runtime = stub_runtime();
     runtime.context = ToolContext::new(workspace.path().to_path_buf());
-    runtime.child_journal_factory = Some(Arc::new(RecordingJournalFactory));
+    runtime.child_journal_factory = Some(Arc::new(RecordingJournalFactory(recorder.clone())));
+    // A child session is opened for a parent id: with none the factory is
+    // never asked and there is no journal to close.
+    runtime.parent_agent_id = Some("agent_parent".to_string());
     let (_input_tx, input_rx) = mpsc::channel(CHILD_INPUT_CAPACITY);
 
     // A requested tool the registry does not carry refuses the child before
@@ -5871,6 +6517,13 @@ async fn run_subagent_refuses_unavailable_tools_and_closes_the_journal() {
         err.to_string()
             .contains("Sub-agent requested unavailable tools: no_such_tool"),
         "{err}"
+    );
+    // The journal the spawn opened is closed with the same cause.
+    let events = recorder.0.lock().unwrap();
+    assert_eq!(
+        events.as_slice(),
+        ["started".to_string(), format!("failed:{err}")],
+        "a refused spawn leaves a durable Started -> Failed pair"
     );
 }
 
@@ -6079,7 +6732,7 @@ async fn resume_errors_refuses_under_capacity_and_restarts_to_completion() {
         SubAgentType::General,
         "original objective".to_string(),
         make_assignment(),
-        "deepseek-v4-flash".to_string(),
+        Some("deepseek-v4-flash".to_string()),
         None,
         Some(vec!["read_file".to_string()]),
         input_tx,

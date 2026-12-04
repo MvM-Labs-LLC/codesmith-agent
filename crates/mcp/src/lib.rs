@@ -213,6 +213,16 @@ impl McpManager {
         // `call_qualified_tool`'s fallback scan to whichever server the
         // HashMap yields first.
         let sanitized = sanitize_component(&config.name);
+        // A name with no ASCII letter or digit sanitizes to `_`: its
+        // tools qualify as `mcp_____<tool>`, whose empty server segment
+        // `tools/call` cannot route.
+        if !sanitized.bytes().any(|b| b.is_ascii_alphanumeric()) {
+            anyhow::bail!(
+                "MCP server name '{}' has no ASCII letter or digit; its tools would \
+                 qualify as mcp_____*, which tools/call cannot route; rename it",
+                config.name
+            );
+        }
         for existing in self.configs.keys() {
             if sanitize_component(existing) == sanitized {
                 anyhow::bail!(
@@ -703,6 +713,10 @@ fn build_stdio_state(initial_definitions: Vec<McpServerDefinition>) -> StdioMcpS
                 definition.filter.clone(),
                 default_stdio_client(&name),
             ) {
+                // The protocol is on stdout, so stderr is what reaches the
+                // user watching the terminal; the `tracing` event is the copy
+                // the CLI's file log (`~/.codesmith/logs/codesmith.log`) keeps.
+                eprintln!("warning: skipping MCP server {name}: {err:#}");
                 tracing::warn!("skipping MCP server {name}: {err:#}");
                 running.insert(name.clone(), false);
                 continue;
@@ -1559,6 +1573,37 @@ mod tests {
         assert!(err.to_string().contains("missing mcp__ prefix"));
     }
 
+    /// `搜索` sanitizes to `_`: every tool it listed was qualified as
+    /// `mcp_____health`, a name `tools/call` could not route.
+    #[test]
+    fn manager_register_server_rejects_a_name_without_ascii_alphanics() {
+        let mut manager = McpManager::default();
+        let err = manager
+            .register_server(
+                make_server_config("搜索"),
+                ToolFilter::default(),
+                Box::new(InMemoryMcpClient::default()),
+            )
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("no ASCII letter or digit"),
+            "{err:#}"
+        );
+        assert!(manager.configs.is_empty());
+
+        // An accepted name round-trips through its qualified form.
+        manager
+            .register_server(
+                make_server_config("docs"),
+                ToolFilter::default(),
+                Box::new(InMemoryMcpClient::default()),
+            )
+            .unwrap();
+        let (server, tool) =
+            parse_qualified_tool_name(&qualify_tool_name("docs", "health")).unwrap();
+        assert_eq!((server.as_str(), tool.as_str()), ("docs", "health"));
+    }
+
     #[test]
     fn parse_qualified_tool_name_rejects_empty_segments() {
         let err = parse_qualified_tool_name("mcp____tool").unwrap_err();
@@ -1720,7 +1765,10 @@ mod tests {
         let err = manager
             .call_qualified_tool("mcp__s1__nope", json!({}))
             .unwrap_err();
-        assert!(err.to_string().contains("not found"), "{err:#}");
+        // The direct path's own message: the fallback scan's bail
+        // ("qualified MCP tool 'mcp__s1__nope' not found") contains
+        // "not found" too, so a swallowed error used to pass as propagated.
+        assert_eq!(err.to_string(), "tool 'nope' not found", "{err:#}");
     }
 
     #[test]
@@ -1914,14 +1962,22 @@ mod tests {
 
     #[test]
     fn dispatch_tools_call_unqualified_uses_server_param() {
-        let mut state = stdio_state();
-        let (result, _) = dispatch(
-            &mut state,
-            "tools/call",
-            json!({"name": "health", "server": "srv"}),
-        )
-        .unwrap();
-        assert_eq!(result["result"]["status"], "ok");
+        // Two servers, and both answer `health` with `status: ok`: only the
+        // name the responder echoes tells a call routed by the param from
+        // one routed to whichever server is registered.
+        let mut state = build_stdio_state(vec![
+            server_definition("aaa", true),
+            server_definition("srv", true),
+        ]);
+        for server in ["aaa", "srv"] {
+            let (result, _) = dispatch(
+                &mut state,
+                "tools/call",
+                json!({"name": "health", "server": server}),
+            )
+            .unwrap();
+            assert_eq!(result["result"]["server_name"], server);
+        }
     }
 
     #[test]

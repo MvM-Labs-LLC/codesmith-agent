@@ -965,6 +965,9 @@ impl ConfigToml {
             "providers.volcengine.api_key" => self.providers.volcengine.api_key.clone(),
             "providers.volcengine.base_url" => self.providers.volcengine.base_url.clone(),
             "providers.volcengine.model" => self.providers.volcengine.model.clone(),
+            "providers.volcengine.http_headers" => {
+                serialize_http_headers(&self.providers.volcengine.http_headers)
+            }
             "providers.wanjie_ark.http_headers" => {
                 serialize_http_headers(&self.providers.wanjie_ark.http_headers)
             }
@@ -1107,10 +1110,25 @@ impl ConfigToml {
                     self.custom_provider = Some(trimmed.to_string());
                 }
             }
-            "api_key" => self.api_key = Some(value.to_string()),
-            "base_url" => self.base_url = Some(value.to_string()),
-            "http_headers" => self.http_headers = parse_http_headers(value)?,
-            "default_text_model" => self.default_text_model = Some(value.to_string()),
+            // The root DeepSeek keys are the legacy mirror of the
+            // `providers.deepseek.*` slot: a write to either lands in both,
+            // or the other slot keeps serving a key the user replaced.
+            "api_key" => {
+                self.api_key = Some(value.to_string());
+                self.providers.deepseek.api_key = self.api_key.clone();
+            }
+            "base_url" => {
+                self.base_url = Some(value.to_string());
+                self.providers.deepseek.base_url = self.base_url.clone();
+            }
+            "http_headers" => {
+                self.http_headers = parse_http_headers(value)?;
+                self.providers.deepseek.http_headers = self.http_headers.clone();
+            }
+            "default_text_model" => {
+                self.default_text_model = Some(value.to_string());
+                self.providers.deepseek.model = self.default_text_model.clone();
+            }
             "model" => self.model = Some(value.to_string()),
             "auth.mode" => self.auth_mode = Some(value.to_string()),
             "output_mode" => self.output_mode = Some(value.to_string()),
@@ -1180,6 +1198,9 @@ impl ConfigToml {
             }
             "providers.volcengine.model" => {
                 self.providers.volcengine.model = Some(value.to_string());
+            }
+            "providers.volcengine.http_headers" => {
+                self.providers.volcengine.http_headers = parse_http_headers(value)?;
             }
             "providers.wanjie_ark.http_headers" => {
                 self.providers.wanjie_ark.http_headers = parse_http_headers(value)?;
@@ -1371,10 +1392,15 @@ impl ConfigToml {
                     _ => unreachable!("split_custom_provider_key guards the field set"),
                 }
             }
-            _ => {
+            // The one extras key. Every other key addresses typed config:
+            // a blind write here used to report success and land as an
+            // inert extras entry — or, for a bare typed key such as
+            // `allow_shell`, as a string that made config.toml unloadable.
+            MCP_SERVER_DEFINITIONS_KEY => {
                 self.extras
                     .insert(key.to_string(), toml::Value::String(value.to_string()));
             }
+            _ => bail!("config key '{key}' cannot be set here; edit config.toml directly"),
         }
         Ok(())
     }
@@ -1383,10 +1409,22 @@ impl ConfigToml {
         match key {
             "provider" => self.provider = ProviderKind::Deepseek,
             "custom_provider" => self.custom_provider = None,
-            "api_key" => self.api_key = None,
-            "base_url" => self.base_url = None,
-            "http_headers" => self.http_headers.clear(),
-            "default_text_model" => self.default_text_model = None,
+            "api_key" => {
+                self.api_key = None;
+                self.providers.deepseek.api_key = None;
+            }
+            "base_url" => {
+                self.base_url = None;
+                self.providers.deepseek.base_url = None;
+            }
+            "http_headers" => {
+                self.http_headers.clear();
+                self.providers.deepseek.http_headers.clear();
+            }
+            "default_text_model" => {
+                self.default_text_model = None;
+                self.providers.deepseek.model = None;
+            }
             "model" => self.model = None,
             "auth.mode" => self.auth_mode = None,
             "output_mode" => self.output_mode = None,
@@ -1429,6 +1467,9 @@ impl ConfigToml {
             "providers.volcengine.api_key" => self.providers.volcengine.api_key = None,
             "providers.volcengine.base_url" => self.providers.volcengine.base_url = None,
             "providers.volcengine.model" => self.providers.volcengine.model = None,
+            "providers.volcengine.http_headers" => {
+                self.providers.volcengine.http_headers.clear();
+            }
             "providers.wanjie_ark.http_headers" => {
                 self.providers.wanjie_ark.http_headers.clear();
             }
@@ -1530,8 +1571,13 @@ impl ConfigToml {
                     }
                 }
             }
+            // A key that lives only in `extras` (hand-written, or the MCP
+            // blob) can go; one that addresses typed config with no arm
+            // must not report success while the real value stays.
             _ => {
-                self.extras.remove(key);
+                if self.extras.remove(key).is_none() {
+                    bail!("config key '{key}' cannot be unset here; edit config.toml directly");
+                }
             }
         }
         Ok(())
@@ -1798,12 +1844,19 @@ impl ConfigToml {
 
     /// Resolve runtime options without touching platform credential stores.
     ///
-    /// This method keeps library callers prompt-free: CLI flag → config file
-    /// → environment. Call `resolve_runtime_options_with_secrets` when a
-    /// user-facing dispatcher should recover credentials from the configured
-    /// secret store.
-    #[must_use]
-    pub fn resolve_runtime_options(&self, cli: &CliRuntimeOverrides) -> ResolvedRuntimeOptions {
+    /// This method keeps library callers prompt-free. Precedence for most
+    /// values is CLI flag → environment → config file → built-in default.
+    /// Two values are file-first instead: the API key (CLI → config file →
+    /// secret store → environment, see below) and the base URL (CLI flag →
+    /// config file → `<PROVIDER>_BASE_URL` → default; `CODESMITH_BASE_URL`,
+    /// the launcher's `--base-url` handoff, counts as the CLI flag). Call
+    /// `resolve_runtime_options_with_secrets` when a user-facing dispatcher
+    /// should recover credentials from the configured secret store. An
+    /// unreadable environment override is an error.
+    pub fn resolve_runtime_options(
+        &self,
+        cli: &CliRuntimeOverrides,
+    ) -> Result<ResolvedRuntimeOptions> {
         let no_keyring = Secrets::new(std::sync::Arc::new(
             codesmith_secrets::InMemoryKeyringStore::new(),
         ));
@@ -1813,13 +1866,22 @@ impl ConfigToml {
     /// Resolve runtime options using an explicit secrets façade.
     ///
     /// API-key precedence is **CLI flag → config-file → secret store → environment**.
-    #[must_use]
     pub fn resolve_runtime_options_with_secrets(
         &self,
         cli: &CliRuntimeOverrides,
         secrets: &Secrets,
+    ) -> Result<ResolvedRuntimeOptions> {
+        // An unreadable environment override is an error, never a silent
+        // fallback to config.toml.
+        Ok(self.resolve_with(cli, secrets, EnvRuntimeOverrides::load()?))
+    }
+
+    fn resolve_with(
+        &self,
+        cli: &CliRuntimeOverrides,
+        secrets: &Secrets,
+        env: EnvRuntimeOverrides,
     ) -> ResolvedRuntimeOptions {
-        let env = EnvRuntimeOverrides::load();
         let provider = cli.provider.or(env.provider).unwrap_or(self.provider);
 
         let provider_cfg = self.providers.for_provider(provider);
@@ -1838,12 +1900,22 @@ impl ConfigToml {
             .or_else(|| env.auth_mode.clone())
             .or_else(|| provider_cfg.auth_mode.clone())
             .or_else(|| self.auth_mode.clone());
+        // A provider's `*_BASE_URL` is a fallback after the config file, like
+        // the API key: both are read from the file, so a stale exported
+        // address cannot receive a key that was corrected there.
+        // `CODESMITH_BASE_URL` stays ahead of the file — it is the launcher's
+        // `--base-url` handoff, i.e. CLI level.
         let base_url = cli
             .base_url
             .clone()
-            .or_else(|| env.base_url_for(provider))
+            .or_else(|| {
+                (provider == ProviderKind::Deepseek)
+                    .then(|| env.deepseek_base_url.clone())
+                    .flatten()
+            })
             .or_else(|| provider_cfg.base_url.clone())
             .or(root_deepseek_base_url)
+            .or_else(|| env.base_url_for(provider))
             .unwrap_or_else(|| match provider {
                 ProviderKind::Deepseek => DEFAULT_DEEPSEEK_BASE_URL.to_string(),
                 ProviderKind::NvidiaNim => DEFAULT_NVIDIA_NIM_BASE_URL.to_string(),
@@ -2252,7 +2324,13 @@ fn provider_preserves_custom_base_url_model(provider: ProviderKind, base_url: &s
     base_url_is_custom_for_provider(provider, base_url)
 }
 
-fn should_skip_secret_store_for_provider(
+/// Whether the runtime reads `provider`'s key from config or the
+/// environment alone, never from the secret store: the local runtimes
+/// (SGLang, vLLM, Ollama) and any loopback base URL, unless `auth_mode`
+/// opts into API keys. Public so the auth commands can apply the same rule
+/// — a key moved into the store for one of these is a key the runtime
+/// cannot see.
+pub fn should_skip_secret_store_for_provider(
     provider: ProviderKind,
     base_url: &str,
     auth_mode: Option<&str>,
@@ -2418,31 +2496,12 @@ impl ConfigStore {
             })?;
         }
         let body = toml::to_string_pretty(&self.config).context("failed to serialize config")?;
-        #[cfg(unix)]
-        {
-            let mut file = fs::OpenOptions::new()
-                .write(true)
-                .create(true)
-                .truncate(true)
-                .mode(0o600)
-                .open(&self.path)
-                .with_context(|| format!("failed to write config at {}", self.path.display()))?;
-            file.write_all(body.as_bytes())
-                .with_context(|| format!("failed to write config at {}", self.path.display()))?;
-            file.set_permissions(fs::Permissions::from_mode(0o600))
-                .with_context(|| {
-                    format!(
-                        "failed to set config permissions at {}",
-                        self.path.display()
-                    )
-                })?;
-        }
-        #[cfg(not(unix))]
-        {
-            fs::write(&self.path, body)
-                .with_context(|| format!("failed to write config at {}", self.path.display()))?;
-        }
-        Ok(())
+        // Atomic — a fsynced sibling temp file renamed over the target —
+        // like every other config write. Truncating the live file in place
+        // used to leave it empty or torn on a crash. A symlinked config
+        // keeps being followed.
+        let target = fs::canonicalize(&self.path).unwrap_or_else(|_| self.path.clone());
+        write_config_file_private(&target, &body)
     }
 
     #[must_use]
@@ -2862,12 +2921,25 @@ pub fn codesmith_env(suffix: &str) -> Option<String> {
         .filter(|value| !value.trim().is_empty())
 }
 
+/// Read `CODESMITH_{suffix}` and parse it. A set but unreadable value is
+/// an error that names the variable — never a silent fallback to
+/// config.toml (`CODESMITH_PROVIDER=openai_compatible` used to send the
+/// session to the configured provider without a word).
+fn parsed_codesmith_env<T>(suffix: &str, parse: impl Fn(&str) -> Result<T>) -> Result<Option<T>> {
+    codesmith_env(suffix)
+        .map(|value| {
+            parse(value.trim())
+                .with_context(|| format!("CODESMITH_{suffix}='{value}' is not a valid value"))
+        })
+        .transpose()
+}
+
 impl EnvRuntimeOverrides {
-    fn load() -> Self {
-        Self {
-            provider: std::env::var("CODESMITH_PROVIDER")
-                .ok()
-                .and_then(|v| ProviderKind::parse(&v)),
+    fn load() -> Result<Self> {
+        let overrides = Self {
+            provider: parsed_codesmith_env("PROVIDER", |value| {
+                ProviderKind::parse(value).with_context(|| format!("unknown provider '{value}'"))
+            })?,
             model: std::env::var("CODESMITH_MODEL")
                 .ok()
                 .filter(|v| !v.trim().is_empty()),
@@ -2892,12 +2964,11 @@ impl EnvRuntimeOverrides {
             output_mode: codesmith_env("OUTPUT_MODE"),
             auth_mode: codesmith_env("AUTH_MODE"),
             log_level: codesmith_env("LOG_LEVEL"),
-            telemetry: codesmith_env("TELEMETRY").and_then(|v| parse_bool(&v).ok()),
+            telemetry: parsed_codesmith_env("TELEMETRY", parse_bool)?,
             approval_policy: codesmith_env("APPROVAL_POLICY"),
             sandbox_mode: codesmith_env("SANDBOX_MODE"),
-            yolo: codesmith_env("YOLO").and_then(|v| parse_bool(&v).ok()),
-            http_headers: codesmith_env("HTTP_HEADERS")
-                .and_then(|value| parse_http_headers(&value).ok())
+            yolo: parsed_codesmith_env("YOLO", parse_bool)?,
+            http_headers: parsed_codesmith_env("HTTP_HEADERS", parse_http_headers)?
                 .filter(|headers| !headers.is_empty()),
             deepseek_base_url: std::env::var("CODESMITH_BASE_URL")
                 .ok()
@@ -2958,7 +3029,8 @@ impl EnvRuntimeOverrides {
             anthropic_base_url: std::env::var("ANTHROPIC_BASE_URL")
                 .ok()
                 .filter(|v| !v.trim().is_empty()),
-        }
+        };
+        Ok(overrides)
     }
 
     fn base_url_for(&self, provider: ProviderKind) -> Option<String> {
@@ -3001,6 +3073,11 @@ impl EnvRuntimeOverrides {
         }
     }
 }
+
+/// The one config key that lives in `extras`: the CLI's MCP server
+/// definitions (a JSON string). Every other key `set_value` and
+/// `unset_value` accept addresses typed config.
+pub const MCP_SERVER_DEFINITIONS_KEY: &str = "mcp.server_definitions";
 
 #[cfg(test)]
 mod tests {
@@ -3239,6 +3316,7 @@ mod tests {
                 env::remove_var("WANJIE_ARK_BASE_URL");
                 env::remove_var("WANJIE_BASE_URL");
                 env::remove_var("WANJIE_MAAS_BASE_URL");
+                env::remove_var("VOLCENGINE_MODEL");
                 env::remove_var("WANJIE_ARK_MODEL");
                 env::remove_var("WANJIE_MODEL");
                 env::remove_var("WANJIE_MAAS_MODEL");
@@ -3385,7 +3463,9 @@ mod tests {
             ..ConfigToml::default()
         };
 
-        let resolved = config.resolve_runtime_options(&CliRuntimeOverrides::default());
+        let resolved = config
+            .resolve_runtime_options(&CliRuntimeOverrides::default())
+            .expect("runtime options");
 
         assert_eq!(resolved.provider, ProviderKind::Deepseek);
         assert_eq!(resolved.api_key.as_deref(), Some("root-key"));
@@ -3399,7 +3479,9 @@ mod tests {
         let _env = EnvGuard::without_runtime_overrides();
         let config = ConfigToml::default();
 
-        let resolved = config.resolve_runtime_options(&CliRuntimeOverrides::default());
+        let resolved = config
+            .resolve_runtime_options(&CliRuntimeOverrides::default())
+            .expect("runtime options");
 
         assert_eq!(resolved.provider, ProviderKind::Deepseek);
         assert_eq!(resolved.base_url, DEFAULT_DEEPSEEK_BASE_URL);
@@ -3420,7 +3502,9 @@ mod tests {
         config.providers.deepseek.base_url = Some("https://gateway.example/v1".to_string());
         config.providers.deepseek.model = Some("deepseek-v4-flash".to_string());
 
-        let resolved = config.resolve_runtime_options(&CliRuntimeOverrides::default());
+        let resolved = config
+            .resolve_runtime_options(&CliRuntimeOverrides::default())
+            .expect("runtime options");
 
         assert_eq!(resolved.api_key.as_deref(), Some("provider-key"));
         assert_eq!(resolved.base_url, "https://gateway.example/v1");
@@ -3454,7 +3538,9 @@ mod tests {
             .http_headers
             .insert("X-Shared".to_string(), "provider".to_string());
 
-        let resolved = config.resolve_runtime_options(&CliRuntimeOverrides::default());
+        let resolved = config
+            .resolve_runtime_options(&CliRuntimeOverrides::default())
+            .expect("runtime options");
 
         assert_eq!(resolved.api_key.as_deref(), Some("provider-key"));
         assert_eq!(resolved.base_url, "https://gateway.example/v1");
@@ -3485,7 +3571,9 @@ mod tests {
             env::set_var("CODESMITH_HTTP_HEADERS", "X-Model-Provider-Id=from-env");
         }
 
-        let resolved = config.resolve_runtime_options(&CliRuntimeOverrides::default());
+        let resolved = config
+            .resolve_runtime_options(&CliRuntimeOverrides::default())
+            .expect("runtime options");
 
         assert_eq!(
             resolved
@@ -3505,7 +3593,9 @@ mod tests {
             ..ConfigToml::default()
         };
 
-        let resolved = config.resolve_runtime_options(&CliRuntimeOverrides::default());
+        let resolved = config
+            .resolve_runtime_options(&CliRuntimeOverrides::default())
+            .expect("runtime options");
 
         assert_eq!(resolved.provider, ProviderKind::NvidiaNim);
         assert_eq!(resolved.base_url, DEFAULT_NVIDIA_NIM_BASE_URL);
@@ -3524,7 +3614,9 @@ mod tests {
         config.providers.nvidia_nim.base_url = Some("https://nim.example/v1".to_string());
         config.providers.nvidia_nim.model = Some("deepseek-ai/deepseek-v4-pro".to_string());
 
-        let resolved = config.resolve_runtime_options(&CliRuntimeOverrides::default());
+        let resolved = config
+            .resolve_runtime_options(&CliRuntimeOverrides::default())
+            .expect("runtime options");
 
         assert_eq!(resolved.provider, ProviderKind::NvidiaNim);
         assert_eq!(resolved.api_key.as_deref(), Some("nim-key"));
@@ -3542,7 +3634,9 @@ mod tests {
             ..CliRuntimeOverrides::default()
         };
 
-        let resolved = ConfigToml::default().resolve_runtime_options(&cli);
+        let resolved = ConfigToml::default()
+            .resolve_runtime_options(&cli)
+            .expect("runtime options");
 
         assert_eq!(resolved.provider, ProviderKind::NvidiaNim);
         assert_eq!(resolved.model, DEFAULT_NVIDIA_NIM_FLASH_MODEL);
@@ -3560,7 +3654,9 @@ mod tests {
         }
 
         let config = ConfigToml::default();
-        let resolved = config.resolve_runtime_options(&CliRuntimeOverrides::default());
+        let resolved = config
+            .resolve_runtime_options(&CliRuntimeOverrides::default())
+            .expect("runtime options");
 
         assert_eq!(resolved.provider, ProviderKind::NvidiaNim);
         assert_eq!(resolved.api_key.as_deref(), Some("nim-env-key"));
@@ -3580,25 +3676,57 @@ mod tests {
         }
 
         let config = ConfigToml::default();
-        let resolved = config.resolve_runtime_options(&CliRuntimeOverrides::default());
+        let resolved = config
+            .resolve_runtime_options(&CliRuntimeOverrides::default())
+            .expect("runtime options");
 
         assert_eq!(resolved.provider, ProviderKind::NvidiaNim);
         assert_eq!(resolved.base_url, "https://short-nim.example/v1");
     }
 
+    /// A set but unreadable override used to read as "unset": the session
+    /// silently ran on whatever config.toml said.
     #[test]
-    fn codesmith_env_knobs_override_deepseek_aliases() {
+    fn an_unreadable_env_override_is_an_error_not_a_fallback() {
         let _lock = env_lock();
         let _env = EnvGuard::without_runtime_overrides();
         // Safety: test-only environment mutation guarded by a module mutex.
         unsafe {
-            env::set_var("CODESMITH_YOLO", "false");
+            env::set_var("CODESMITH_PROVIDER", "not-a-provider");
+            let err = EnvRuntimeOverrides::load().expect_err("an unknown provider must fail loud");
+            assert!(format!("{err:#}").contains("CODESMITH_PROVIDER"), "{err:#}");
+
+            env::remove_var("CODESMITH_PROVIDER");
+            env::set_var("CODESMITH_TELEMETRY", "maybe");
+            let err =
+                EnvRuntimeOverrides::load().expect_err("an unreadable boolean must fail loud");
+            assert!(
+                format!("{err:#}").contains("CODESMITH_TELEMETRY"),
+                "{err:#}"
+            );
+
+            env::remove_var("CODESMITH_TELEMETRY");
+            env::set_var("CODESMITH_HTTP_HEADERS", "Authorization: Bearer x");
+            let err =
+                EnvRuntimeOverrides::load().expect_err("a malformed header list must fail loud");
+            assert!(
+                format!("{err:#}").contains("CODESMITH_HTTP_HEADERS"),
+                "{err:#}"
+            );
+        }
+    }
+
+    #[test]
+    fn codesmith_env_knobs_are_read() {
+        let _lock = env_lock();
+        let _env = EnvGuard::without_runtime_overrides();
+        // Safety: test-only environment mutation guarded by a module mutex.
+        unsafe {
             env::set_var("CODESMITH_YOLO", "true");
-            env::set_var("CODESMITH_APPROVAL_POLICY", "never");
             env::set_var("CODESMITH_APPROVAL_POLICY", "on-request");
         }
 
-        let overrides = EnvRuntimeOverrides::load();
+        let overrides = EnvRuntimeOverrides::load().expect("env overrides");
 
         assert_eq!(overrides.yolo, Some(true));
         assert_eq!(overrides.approval_policy.as_deref(), Some("on-request"));
@@ -3614,7 +3742,7 @@ mod tests {
             env::set_var("CODESMITH_SANDBOX_MODE", "   ");
         }
 
-        let overrides = EnvRuntimeOverrides::load();
+        let overrides = EnvRuntimeOverrides::load().expect("env overrides");
 
         assert_eq!(overrides.yolo, Some(true));
         assert_eq!(overrides.sandbox_mode, None);
@@ -3631,7 +3759,9 @@ mod tests {
         }
 
         let config = ConfigToml::default();
-        let resolved = config.resolve_runtime_options(&CliRuntimeOverrides::default());
+        let resolved = config
+            .resolve_runtime_options(&CliRuntimeOverrides::default())
+            .expect("runtime options");
 
         assert_eq!(resolved.provider, ProviderKind::NvidiaNim);
         // DEEPSEEK_API_KEY is deliberately not a nvidia-nim candidate
@@ -3648,30 +3778,42 @@ mod tests {
         // `/./` component, and mkdir("…/.codesmith/.") fails with ENOENT
         // there while the parent chain is still being created — every
         // state store broke on a first-run home with no ~/.codesmith yet.
-        use tempfile::TempDir;
+        // Steered through `CODESMITH_HOME`, which every platform honours:
+        // `$HOME` reaches `dirs::home_dir()` on Unix only, so a
+        // HOME-redirected run created the real profile's `.codesmith` on
+        // Windows and then failed.
         let _lock = env_lock();
-        let dir = TempDir::new().unwrap();
-        let home_prev = env::var_os("HOME");
-        let codesmith_home_prev = env::var_os("CODESMITH_HOME");
-        // Safety: test-only environment mutation guarded by a module mutex.
-        unsafe {
-            env::set_var("HOME", dir.path());
-            env::remove_var("CODESMITH_HOME");
-        }
+        let dir = tempfile::TempDir::new().unwrap();
+        // Not yet existing: the fresh-home shape, root included.
+        let fresh = dir.path().join(CODESMITH_APP_DIR);
+        let _scoped = ScopedEnvVars::set(&[(
+            "CODESMITH_HOME",
+            fresh.to_str().expect("temp path is UTF-8"),
+        )]);
+
         let state = ensure_state_dir(".").expect("root creatable on a fresh home");
-        assert!(state.starts_with(dir.path()));
-        assert!(dir.path().join(".codesmith").is_dir());
-        // Safety: restore under the same lock.
-        unsafe {
-            match home_prev {
-                Some(prev) => env::set_var("HOME", prev),
-                None => env::remove_var("HOME"),
-            }
-            match codesmith_home_prev {
-                Some(prev) => env::set_var("CODESMITH_HOME", prev),
-                None => env::remove_var("CODESMITH_HOME"),
-            }
-        }
+        assert_eq!(state, fresh);
+        assert!(state.is_dir());
+    }
+
+    /// The `$HOME/.codesmith` fallback arm. Unix-only by nature: Windows
+    /// resolves the profile folder through the OS, not the environment.
+    #[cfg(unix)]
+    #[test]
+    fn codesmith_home_falls_back_to_home_env() {
+        let _lock = env_lock();
+        let dir = tempfile::TempDir::new().unwrap();
+        let _scoped = ScopedEnvVars::set(&[
+            ("HOME", dir.path().to_str().expect("temp path is UTF-8")),
+            // Blank reads as unset.
+            ("CODESMITH_HOME", ""),
+        ]);
+
+        let fresh = dir.path().join(CODESMITH_APP_DIR);
+        assert_eq!(codesmith_home().unwrap(), fresh);
+        let state = ensure_state_dir(".").expect("root creatable on a fresh home");
+        assert_eq!(state, fresh);
+        assert!(state.is_dir());
     }
 
     #[test]
@@ -3838,7 +3980,9 @@ unix_socket_path = "/tmp/cw-hooks.sock"
         // Safety: test-only env mutation guarded by env_lock().
         unsafe { env::set_var("CODESMITH_PROVIDER", "moonshot") };
 
-        let resolved = config.resolve_runtime_options(&CliRuntimeOverrides::default());
+        let resolved = config
+            .resolve_runtime_options(&CliRuntimeOverrides::default())
+            .expect("runtime options");
 
         assert_eq!(resolved.provider, ProviderKind::Moonshot);
         assert_eq!(resolved.base_url, DEFAULT_KIMI_CODE_BASE_URL);
@@ -4037,6 +4181,189 @@ unix_socket_path = "/tmp/cw-hooks.sock"
         let _ = fs::remove_dir_all(dir);
     }
 
+    /// `config set <key>` used to answer `set <key>` for any key without
+    /// an arm and park the value in `extras`, where no typed field reads
+    /// it — or, for a bare typed key, as a string the CLI cannot load.
+    #[test]
+    fn setting_a_key_without_an_arm_fails_loud() {
+        let mut config = ConfigToml::default();
+        for key in [
+            "network.default",
+            "sandbox.enabled",
+            "allow_shell",
+            "max_subagents",
+        ] {
+            let err = config
+                .set_value(key, "true")
+                .expect_err("an unarmed key must not report success");
+            assert!(
+                err.to_string().contains("cannot be set here"),
+                "{key}: {err}"
+            );
+        }
+        assert!(config.extras.is_empty());
+
+        // The MCP definitions blob keeps its extras slot.
+        config
+            .set_value(MCP_SERVER_DEFINITIONS_KEY, "[]")
+            .expect("the MCP blob is the one extras key");
+        assert_eq!(
+            config.get_value(MCP_SERVER_DEFINITIONS_KEY).as_deref(),
+            Some("[]")
+        );
+        config
+            .unset_value(MCP_SERVER_DEFINITIONS_KEY)
+            .expect("and it can be removed again");
+
+        // Unsetting an unarmed key that holds nothing is loud too.
+        let err = config
+            .unset_value("sandbox.enabled")
+            .expect_err("nothing to unset");
+        assert!(err.to_string().contains("cannot be unset here"), "{err}");
+    }
+
+    #[test]
+    fn volcengine_http_headers_round_trip() {
+        let mut config = ConfigToml::default();
+        config
+            .set_value("providers.volcengine.http_headers", "X-A=1")
+            .expect("set");
+        assert_eq!(
+            config
+                .get_value("providers.volcengine.http_headers")
+                .as_deref(),
+            Some("X-A=1")
+        );
+        config
+            .unset_value("providers.volcengine.http_headers")
+            .expect("unset");
+        assert_eq!(config.get_value("providers.volcengine.http_headers"), None);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn save_replaces_the_file_instead_of_truncating_it() {
+        use std::os::unix::fs::MetadataExt;
+        use std::time::{SystemTime, UNIX_EPOCH};
+
+        let unique = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .expect("clock")
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!(
+            "codesmith-config-atomic-{}-{unique}",
+            std::process::id()
+        ));
+        fs::create_dir_all(&dir).expect("mkdir");
+        let path = dir.join(CONFIG_FILE_NAME);
+        fs::write(&path, "api_key = \"old\"\n").expect("seed config");
+        let before = fs::metadata(&path).expect("seed metadata");
+
+        let store = ConfigStore {
+            path: path.clone(),
+            config: ConfigToml {
+                api_key: Some("new-secret".to_string()),
+                ..ConfigToml::default()
+            },
+        };
+        store.save().expect("save");
+
+        // Rename-based: a different inode, the new contents, owner-only.
+        let after = fs::metadata(&path).expect("metadata");
+        assert_ne!(
+            (before.dev(), before.ino()),
+            (after.dev(), after.ino()),
+            "save truncated the live file in place"
+        );
+        assert!(
+            fs::read_to_string(&path)
+                .expect("read back")
+                .contains("new-secret")
+        );
+        assert_eq!(after.permissions().mode() & 0o777, 0o600);
+
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn save_follows_a_symlinked_config() {
+        use std::time::{SystemTime, UNIX_EPOCH};
+
+        let unique = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .expect("clock")
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!(
+            "codesmith-config-symlink-{}-{unique}",
+            std::process::id()
+        ));
+        fs::create_dir_all(&dir).expect("mkdir");
+        let real = dir.join("dotfiles-config.toml");
+        let link = dir.join(CONFIG_FILE_NAME);
+        fs::write(&real, "api_key = \"old\"\n").expect("seed config");
+        std::os::unix::fs::symlink(&real, &link).expect("symlink");
+
+        let store = ConfigStore {
+            path: link.clone(),
+            config: ConfigToml {
+                api_key: Some("new-secret".to_string()),
+                ..ConfigToml::default()
+            },
+        };
+        store.save().expect("save");
+
+        assert!(
+            fs::symlink_metadata(&link)
+                .expect("link metadata")
+                .file_type()
+                .is_symlink(),
+            "the link itself must survive"
+        );
+        assert_eq!(fs::read_link(&link).expect("target"), real);
+        assert!(
+            fs::read_to_string(&real)
+                .expect("read back")
+                .contains("new-secret")
+        );
+
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    /// `config unset api_key` used to clear the root field only: the key
+    /// stayed under `providers.deepseek.api_key`, on disk and in use.
+    #[test]
+    fn root_deepseek_keys_write_both_slots_on_set_and_unset() {
+        let mut config = ConfigToml::default();
+        config
+            .set_value("providers.deepseek.api_key", "old-key")
+            .expect("set the provider slot");
+        config
+            .set_value("api_key", "new-key")
+            .expect("set the root");
+        assert_eq!(
+            config.providers.deepseek.api_key.as_deref(),
+            Some("new-key")
+        );
+
+        config.unset_value("api_key").expect("unset the root");
+        assert!(config.api_key.is_none());
+        assert!(
+            config.providers.deepseek.api_key.is_none(),
+            "the removed credential does not survive in the provider slot"
+        );
+
+        config
+            .set_value("base_url", "https://x.example")
+            .expect("set");
+        assert_eq!(
+            config.providers.deepseek.base_url.as_deref(),
+            Some("https://x.example")
+        );
+        config.unset_value("base_url").expect("unset");
+        assert!(config.providers.deepseek.base_url.is_none());
+    }
+
     #[test]
     fn provider_kind_parses_openrouter_and_novita_aliases() {
         assert_eq!(
@@ -4125,7 +4452,9 @@ unix_socket_path = "/tmp/cw-hooks.sock"
             ..ConfigToml::default()
         };
 
-        let resolved = config.resolve_runtime_options(&CliRuntimeOverrides::default());
+        let resolved = config
+            .resolve_runtime_options(&CliRuntimeOverrides::default())
+            .expect("runtime options");
 
         assert_eq!(resolved.provider, ProviderKind::Openrouter);
         assert_eq!(resolved.base_url, DEFAULT_OPENROUTER_BASE_URL);
@@ -4141,7 +4470,9 @@ unix_socket_path = "/tmp/cw-hooks.sock"
             ..ConfigToml::default()
         };
 
-        let resolved = config.resolve_runtime_options(&CliRuntimeOverrides::default());
+        let resolved = config
+            .resolve_runtime_options(&CliRuntimeOverrides::default())
+            .expect("runtime options");
 
         assert_eq!(resolved.provider, ProviderKind::XiaomiMimo);
         assert_eq!(resolved.base_url, DEFAULT_XIAOMI_MIMO_BASE_URL);
@@ -4157,7 +4488,9 @@ unix_socket_path = "/tmp/cw-hooks.sock"
             ..ConfigToml::default()
         };
 
-        let resolved = config.resolve_runtime_options(&CliRuntimeOverrides::default());
+        let resolved = config
+            .resolve_runtime_options(&CliRuntimeOverrides::default())
+            .expect("runtime options");
 
         assert_eq!(resolved.provider, ProviderKind::Novita);
         assert_eq!(resolved.base_url, DEFAULT_NOVITA_BASE_URL);
@@ -4173,7 +4506,9 @@ unix_socket_path = "/tmp/cw-hooks.sock"
             ..ConfigToml::default()
         };
 
-        let resolved = config.resolve_runtime_options(&CliRuntimeOverrides::default());
+        let resolved = config
+            .resolve_runtime_options(&CliRuntimeOverrides::default())
+            .expect("runtime options");
 
         assert_eq!(resolved.provider, ProviderKind::Fireworks);
         assert_eq!(resolved.base_url, DEFAULT_FIREWORKS_BASE_URL);
@@ -4189,7 +4524,9 @@ unix_socket_path = "/tmp/cw-hooks.sock"
             ..ConfigToml::default()
         };
 
-        let resolved = config.resolve_runtime_options(&CliRuntimeOverrides::default());
+        let resolved = config
+            .resolve_runtime_options(&CliRuntimeOverrides::default())
+            .expect("runtime options");
 
         assert_eq!(resolved.provider, ProviderKind::Siliconflow);
         assert_eq!(resolved.base_url, DEFAULT_SILICONFLOW_BASE_URL);
@@ -4205,7 +4542,9 @@ unix_socket_path = "/tmp/cw-hooks.sock"
             ..ConfigToml::default()
         };
 
-        let resolved = config.resolve_runtime_options(&CliRuntimeOverrides::default());
+        let resolved = config
+            .resolve_runtime_options(&CliRuntimeOverrides::default())
+            .expect("runtime options");
 
         assert_eq!(resolved.provider, ProviderKind::Moonshot);
         assert_eq!(resolved.base_url, DEFAULT_MOONSHOT_BASE_URL);
@@ -4222,7 +4561,9 @@ unix_socket_path = "/tmp/cw-hooks.sock"
         };
         config.providers.moonshot.auth_mode = Some("kimi_oauth".to_string());
 
-        let resolved = config.resolve_runtime_options(&CliRuntimeOverrides::default());
+        let resolved = config
+            .resolve_runtime_options(&CliRuntimeOverrides::default())
+            .expect("runtime options");
 
         assert_eq!(resolved.provider, ProviderKind::Moonshot);
         assert_eq!(resolved.auth_mode.as_deref(), Some("kimi_oauth"));
@@ -4243,7 +4584,9 @@ unix_socket_path = "/tmp/cw-hooks.sock"
         config.providers.moonshot.api_key = Some("kimi-code-key".to_string());
         config.providers.moonshot.base_url = Some(DEFAULT_KIMI_CODE_BASE_URL.to_string());
 
-        let resolved = config.resolve_runtime_options(&CliRuntimeOverrides::default());
+        let resolved = config
+            .resolve_runtime_options(&CliRuntimeOverrides::default())
+            .expect("runtime options");
 
         assert_eq!(resolved.provider, ProviderKind::Moonshot);
         assert_eq!(resolved.auth_mode, None);
@@ -4274,7 +4617,9 @@ unix_socket_path = "/tmp/cw-hooks.sock"
         config.providers.moonshot.api_key = Some("kimi-code-key".to_string());
         config.providers.moonshot.base_url = Some(DEFAULT_KIMI_CODE_BASE_URL.to_string());
 
-        let resolved = config.resolve_runtime_options(&CliRuntimeOverrides::default());
+        let resolved = config
+            .resolve_runtime_options(&CliRuntimeOverrides::default())
+            .expect("runtime options");
 
         assert_eq!(resolved.provider, ProviderKind::Moonshot);
         assert_eq!(resolved.base_url, DEFAULT_KIMI_CODE_BASE_URL);
@@ -4296,7 +4641,9 @@ unix_socket_path = "/tmp/cw-hooks.sock"
         }
         let config = ConfigToml::default();
 
-        let resolved = config.resolve_runtime_options(&CliRuntimeOverrides::default());
+        let resolved = config
+            .resolve_runtime_options(&CliRuntimeOverrides::default())
+            .expect("runtime options");
 
         assert_eq!(resolved.provider, ProviderKind::Moonshot);
         assert_eq!(resolved.model, "custom-kimi-test-model");
@@ -4313,7 +4660,9 @@ unix_socket_path = "/tmp/cw-hooks.sock"
         }
         let config = ConfigToml::default();
 
-        let resolved = config.resolve_runtime_options(&CliRuntimeOverrides::default());
+        let resolved = config
+            .resolve_runtime_options(&CliRuntimeOverrides::default())
+            .expect("runtime options");
 
         assert_eq!(resolved.provider, ProviderKind::Moonshot);
         assert_eq!(resolved.model, DEFAULT_MOONSHOT_MODEL);
@@ -4328,7 +4677,9 @@ unix_socket_path = "/tmp/cw-hooks.sock"
             ..ConfigToml::default()
         };
 
-        let resolved = config.resolve_runtime_options(&CliRuntimeOverrides::default());
+        let resolved = config
+            .resolve_runtime_options(&CliRuntimeOverrides::default())
+            .expect("runtime options");
 
         assert_eq!(resolved.provider, ProviderKind::WanjieArk);
         assert_eq!(resolved.base_url, DEFAULT_WANJIE_ARK_BASE_URL);
@@ -4344,7 +4695,9 @@ unix_socket_path = "/tmp/cw-hooks.sock"
             ..ConfigToml::default()
         };
 
-        let resolved = config.resolve_runtime_options(&CliRuntimeOverrides::default());
+        let resolved = config
+            .resolve_runtime_options(&CliRuntimeOverrides::default())
+            .expect("runtime options");
 
         assert_eq!(resolved.provider, ProviderKind::Sglang);
         assert_eq!(resolved.base_url, DEFAULT_SGLANG_BASE_URL);
@@ -4360,7 +4713,9 @@ unix_socket_path = "/tmp/cw-hooks.sock"
             ..ConfigToml::default()
         };
 
-        let resolved = config.resolve_runtime_options(&CliRuntimeOverrides::default());
+        let resolved = config
+            .resolve_runtime_options(&CliRuntimeOverrides::default())
+            .expect("runtime options");
 
         assert_eq!(resolved.provider, ProviderKind::Vllm);
         assert_eq!(resolved.base_url, DEFAULT_VLLM_BASE_URL);
@@ -4376,7 +4731,9 @@ unix_socket_path = "/tmp/cw-hooks.sock"
             ..ConfigToml::default()
         };
 
-        let resolved = config.resolve_runtime_options(&CliRuntimeOverrides::default());
+        let resolved = config
+            .resolve_runtime_options(&CliRuntimeOverrides::default())
+            .expect("runtime options");
 
         assert_eq!(resolved.provider, ProviderKind::Ollama);
         assert_eq!(resolved.base_url, DEFAULT_OLLAMA_BASE_URL);
@@ -4402,7 +4759,8 @@ unix_socket_path = "/tmp/cw-hooks.sock"
             };
 
             let resolved = config
-                .resolve_runtime_options_with_secrets(&CliRuntimeOverrides::default(), &secrets);
+                .resolve_runtime_options_with_secrets(&CliRuntimeOverrides::default(), &secrets)
+                .expect("runtime options");
 
             assert_eq!(resolved.provider, provider);
             assert_eq!(resolved.api_key, None);
@@ -4426,8 +4784,9 @@ unix_socket_path = "/tmp/cw-hooks.sock"
             ..ConfigToml::default()
         };
 
-        let resolved =
-            config.resolve_runtime_options_with_secrets(&CliRuntimeOverrides::default(), &secrets);
+        let resolved = config
+            .resolve_runtime_options_with_secrets(&CliRuntimeOverrides::default(), &secrets)
+            .expect("runtime options");
 
         assert_eq!(resolved.api_key.as_deref(), Some("secret-store-key"));
         assert_eq!(store.gets.lock().unwrap().as_slice(), ["ollama"]);
@@ -4444,8 +4803,9 @@ unix_socket_path = "/tmp/cw-hooks.sock"
             ..ConfigToml::default()
         };
 
-        let resolved =
-            config.resolve_runtime_options_with_secrets(&CliRuntimeOverrides::default(), &secrets);
+        let resolved = config
+            .resolve_runtime_options_with_secrets(&CliRuntimeOverrides::default(), &secrets)
+            .expect("runtime options");
 
         assert_eq!(resolved.api_key.as_deref(), Some("secret-store-key"));
         assert_eq!(resolved.api_key_source, Some(RuntimeApiKeySource::Keyring));
@@ -4463,8 +4823,9 @@ unix_socket_path = "/tmp/cw-hooks.sock"
             ..ConfigToml::default()
         };
 
-        let resolved =
-            config.resolve_runtime_options_with_secrets(&CliRuntimeOverrides::default(), &secrets);
+        let resolved = config
+            .resolve_runtime_options_with_secrets(&CliRuntimeOverrides::default(), &secrets)
+            .expect("runtime options");
 
         assert_eq!(resolved.provider, ProviderKind::Deepseek);
         assert_eq!(resolved.base_url, "http://127.0.0.1:8000/v1");
@@ -4485,7 +4846,9 @@ unix_socket_path = "/tmp/cw-hooks.sock"
             ..CliRuntimeOverrides::default()
         };
 
-        let resolved = ConfigToml::default().resolve_runtime_options(&cli);
+        let resolved = ConfigToml::default()
+            .resolve_runtime_options(&cli)
+            .expect("runtime options");
 
         assert_eq!(resolved.provider, ProviderKind::Ollama);
         assert_eq!(resolved.model, "deepseek-coder-v2:16b");
@@ -4502,8 +4865,9 @@ unix_socket_path = "/tmp/cw-hooks.sock"
             env::set_var("OLLAMA_API_KEY", "ollama-env-key");
         }
 
-        let resolved =
-            ConfigToml::default().resolve_runtime_options(&CliRuntimeOverrides::default());
+        let resolved = ConfigToml::default()
+            .resolve_runtime_options(&CliRuntimeOverrides::default())
+            .expect("runtime options");
 
         assert_eq!(resolved.provider, ProviderKind::Ollama);
         assert_eq!(resolved.base_url, "http://ollama.example/v1");
@@ -4520,8 +4884,9 @@ unix_socket_path = "/tmp/cw-hooks.sock"
             env::set_var("OPENROUTER_API_KEY", "or-env-key");
         }
 
-        let resolved =
-            ConfigToml::default().resolve_runtime_options(&CliRuntimeOverrides::default());
+        let resolved = ConfigToml::default()
+            .resolve_runtime_options(&CliRuntimeOverrides::default())
+            .expect("runtime options");
 
         assert_eq!(resolved.provider, ProviderKind::Openrouter);
         assert_eq!(resolved.api_key.as_deref(), Some("or-env-key"));
@@ -4540,8 +4905,9 @@ unix_socket_path = "/tmp/cw-hooks.sock"
             env::set_var("MIMO_MODEL", "mimo-v2.5");
         }
 
-        let resolved =
-            ConfigToml::default().resolve_runtime_options(&CliRuntimeOverrides::default());
+        let resolved = ConfigToml::default()
+            .resolve_runtime_options(&CliRuntimeOverrides::default())
+            .expect("runtime options");
 
         assert_eq!(resolved.provider, ProviderKind::XiaomiMimo);
         assert_eq!(resolved.api_key.as_deref(), Some("mimo-env-key"));
@@ -4559,8 +4925,9 @@ unix_socket_path = "/tmp/cw-hooks.sock"
             env::set_var("NOVITA_API_KEY", "novita-env-key");
         }
 
-        let resolved =
-            ConfigToml::default().resolve_runtime_options(&CliRuntimeOverrides::default());
+        let resolved = ConfigToml::default()
+            .resolve_runtime_options(&CliRuntimeOverrides::default())
+            .expect("runtime options");
 
         assert_eq!(resolved.provider, ProviderKind::Novita);
         assert_eq!(resolved.api_key.as_deref(), Some("novita-env-key"));
@@ -4577,8 +4944,9 @@ unix_socket_path = "/tmp/cw-hooks.sock"
             env::set_var("FIREWORKS_API_KEY", "fw-env-key");
         }
 
-        let resolved =
-            ConfigToml::default().resolve_runtime_options(&CliRuntimeOverrides::default());
+        let resolved = ConfigToml::default()
+            .resolve_runtime_options(&CliRuntimeOverrides::default())
+            .expect("runtime options");
 
         assert_eq!(resolved.provider, ProviderKind::Fireworks);
         assert_eq!(resolved.api_key.as_deref(), Some("fw-env-key"));
@@ -4597,8 +4965,9 @@ unix_socket_path = "/tmp/cw-hooks.sock"
             env::set_var("SILICONFLOW_MODEL", "deepseek-v4-flash");
         }
 
-        let resolved =
-            ConfigToml::default().resolve_runtime_options(&CliRuntimeOverrides::default());
+        let resolved = ConfigToml::default()
+            .resolve_runtime_options(&CliRuntimeOverrides::default())
+            .expect("runtime options");
 
         assert_eq!(resolved.provider, ProviderKind::Siliconflow);
         assert_eq!(resolved.api_key.as_deref(), Some("sf-env-key"));
@@ -4626,8 +4995,9 @@ unix_socket_path = "/tmp/cw-hooks.sock"
                 env::set_var("SILICONFLOW_MODEL", alias);
             }
 
-            let resolved =
-                ConfigToml::default().resolve_runtime_options(&CliRuntimeOverrides::default());
+            let resolved = ConfigToml::default()
+                .resolve_runtime_options(&CliRuntimeOverrides::default())
+                .expect("runtime options");
 
             assert_eq!(resolved.provider, ProviderKind::Siliconflow);
             assert_eq!(resolved.base_url, "https://api.siliconflow.cn/v1");
@@ -4647,8 +5017,9 @@ unix_socket_path = "/tmp/cw-hooks.sock"
             env::set_var("WANJIE_ARK_MODEL", "account-model-id");
         }
 
-        let resolved =
-            ConfigToml::default().resolve_runtime_options(&CliRuntimeOverrides::default());
+        let resolved = ConfigToml::default()
+            .resolve_runtime_options(&CliRuntimeOverrides::default())
+            .expect("runtime options");
 
         assert_eq!(resolved.provider, ProviderKind::WanjieArk);
         assert_eq!(resolved.api_key.as_deref(), Some("wanjie-env-key"));
@@ -4666,7 +5037,9 @@ unix_socket_path = "/tmp/cw-hooks.sock"
             ..CliRuntimeOverrides::default()
         };
 
-        let resolved = ConfigToml::default().resolve_runtime_options(&cli);
+        let resolved = ConfigToml::default()
+            .resolve_runtime_options(&cli)
+            .expect("runtime options");
 
         assert_eq!(resolved.provider, ProviderKind::Openrouter);
         assert_eq!(resolved.model, DEFAULT_OPENROUTER_FLASH_MODEL);
@@ -4696,7 +5069,9 @@ unix_socket_path = "/tmp/cw-hooks.sock"
                 ..CliRuntimeOverrides::default()
             };
 
-            let resolved = ConfigToml::default().resolve_runtime_options(&cli);
+            let resolved = ConfigToml::default()
+                .resolve_runtime_options(&cli)
+                .expect("runtime options");
 
             assert_eq!(resolved.provider, ProviderKind::Openrouter);
             assert_eq!(resolved.model, expected);
@@ -4713,7 +5088,9 @@ unix_socket_path = "/tmp/cw-hooks.sock"
             ..CliRuntimeOverrides::default()
         };
 
-        let resolved = ConfigToml::default().resolve_runtime_options(&cli);
+        let resolved = ConfigToml::default()
+            .resolve_runtime_options(&cli)
+            .expect("runtime options");
 
         assert_eq!(resolved.provider, ProviderKind::Novita);
         assert_eq!(resolved.model, DEFAULT_NOVITA_FLASH_MODEL);
@@ -4729,7 +5106,9 @@ unix_socket_path = "/tmp/cw-hooks.sock"
             ..CliRuntimeOverrides::default()
         };
 
-        let resolved = ConfigToml::default().resolve_runtime_options(&cli);
+        let resolved = ConfigToml::default()
+            .resolve_runtime_options(&cli)
+            .expect("runtime options");
 
         assert_eq!(resolved.provider, ProviderKind::Siliconflow);
         assert_eq!(resolved.model, DEFAULT_SILICONFLOW_FLASH_MODEL);
@@ -4747,7 +5126,9 @@ unix_socket_path = "/tmp/cw-hooks.sock"
                 ..CliRuntimeOverrides::default()
             };
 
-            let resolved = ConfigToml::default().resolve_runtime_options(&cli);
+            let resolved = ConfigToml::default()
+                .resolve_runtime_options(&cli)
+                .expect("runtime options");
 
             assert_eq!(resolved.provider, ProviderKind::Siliconflow);
             assert_eq!(resolved.model, DEFAULT_SILICONFLOW_MODEL);
@@ -4764,7 +5145,9 @@ unix_socket_path = "/tmp/cw-hooks.sock"
             ..CliRuntimeOverrides::default()
         };
 
-        let resolved = ConfigToml::default().resolve_runtime_options(&cli);
+        let resolved = ConfigToml::default()
+            .resolve_runtime_options(&cli)
+            .expect("runtime options");
 
         assert_eq!(resolved.provider, ProviderKind::Siliconflow);
         assert_eq!(resolved.model, "deepseek-v3.2");
@@ -4780,7 +5163,9 @@ unix_socket_path = "/tmp/cw-hooks.sock"
             ..CliRuntimeOverrides::default()
         };
 
-        let resolved = ConfigToml::default().resolve_runtime_options(&cli);
+        let resolved = ConfigToml::default()
+            .resolve_runtime_options(&cli)
+            .expect("runtime options");
 
         assert_eq!(resolved.provider, ProviderKind::Sglang);
         assert_eq!(resolved.model, DEFAULT_SGLANG_FLASH_MODEL);
@@ -4796,16 +5181,23 @@ unix_socket_path = "/tmp/cw-hooks.sock"
             ..CliRuntimeOverrides::default()
         };
 
-        let resolved = ConfigToml::default().resolve_runtime_options(&cli);
+        let resolved = ConfigToml::default()
+            .resolve_runtime_options(&cli)
+            .expect("runtime options");
 
         assert_eq!(resolved.provider, ProviderKind::Vllm);
         assert_eq!(resolved.model, DEFAULT_VLLM_FLASH_MODEL);
     }
 
     #[test]
-    fn openrouter_provider_specific_config_overrides_env() {
+    fn openrouter_config_beats_env_for_api_key_and_base_url() {
         let _lock = env_lock();
         let _env = EnvGuard::without_runtime_overrides();
+        // Safety: test-only environment mutation guarded by a module mutex.
+        unsafe {
+            env::set_var("OPENROUTER_API_KEY", "env-key");
+            env::set_var("OPENROUTER_BASE_URL", "https://env.example/v1");
+        }
         let mut config = ConfigToml {
             provider: ProviderKind::Openrouter,
             ..ConfigToml::default()
@@ -4813,10 +5205,43 @@ unix_socket_path = "/tmp/cw-hooks.sock"
         config.providers.openrouter.api_key = Some("file-key".to_string());
         config.providers.openrouter.base_url = Some("https://or-mirror.example/v1".to_string());
 
-        let resolved = config.resolve_runtime_options(&CliRuntimeOverrides::default());
+        let resolved = config
+            .resolve_runtime_options(&CliRuntimeOverrides::default())
+            .expect("runtime options");
 
+        // The file wins for both: an `auth set` outranks a stale shell key,
+        // and the address that key is sent to is read from the same file.
         assert_eq!(resolved.api_key.as_deref(), Some("file-key"));
         assert_eq!(resolved.base_url, "https://or-mirror.example/v1");
+
+        // With no address in the file, the exported one applies.
+        config.providers.openrouter.base_url = None;
+        let resolved = config
+            .resolve_runtime_options(&CliRuntimeOverrides::default())
+            .expect("runtime options");
+        assert_eq!(resolved.base_url, "https://env.example/v1");
+    }
+
+    #[test]
+    fn codesmith_base_url_handoff_stays_ahead_of_the_config_file() {
+        let _lock = env_lock();
+        let _env = EnvGuard::without_runtime_overrides();
+        // Safety: test-only environment mutation guarded by a module mutex.
+        unsafe {
+            env::set_var("CODESMITH_BASE_URL", "https://handoff.example/beta");
+        }
+        let config = ConfigToml {
+            base_url: Some("https://file.example/beta".to_string()),
+            ..ConfigToml::default()
+        };
+
+        let resolved = config
+            .resolve_runtime_options(&CliRuntimeOverrides::default())
+            .expect("runtime options");
+
+        // `CODESMITH_BASE_URL` is the launcher's `--base-url` handoff: CLI
+        // level, ahead of the file.
+        assert_eq!(resolved.base_url, "https://handoff.example/beta");
     }
 
     #[test]
@@ -4830,7 +5255,9 @@ unix_socket_path = "/tmp/cw-hooks.sock"
         config.providers.openrouter.base_url = Some("https://gateway.example.com/v1".to_string());
         config.providers.openrouter.model = Some("DeepSeek-V4-Pro".to_string());
 
-        let resolved = config.resolve_runtime_options(&CliRuntimeOverrides::default());
+        let resolved = config
+            .resolve_runtime_options(&CliRuntimeOverrides::default())
+            .expect("runtime options");
 
         assert_eq!(resolved.provider, ProviderKind::Openrouter);
         assert_eq!(resolved.base_url, "https://gateway.example.com/v1");
@@ -4848,7 +5275,9 @@ unix_socket_path = "/tmp/cw-hooks.sock"
         config.providers.fireworks.base_url = Some("https://my-gateway.example/v1".to_string());
         config.providers.fireworks.model = Some("DeepSeek-V4-Pro".to_string());
 
-        let resolved = config.resolve_runtime_options(&CliRuntimeOverrides::default());
+        let resolved = config
+            .resolve_runtime_options(&CliRuntimeOverrides::default())
+            .expect("runtime options");
 
         assert_eq!(resolved.provider, ProviderKind::Fireworks);
         assert_eq!(resolved.base_url, "https://my-gateway.example/v1");
@@ -4867,7 +5296,9 @@ unix_socket_path = "/tmp/cw-hooks.sock"
         config.providers.siliconflow.base_url = Some("https://my-gateway.example/v1".to_string());
         config.providers.siliconflow.model = Some("DeepSeek-V4-Pro".to_string());
 
-        let resolved = config.resolve_runtime_options(&CliRuntimeOverrides::default());
+        let resolved = config
+            .resolve_runtime_options(&CliRuntimeOverrides::default())
+            .expect("runtime options");
 
         assert_eq!(resolved.provider, ProviderKind::Siliconflow);
         assert_eq!(resolved.base_url, "https://my-gateway.example/v1");
@@ -4889,8 +5320,9 @@ unix_socket_path = "/tmp/cw-hooks.sock"
         let mut config = ConfigToml::default();
         config.providers.deepseek.api_key = Some("file-key".to_string());
 
-        let resolved =
-            config.resolve_runtime_options_with_secrets(&CliRuntimeOverrides::default(), &secrets);
+        let resolved = config
+            .resolve_runtime_options_with_secrets(&CliRuntimeOverrides::default(), &secrets)
+            .expect("runtime options");
         assert_eq!(resolved.api_key.as_deref(), Some("file-key"));
         assert_eq!(
             resolved.api_key_source,
@@ -4913,8 +5345,9 @@ unix_socket_path = "/tmp/cw-hooks.sock"
         ));
         let config = ConfigToml::default();
 
-        let resolved =
-            config.resolve_runtime_options_with_secrets(&CliRuntimeOverrides::default(), &secrets);
+        let resolved = config
+            .resolve_runtime_options_with_secrets(&CliRuntimeOverrides::default(), &secrets)
+            .expect("runtime options");
         assert_eq!(resolved.api_key.as_deref(), Some("env-key"));
         assert_eq!(resolved.api_key_source, Some(RuntimeApiKeySource::Env));
 
@@ -4933,8 +5366,9 @@ unix_socket_path = "/tmp/cw-hooks.sock"
         let mut config = ConfigToml::default();
         config.providers.deepseek.api_key = Some("file-key".to_string());
 
-        let resolved =
-            config.resolve_runtime_options_with_secrets(&CliRuntimeOverrides::default(), &secrets);
+        let resolved = config
+            .resolve_runtime_options_with_secrets(&CliRuntimeOverrides::default(), &secrets)
+            .expect("runtime options");
         assert_eq!(resolved.api_key.as_deref(), Some("file-key"));
         assert_eq!(
             resolved.api_key_source,
@@ -4955,7 +5389,8 @@ unix_socket_path = "/tmp/cw-hooks.sock"
         let secrets = Secrets::new(store);
 
         let resolved = ConfigToml::default()
-            .resolve_runtime_options_with_secrets(&CliRuntimeOverrides::default(), &secrets);
+            .resolve_runtime_options_with_secrets(&CliRuntimeOverrides::default(), &secrets)
+            .expect("runtime options");
         assert_eq!(resolved.api_key.as_deref(), Some("ring-key"));
         assert_eq!(resolved.api_key_source, Some(RuntimeApiKeySource::Keyring));
 
@@ -4977,7 +5412,9 @@ unix_socket_path = "/tmp/cw-hooks.sock"
             api_key: Some("cli-key".to_string()),
             ..CliRuntimeOverrides::default()
         };
-        let resolved = ConfigToml::default().resolve_runtime_options_with_secrets(&cli, &secrets);
+        let resolved = ConfigToml::default()
+            .resolve_runtime_options_with_secrets(&cli, &secrets)
+            .expect("runtime options");
         assert_eq!(resolved.api_key.as_deref(), Some("cli-key"));
         assert_eq!(resolved.api_key_source, Some(RuntimeApiKeySource::Cli));
     }
@@ -5887,7 +6324,7 @@ backend = "openai-compat"
             ("NOVITA_BASE_URL", "https://novita-mirror.example/v1"),
         ]);
 
-        let overrides = EnvRuntimeOverrides::load();
+        let overrides = EnvRuntimeOverrides::load().expect("env overrides");
 
         assert_eq!(overrides.output_mode.as_deref(), Some("plain"));
         assert_eq!(overrides.auth_mode.as_deref(), Some("oauth"));
@@ -5961,7 +6398,7 @@ backend = "openai-compat"
         let _env = EnvGuard::without_runtime_overrides();
         let _scoped = ScopedEnvVars::set(&[("VOLCENGINE_ARK_MODEL", "   ")]);
 
-        let overrides = EnvRuntimeOverrides::load();
+        let overrides = EnvRuntimeOverrides::load().expect("env overrides");
 
         assert_eq!(overrides.volcengine_model, None);
     }

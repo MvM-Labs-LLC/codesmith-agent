@@ -82,7 +82,13 @@ done
 # placeholders had to be manually replaced and kept identical — a skipped
 # edit shipped a publicly known token as the only runtime API auth, and a
 # divergence surfaced later as a cryptic 401.
-runtime_token="$(head -c 32 /dev/urandom | od -An -tx1 | tr -d ' \n')"
+# Reuse the token the runtime env already carries: each file is written
+# only when missing, so a fresh draw handed a rewritten bridge env a token
+# the kept runtime env does not share.
+runtime_token="$(sed -n 's/^CODESMITH_RUNTIME_TOKEN=//p' /etc/codesmith/runtime.env 2>/dev/null | tail -n1)"
+if [[ -z "${runtime_token}" ]]; then
+  runtime_token="$(head -c 32 /dev/urandom | od -An -tx1 | tr -d ' \n')"
+fi
 
 if [[ ! -f /etc/codesmith/runtime.env ]]; then
   cat >/etc/codesmith/runtime.env <<EOF
@@ -131,10 +137,9 @@ Base server setup complete.
 
 Next:
 1. Install Rust 1.88+ for ${CODESMITH_USER}; rustup is the usual path.
-2. Build/install both binaries:
+2. Build/install the binary (installs `codesmith` and the `codes` alias):
    sudo -iu ${CODESMITH_USER}
    cd ${WORKSPACE_ROOT}/codesmith
-   cargo install --path crates/cli --locked --force
    cargo install --path crates/cli --locked --force
 3. Copy integrations/feishu-bridge to ${CODESMITH_ROOT}/bridge and run npm install.
 4. Edit /etc/codesmith/runtime.env and /etc/codesmith/feishu-bridge.env.

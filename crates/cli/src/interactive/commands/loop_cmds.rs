@@ -35,8 +35,8 @@ use colored::Colorize;
 
 use super::ReplState;
 use crate::automation_manager::{
-    AutomationRecord, AutomationRunStatus, AutomationSchedule, AutomationStatus,
-    CreateAutomationRequest,
+    AutomationRecord, AutomationRunRecord, AutomationRunStatus, AutomationSchedule,
+    AutomationStatus, CreateAutomationRequest,
 };
 
 /// Name prefix that marks a record as created by `/loop`.
@@ -104,20 +104,37 @@ pub fn interval_to_rrule(interval: &str) -> Result<String, String> {
 }
 
 /// The prompt for a bare `/loop <interval>`: `loop.md` if the workspace has
-/// one, else the built-in maintenance prompt.
-async fn prompt_for(workspace: &std::path::Path) -> String {
+/// one, else the built-in maintenance prompt. `None` when `loop.md` is there
+/// but cannot be read: the user's own prompt is what was asked for, so no
+/// loop is created rather than a different prompt run unattended.
+async fn prompt_for(workspace: &std::path::Path) -> Option<String> {
     let path = workspace.join("loop.md");
     match tokio::fs::read_to_string(&path).await {
         Ok(text) if !text.trim().is_empty() => {
             println!("{}", format!("— using {}", path.display()).dimmed());
-            text.trim().to_string()
+            Some(text.trim().to_string())
         }
-        _ => {
+        Ok(_) => {
+            println!(
+                "{}",
+                "— loop.md is empty: using the built-in maintenance prompt".dimmed()
+            );
+            Some(MAINTENANCE_PROMPT.to_string())
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
             println!(
                 "{}",
                 "— no prompt and no loop.md: using the built-in maintenance prompt".dimmed()
             );
-            MAINTENANCE_PROMPT.to_string()
+            Some(MAINTENANCE_PROMPT.to_string())
+        }
+        Err(err) => {
+            println!(
+                "{} could not read {}: {err} — no loop created",
+                "✗".red(),
+                path.display()
+            );
+            None
         }
     }
 }
@@ -137,11 +154,21 @@ fn resolve<'a>(
     records: &'a [AutomationRecord],
     needle: &str,
 ) -> Result<&'a AutomationRecord, String> {
-    if let Some(exact) = records
-        .iter()
-        .find(|record| record.id == needle || record.name.eq_ignore_ascii_case(needle))
-    {
+    if let Some(exact) = records.iter().find(|record| record.id == needle) {
         return Ok(exact);
+    }
+    // A name is not unique (`/loop 2h run the tests` twice names both loops
+    // alike), so it addresses a record only when exactly one carries it.
+    let by_name: Vec<&AutomationRecord> = records
+        .iter()
+        .filter(|record| record.name.eq_ignore_ascii_case(needle))
+        .collect();
+    match by_name.len() {
+        1 => return Ok(by_name[0]),
+        n if n > 1 => {
+            return Err(format!("{needle:?} names {n} automations — use the id"));
+        }
+        _ => {}
     }
     let matches: Vec<&AutomationRecord> = records
         .iter()
@@ -207,7 +234,10 @@ pub async fn run(state: &mut ReplState, arg: &str) {
                 }
             };
             let prompt = if rest.trim().is_empty() {
-                prompt_for(&state.workspace).await
+                let Some(prompt) = prompt_for(&state.workspace).await else {
+                    return;
+                };
+                prompt
             } else {
                 rest.clone()
             };
@@ -323,7 +353,11 @@ async fn stop(
     match automations.delete_automation(&target.id).await {
         Ok(record) => println!(
             "{}",
-            format!("stopped {} — its runs stay in the history", record.name).dimmed()
+            format!(
+                "stopped {} — its run records were deleted with it",
+                record.name
+            )
+            .dimmed()
         ),
         Err(err) => println!("{} could not stop {}: {err}", "✗".red(), target.name),
     }
@@ -404,16 +438,29 @@ async fn run_now(
         }
     };
     match automations.run_now(&target.id, &task_manager).await {
-        Ok(run) => println!(
-            "{}",
-            format!(
-                "queued {} now (task {}) — /tasks shows it running",
-                target.name,
-                run.task_id.as_deref().unwrap_or("pending")
-            )
-            .dimmed()
-        ),
+        Ok(run) if run.status == AutomationRunStatus::Failed => {
+            println!("{} {}", "✗".red(), run_outcome_line(&target.name, &run));
+        }
+        Ok(run) => println!("{}", run_outcome_line(&target.name, &run).dimmed()),
         Err(err) => println!("{} could not run {}: {err}", "✗".red(), target.name),
+    }
+}
+
+/// What `/loop run` says about the run the manager returned. A task the
+/// manager could not enqueue comes back as `Ok(run)` carrying a `Failed`
+/// status and the reason, so the status — not the `Result` — decides
+/// between "queued" and "could not".
+fn run_outcome_line(name: &str, run: &AutomationRunRecord) -> String {
+    if run.status == AutomationRunStatus::Failed {
+        format!(
+            "could not run {name}: {}",
+            run.error.as_deref().unwrap_or("the task was not enqueued")
+        )
+    } else {
+        format!(
+            "queued {name} now (task {}) — /tasks shows it running",
+            run.task_id.as_deref().unwrap_or("pending")
+        )
     }
 }
 
@@ -531,10 +578,61 @@ mod tests {
         assert!(err.contains("no loop"), "{err}");
     }
 
+    /// `/loop 2h run the tests` twice names both loops alike: the name must
+    /// not quietly pick the first (and `/loop stop` delete its history).
+    #[test]
+    fn a_name_shared_by_two_automations_addresses_neither() {
+        let records = vec![
+            record("abcdef1111", "loop: run the tests"),
+            record("abcdef2222", "loop: run the tests"),
+        ];
+        let err = resolve(&records, "loop: run the tests").expect_err("shared name");
+        assert!(err.contains("names 2 automations"), "{err}");
+        assert_eq!(
+            resolve(&records, "abcdef2222")
+                .expect("the id still addresses it")
+                .id,
+            "abcdef2222"
+        );
+    }
+
+    fn run_record(status: AutomationRunStatus) -> AutomationRunRecord {
+        AutomationRunRecord {
+            schema_version: 1,
+            id: "run-1".to_string(),
+            automation_id: "auto-1".to_string(),
+            scheduled_for: Utc::now(),
+            status,
+            created_at: Utc::now(),
+            started_at: None,
+            ended_at: None,
+            task_id: None,
+            thread_id: None,
+            turn_id: None,
+            error: None,
+        }
+    }
+
+    /// The manager reports a failed enqueue as `Ok(run)` carrying a `Failed`
+    /// status: the command must say it could not run the loop, not "queued".
+    #[test]
+    fn a_failed_enqueue_is_reported_as_not_run() {
+        let mut run = run_record(AutomationRunStatus::Failed);
+        run.error = Some("Failed to enqueue task: disk full".to_string());
+        let line = run_outcome_line("loop: x", &run);
+        assert!(line.starts_with("could not run loop: x"), "{line}");
+        assert!(line.contains("disk full"), "{line}");
+
+        let run = run_record(AutomationRunStatus::Running);
+        let line = run_outcome_line("loop: x", &run);
+        assert!(line.starts_with("queued loop: x now"), "{line}");
+    }
+
     #[tokio::test]
     async fn run_without_an_automation_store_refuses_cleanly() {
         let tmp = tempfile::tempdir().expect("tempdir");
         let options = crate::app_state::InteractiveOptions {
+            load_project_presets: false,
             model: "test-model".to_string(),
             workspace: tmp.path().to_path_buf(),
             config_path: None,
@@ -560,15 +658,28 @@ mod tests {
     async fn prompt_for_prefers_a_workspace_loop_md() {
         let tmp = tempfile::tempdir().expect("tempdir");
         assert_eq!(
-            prompt_for(tmp.path()).await,
-            MAINTENANCE_PROMPT,
+            prompt_for(tmp.path()).await.as_deref(),
+            Some(MAINTENANCE_PROMPT),
             "no loop.md -> built-in maintenance prompt"
         );
         std::fs::write(tmp.path().join("loop.md"), "  custom cadence prompt  ").expect("write");
         assert_eq!(
-            prompt_for(tmp.path()).await,
-            "custom cadence prompt",
+            prompt_for(tmp.path()).await.as_deref(),
+            Some("custom cadence prompt"),
             "loop.md content wins, trimmed"
+        );
+    }
+
+    /// A `loop.md` that exists but cannot be read as text is the user's own
+    /// prompt going missing: nothing is created, rather than the built-in
+    /// file-editing maintenance prompt running unattended in its place.
+    #[tokio::test]
+    async fn an_unreadable_loop_md_creates_no_loop() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        std::fs::create_dir_all(tmp.path().join("loop.md")).expect("loop.md as a directory");
+        assert!(
+            prompt_for(tmp.path()).await.is_none(),
+            "an unreadable loop.md must not fall back to the maintenance prompt"
         );
     }
 }

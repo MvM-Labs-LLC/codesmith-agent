@@ -196,8 +196,9 @@ pub const BUILTIN_MODS: &[BuiltinMod] = &[
     BuiltinMod {
         id: "verify-loop",
         version: "0.1.0",
-        description: "omp diagnosticsOnWrite as a loop: an edit batch is \
-                      immediately followed by a diagnostics batch",
+        description: "omp diagnosticsOnWrite as a loop: a plain llm → tools \
+                      cycle — the host flushes post-edit LSP diagnostics \
+                      ahead of the next round",
         source: include_str!("builtin/verify_loop.rhai"),
         opt_in: true,
     },
@@ -362,14 +363,45 @@ mod tests {
     }
 
     /// `builtin_policy_defaults` (the embed path) excludes opt-in mods:
-    /// they contribute ambient defaults only when selected.
+    /// they contribute ambient defaults only when selected. The ambient
+    /// set is the default tier's registrations exactly — a kind or config
+    /// beyond them is a defaults change, whichever tier it came from.
     #[test]
     fn policy_defaults_exclude_opt_in_mods() {
+        use codesmith_agent::policy::PolicyKind;
         let defaults = builtin_policy_defaults();
-        // Every policy default traces to a non-opt-in mod id by
-        // construction; with no opt-in entries shipped yet this asserts
-        // the shape (non-empty, all Ok) and pins the call path.
-        assert!(!defaults.is_empty());
+        let mut kinds: Vec<&str> = defaults.iter().map(|(kind, _)| kind.kebab_name()).collect();
+        kinds.sort_unstable();
+        assert_eq!(
+            kinds,
+            [
+                "compact-policy",
+                "goal-loop-policy",
+                "knowledge-on-demand",
+                "large-output-route",
+                "lats-policy",
+                "output-diff",
+                "shell-output",
+                "tool-output-gate",
+                "working-set",
+            ]
+        );
+        // …and what the default tier registers, nothing more: an opt-in
+        // builtin selected into the embed path shows up as a kind or
+        // config this tier alone does not produce. (No opt-in builtin
+        // registers a policy today — the equality is what makes the first
+        // one answer for itself.)
+        let default_tier: Vec<(PolicyKind, serde_json::Value)> = load_builtin_mods(hub(), &[])
+            .into_iter()
+            .flat_map(|(_, m)| m.expect("builtin compiles").registrations().to_vec())
+            .filter_map(|reg| match reg {
+                crate::script::rhai_mod::ScriptRegistration::Policy { kind, config } => {
+                    Some((kind, config))
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(defaults, default_tier);
     }
 
     // === opt-in compaction strategies (Compare ports) ========================
@@ -466,6 +498,16 @@ mod tests {
         let dsh = strategy(&all, "compact-dsh");
         assert!(!dsh.call_trigger(&snap(134_464, 200_000, 160_000)).unwrap());
         assert!(dsh.call_trigger(&snap(134_465, 200_000, 160_000)).unwrap());
+
+        // dsh at a 64k window: the headroom leaves nothing, so the trigger
+        // is the plain 0.8 × window (52,428) — not 0, which fired on every
+        // step until the rapid-refill detector paused compaction.
+        assert!(
+            !dsh.call_trigger(&snap(1_000, 65_536, 60_000)).unwrap(),
+            "a 64k window must not fire at 1k tokens"
+        );
+        assert!(!dsh.call_trigger(&snap(52_428, 65_536, 60_000)).unwrap());
+        assert!(dsh.call_trigger(&snap(52_429, 65_536, 60_000)).unwrap());
 
         // Unknown window (0) — every port falls back to the configured
         // builtin threshold instead of firing early.

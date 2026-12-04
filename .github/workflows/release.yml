@@ -199,7 +199,10 @@ jobs:
           SRC
           sudo dpkg --add-architecture riscv64
           sudo apt-get update -o Dir::Etc::sourcelist=/etc/apt/sources.list.d/riscv64.sources -o Dir::Etc::sourceparts=- -o APT::Get::List-Cleanup=0
-          sudo apt-get install -y libdbus-1-dev:riscv64
+          # Multi-Arch: same — the host and riscv64 copies must be the exact
+          # same version, so both go in ONE transaction (as nightly.yml does);
+          # split ones fail with "cannot be co-installed" when the mirrors lag.
+          sudo apt-get install -y libdbus-1-dev libdbus-1-dev:riscv64
       - name: Build
         shell: bash
         env:
@@ -456,13 +459,13 @@ jobs:
           body: |
             ## Install
 
-            ### Recommended — npm (one command, both binaries)
+            ### Recommended — npm (one command, one binary)
 
             ```bash
             npm install -g codesmith
             ```
 
-            The wrapper downloads both binaries from this Release and places them in the same directory.
+            The wrapper downloads the platform binary from this Release (`codes` is an alias of the same install).
 
             ### Docker / GHCR
 
@@ -578,5 +581,5 @@ jobs:
 # npm publish is intentionally not automated. The npm account requires 2FA OTP
 # on every publish, and a granular automation token that bypasses 2FA has not
 # been provisioned. Release the npm wrapper manually from a developer machine
-# after the GitHub Release has been created — see CLAUDE.md "Releases" for the
-# exact commands.
+# after the GitHub Release has been created — see docs/RELEASE_RUNBOOK.md,
+# "npm Wrapper Release", for the exact commands.

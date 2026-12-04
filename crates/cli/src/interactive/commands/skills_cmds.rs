@@ -112,8 +112,8 @@ pub async fn run_skill(state: &mut ReplState, name: Option<&str>) {
     match first.to_ascii_lowercase().as_str() {
         "install" => return install_skill(state, rest.trim()).await,
         "update" => return update_skill(state, rest.trim()).await,
-        "uninstall" => return uninstall_skill(state, rest.trim()),
-        "trust" => return trust_skill(state, rest.trim()),
+        "uninstall" => return uninstall_skill(state, rest.trim()).await,
+        "trust" => return trust_skill(state, rest.trim()).await,
         _ => {}
     }
     let registry = discover(state);
@@ -264,6 +264,27 @@ pub async fn simplify(state: &mut ReplState, target: &str) {
     activate(state, "simplify", target).await;
 }
 
+/// What `/skill-doctor` counts from the session files: up to
+/// `SESSION_LIMIT` files, each read and parsed. Blocking IO — the dispatch
+/// arm runs the scan on the blocking pool.
+#[derive(Default)]
+pub struct SkillUsage {
+    pub activations: std::collections::HashMap<String, u32>,
+    pub sessions_scanned: usize,
+}
+
+pub fn scan_skill_usage() -> SkillUsage {
+    let mut usage = SkillUsage::default();
+    let files = super::usage_scan::session_files(SESSION_LIMIT);
+    for file in &files {
+        for name in super::usage_scan::skill_activations(file) {
+            *usage.activations.entry(name).or_insert(0) += 1;
+        }
+    }
+    usage.sessions_scanned = files.len();
+    usage
+}
+
 /// `/skill-doctor` — what each skill costs in context, and how often it runs.
 ///
 /// Claude Code's `/skill-doctor` answers "which skills should I turn off" with
@@ -282,20 +303,15 @@ pub async fn simplify(state: &mut ReplState, target: &str) {
 ///   directories, and per-skill bytes there are the same bodies.
 /// - Usage counts sessions saved on this machine and nothing else; a skill
 ///   used in a session saved with `/save <path>` reads as unused.
-pub fn skill_doctor(state: &ReplState) {
+///
+/// `usage` is [`scan_skill_usage`]'s table — the dispatch arm runs that
+/// scan off the runtime.
+pub fn skill_doctor(state: &ReplState, usage: &SkillUsage) {
     let registry = discover(state);
     let skills = registry.list();
     if skills.is_empty() {
         println!("{}", "no skills discovered".dimmed());
         return;
-    }
-
-    let mut activations: std::collections::HashMap<String, u32> = std::collections::HashMap::new();
-    let files = super::usage_scan::session_files(SESSION_LIMIT);
-    for file in &files {
-        for name in super::usage_scan::skill_activations(file) {
-            *activations.entry(name).or_insert(0) += 1;
-        }
     }
 
     let mut rows: Vec<(usize, usize, String, u32, String)> = skills
@@ -306,7 +322,7 @@ pub fn skill_doctor(state: &ReplState) {
                 chars,
                 chars / 4,
                 skill.name.clone(),
-                activations.get(&skill.name).copied().unwrap_or(0),
+                usage.activations.get(&skill.name).copied().unwrap_or(0),
                 // Where the definition lives, which is what makes a skill
                 // removable: the source enum alone cannot say it, because the
                 // definitions installed with the app are `Bundled` *and*
@@ -330,7 +346,7 @@ pub fn skill_doctor(state: &ReplState) {
             rows.len(),
             total_chars,
             total_chars / 4,
-            files.len()
+            usage.sessions_scanned
         )
         .bold()
     );
@@ -581,26 +597,34 @@ async fn update_skill(state: &ReplState, name: &str) {
 
 /// `/skill uninstall <name>` — remove an installed skill (refuses skills
 /// without an install marker).
-fn uninstall_skill(state: &ReplState, name: &str) {
+async fn uninstall_skill(state: &ReplState, name: &str) {
     if name.is_empty() {
         println!("{} usage: /skill uninstall <name>", "✗".red());
         return;
     }
-    match install::uninstall(name, &state.skills_dir) {
-        Ok(()) => println!("uninstalled {name}"),
+    // A directory removal: on the blocking pool.
+    let dir = state.skills_dir.clone();
+    let name = name.to_string();
+    match tokio::task::spawn_blocking(move || (install::uninstall(&name, &dir), name)).await {
+        Ok((Ok(()), name)) => println!("uninstalled {name}"),
+        Ok((Err(err), _)) => println!("{} {err}", "✗".red()),
         Err(err) => println!("{} {err}", "✗".red()),
     }
 }
 
 /// `/skill trust <name>` — drop the `.trusted` marker, unlocking the
 /// skill's shell snippets.
-fn trust_skill(state: &ReplState, name: &str) {
+async fn trust_skill(state: &ReplState, name: &str) {
     if name.is_empty() {
         println!("{} usage: /skill trust <name>", "✗".red());
         return;
     }
-    match install::trust(name, &state.skills_dir) {
-        Ok(()) => println!("{name} is now trusted — its shell snippets can run"),
+    // A marker write and two path lookups: on the blocking pool.
+    let dir = state.skills_dir.clone();
+    let name = name.to_string();
+    match tokio::task::spawn_blocking(move || (install::trust(&name, &dir), name)).await {
+        Ok((Ok(()), name)) => println!("{name} is now trusted — its shell snippets can run"),
+        Ok((Err(err), _)) => println!("{} {err}", "✗".red()),
         Err(err) => println!("{} {err}", "✗".red()),
     }
 }
@@ -697,6 +721,7 @@ mod tests {
 
     fn test_repl_state(skills_dir: std::path::PathBuf) -> ReplState {
         let options = crate::app_state::InteractiveOptions {
+            load_project_presets: false,
             model: "test-model".to_string(),
             workspace: std::env::temp_dir(),
             config_path: None,
@@ -719,11 +744,13 @@ mod tests {
     /// (which scans the `~/.agents/skills` global layer via the real
     /// `$HOME`) and the usage scanner stay off the developer's machine.
     struct ScratchEnv {
-        _home: tempfile::TempDir,
-        _lock: std::sync::MutexGuard<'static, ()>,
+        // Field order is load-bearing: the guards restore the variables
+        // while `_lock` is still held; the scratch dir goes last.
         _home_guard: EnvVarGuard,
         _codesmith_home_guard: EnvVarGuard,
         _config_guard: EnvVarGuard,
+        _lock: std::sync::MutexGuard<'static, ()>,
+        _home: tempfile::TempDir,
     }
 
     fn scratch_env() -> ScratchEnv {
@@ -736,11 +763,11 @@ mod tests {
         let config_guard =
             EnvVarGuard::set("CODESMITH_CONFIG_PATH", codesmith_home.join("config.toml"));
         ScratchEnv {
-            _home: home,
-            _lock: lock,
             _home_guard: home_guard,
             _codesmith_home_guard: codesmith_home_guard,
             _config_guard: config_guard,
+            _lock: lock,
+            _home: home,
         }
     }
 
@@ -755,7 +782,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn list_skills_filters_prefixes_and_reports_empty_dirs() {
+    async fn list_skills_prints_across_prefixes() {
         let _env = scratch_env();
         let tmp = tempfile::tempdir().expect("tempdir");
         let skills = tmp.path().join("skills");
@@ -777,7 +804,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn run_skill_validates_usage_and_unknown_names() {
+    async fn run_skill_does_not_panic_across_its_argument_shapes() {
         let _env = scratch_env();
         let tmp = tempfile::tempdir().expect("tempdir");
         let skills = tmp.path().join("skills");
@@ -794,12 +821,13 @@ mod tests {
         run_skill(&mut fresh(), Some("trust")).await; // usage
         run_skill(&mut fresh(), Some("uninstall ghost")).await;
         run_skill(&mut fresh(), Some("trust ghost")).await;
-        // Unparseable install source: refuses before any network I/O.
-        run_skill(&mut fresh(), Some("install :://bad-source")).await;
+        // An install source the parser rejects: fails before any network
+        // I/O. (A bare word is a registry key and does reach the network.)
+        run_skill(&mut fresh(), Some("install github:")).await;
     }
 
     #[tokio::test]
-    async fn review_and_bundled_activations_report_failures_cleanly() {
+    async fn review_and_bundled_activations_do_not_panic_without_an_engine() {
         let _env = scratch_env();
         let tmp = tempfile::tempdir().expect("tempdir");
         let skills = tmp.path().join("skills");
@@ -818,18 +846,18 @@ mod tests {
     }
 
     #[test]
-    fn skill_doctor_reports_on_discovered_skills() {
+    fn skill_doctor_prints_with_and_without_discovered_skills() {
         let _env = scratch_env();
         let tmp = tempfile::tempdir().expect("tempdir");
         let skills = tmp.path().join("skills");
         std::fs::create_dir_all(&skills).expect("mkdir");
         make_skill(&skills, "alpha-tool", "First skill");
         let state = test_repl_state(skills);
-        skill_doctor(&state);
+        skill_doctor(&state, &scan_skill_usage());
 
         let empty = tempfile::tempdir().expect("tempdir");
         let state = test_repl_state(empty.path().to_path_buf());
-        skill_doctor(&state); // bundled skills still discovered
+        skill_doctor(&state, &scan_skill_usage()); // bundled skills still discovered
     }
 
     #[test]

@@ -91,11 +91,19 @@ mod tests {
         let mut tf = make_team_file("test-roundtrip");
         tf.members.push(make_member("worker1", "w1", true));
         create_team_file(&tf).expect("create");
+        // `create_team_file` already persisted this struct: only a member
+        // added after it shows that `write_team_file` writes.
+        tf.members.push(make_member("worker2", "w2", true));
         write_team_file(&tf).expect("write");
 
         let read_back = read_team_file("test-roundtrip").expect("read");
-        assert_eq!(read_back.members.len(), 1);
+        assert_eq!(
+            read_back.members.len(),
+            2,
+            "write_team_file persisted the added member"
+        );
         assert_eq!(read_back.members[0].name, "worker1");
+        assert_eq!(read_back.members[1].name, "worker2");
     }
 
     #[test]

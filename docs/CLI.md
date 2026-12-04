@@ -55,8 +55,21 @@ The prompt entry points are:
   turn. It is not one-shot; the session stays open for follow-ups.
 - `codesmith exec "<prompt>"` — the non-interactive one-shot form.
 
+`--auto` (and `approval_policy = "auto"`) auto-approves tool calls; it does
+not turn the sandbox off. A command the sandbox refuses comes back for one
+decision: a catastrophic command (`rm -rf /`, a fork bomb, shell `eval`,
+pipe-to-shell) is refused outright and never re-run, and any other command is
+re-run with a wider sandbox only with the trust / YOLO opt-in — otherwise the
+refusal stands and the model reads it. The check is reactive: a dangerous
+command the sandbox does *not* refuse still runs unreviewed, because under
+auto-approve the shell tools skip their own dangerous-command block. The
+approval modes are in [PRESETS.md](PRESETS.md#approval-mode).
+
 `codesmith config get|set|unset|list|path` read and edit the config file
-itself. `codesmith config dump` prints the configuration a session in the
+itself. `set` and `unset` take the keys `config list` names; a key with no
+handler is refused with a pointer to edit the file directly — it used to
+answer `set <key>` and store a value nothing read. `codesmith config dump`
+prints the configuration a session in the
 current workspace (`--workspace` to pick another) would actually run with —
 the file and selected profile, env and managed overrides, the workspace
 `.env` and project overlay when the workspace is trusted, then the preset
@@ -92,7 +105,10 @@ this fork's users asked for. The ones worth knowing:
 - **While a turn runs you can type.** `Enter` queues, `Ctrl+X Ctrl+S` sends
   now, `Esc` backgrounds running shell/sub-agent work or interrupts, `Ctrl+B`
   backgrounds a shell, `Ctrl+X Ctrl+K` stops all background work. A queued
-  message reaches the model when the tool call it waited on finishes.
+  message reaches the model when the tool call it waited on finishes; one the
+  turn never picked up waits at the prompt instead — `Up` on an empty prompt
+  takes the newest back for editing, the next submission sends the rest first,
+  and `/queue` lists them.
 - **`!command`** runs in your shell and lets the model answer from its output
   (`respond_to_shell_commands = false` records it without a turn).
 - **`/btw <question>`** answers from the session's own conversation, with no
@@ -177,6 +193,10 @@ this fork's users asked for. The ones worth knowing:
   paths, and the `[sandbox] auto_allow` rules — and writes the persisted
   grant store (`/permissions allow "git status"` covers `git status -s` and
   not `git push`, using the same arity dictionary the approval prompt uses).
+  `/network [list|allow <host>|deny <host>|remove <host>|default
+  <allow|deny|prompt>]` edits the `[network]` table of the user config
+  (`~/.codesmith/config.toml` by default); the running session keeps the
+  policy it loaded, so the change applies at the next session start.
   `/cd <path>` moves the session to another working directory — only into the
   current workspace's subtree or a trusted path, so moving is never a way to
   reach an untrusted tree — and `/add-dir <path>` adds that trust entry

@@ -154,8 +154,17 @@ impl ReplHelper {
                 .collect();
             return (!candidates.is_empty()).then_some((start, candidates));
         }
-        let candidates = shell_history_candidates(ctx, word);
-        (!candidates.is_empty()).then_some((start, candidates))
+        // History is keyed on the text typed after the `!`, and the whole
+        // command replaces it. The command-name word carries the `!`, so a
+        // lookup on that word never matched; a later word matched unrelated
+        // commands and replaced them with the whole command.
+        let bang = line.len() - line.trim_start().len() + 1;
+        if bang > pos || bang > line.len() {
+            return None;
+        }
+        let typed = &line[bang..pos];
+        let candidates = shell_history_candidates(ctx, typed);
+        (!candidates.is_empty()).then_some((bang, candidates))
     }
 
     /// `@path` candidates for the word at the cursor, or `None` when the
@@ -216,8 +225,15 @@ impl Completer for ReplHelper {
         // `/model`, … — Tab inserted a command name into a shell line.
         // `complete_shell` returns `None` immediately for non-`!` lines, so
         // trying it first preserves behavior everywhere else.
+        let shell_line = line.trim_start().starts_with('!');
         if let Some(shell) = self.complete_shell(line, pos, ctx) {
             return Ok(shell);
+        }
+        // A shell line's result is final: with no path candidate the word
+        // must not reach command completion (`!ls /mo` offered `/mode`,
+        // `/model`, … — and a unique prefix was inserted into the shell line).
+        if shell_line {
+            return Ok((pos, Vec::new()));
         }
         let pool = self.command_name_pool();
         let disabled = self.disabled_builtin_names();
@@ -727,6 +743,72 @@ mod tests {
 
         let (_, pairs) = helper.complete("plain text", 10, &ctx).expect("none");
         assert!(pairs.is_empty());
+
+        // The fall-through itself: a word that is no command candidate but
+        // an `@` mention is answered by the path index, and a path without
+        // the marker is not.
+        let dir = tempfile::tempdir().expect("temp workspace");
+        std::fs::create_dir_all(dir.path().join("src")).unwrap();
+        std::fs::write(dir.path().join("src/main.rs"), "").unwrap();
+        let helper = ReplHelper::new(
+            Vec::new(),
+            Vec::new(),
+            None,
+            PathIndex::new(dir.path().to_path_buf(), 6, 128),
+            Bindings::shared(),
+            None,
+        );
+        let line = "read @src/ma";
+        let (start, pairs) = helper.complete(line, line.len(), &ctx).expect("mention");
+        assert_eq!(start, "read ".len());
+        assert_eq!(displays(&pairs), ["@src/main.rs"]);
+        let (_, pairs) = helper
+            .complete("read src/ma", 11, &ctx)
+            .expect("no candidates");
+        assert!(pairs.is_empty(), "{:?}", displays(&pairs));
+    }
+
+    /// Found in the review: the command-name word carries the `!`, so the
+    /// history lookup on that word never matched, and a later word matched
+    /// unrelated commands and replaced them with the whole command.
+    #[test]
+    fn a_shell_line_completes_its_command_name_from_history() {
+        use rustyline::history::{DefaultHistory, History};
+        let mut history = DefaultHistory::new();
+        history.add("!git status").unwrap();
+        history.add("!status --verbose").unwrap();
+        let ctx = Context::new(&history);
+        let (start, pairs) = helper(vec![])
+            .complete("!gi", 3, &ctx)
+            .expect("history candidate");
+        assert_eq!(displays(&pairs), ["git status"]);
+        assert_eq!(start, 1, "the replacement is anchored after the `!`");
+        assert_eq!(pairs[0].replacement, "git status ");
+
+        let (_, pairs) = helper(vec![])
+            .complete("!cd st", 6, &ctx)
+            .expect("no candidate");
+        assert!(
+            pairs.is_empty(),
+            "a later word never completes from an unrelated command: {:?}",
+            displays(&pairs)
+        );
+    }
+
+    /// Found in the review: `complete_shell` answers `None` for a word it
+    /// has no candidate for (an absolute path — the index is
+    /// workspace-relative), and that fell through to command completion.
+    #[test]
+    fn a_shell_line_never_falls_through_to_command_completion() {
+        let helper = helper(vec![]);
+        let history = rustyline::history::DefaultHistory::new();
+        let ctx = Context::new(&history);
+
+        let (start, pairs) = helper.complete("!ls /mo", 7, &ctx).expect("shell line");
+        assert!(pairs.is_empty(), "{:?}", displays(&pairs));
+        assert_eq!(start, 7, "nothing is replaced");
+        let (_, pairs) = helper.complete("!ls /hel", 8, &ctx).expect("shell line");
+        assert!(pairs.is_empty(), "{:?}", displays(&pairs));
     }
 
     #[test]

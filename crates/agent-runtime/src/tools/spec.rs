@@ -330,13 +330,6 @@ pub struct ToolContext {
     /// closed with a "no web service attached" error — never a silent
     /// fallback transport.
     pub web_service: Option<Arc<dyn crate::web_service::WebService>>,
-
-    /// Per-session workshop variable store (#548). Holds the raw content of
-    /// the most recent large-tool routing event so the parent can call
-    /// `promote_to_context` later. `None` when the router is disabled.
-    pub workshop_vars: Option<
-        std::sync::Arc<tokio::sync::Mutex<crate::tools::large_output_router::WorkshopVariables>>,
-    >,
 }
 
 impl ToolContext {
@@ -382,7 +375,6 @@ impl ToolContext {
             utility_llm: None,
             assist_llm: None,
             web_service: None,
-            workshop_vars: None,
             registered_skills: Vec::new(),
             skills_dir: None,
         }
@@ -653,6 +645,19 @@ impl ToolContext {
             }
         }
 
+        // A dangling symlink is "not yet existing" to `exists()` (it follows
+        // the link), so the walk below filed it as a fresh name and a later
+        // write followed it — to a target this check never saw, possibly
+        // outside the workspace. Refuse it; the target can be written itself.
+        if !candidate.exists() && std::fs::symlink_metadata(&candidate).is_ok() {
+            let target = std::fs::read_link(&candidate).unwrap_or_default();
+            return Err(ToolError::invalid_input(format!(
+                "'{}' is a dangling symlink to '{}': write the target itself",
+                candidate.display(),
+                target.display()
+            )));
+        }
+
         // For existing paths, use canonicalize directly
         if candidate.exists() {
             let canonical = candidate.canonicalize().map_err(|e| {
@@ -842,17 +847,14 @@ impl ToolContext {
 
     /// Attach the large-output router (#548). When set, tool results that
     /// exceed the configured token threshold are synthesised by a V4-Flash
-    /// sub-agent before being returned to the parent context.
+    /// sub-agent before being returned to the parent context. Only the
+    /// synthesis is kept — nothing stores the raw output.
     #[must_use]
     pub fn with_large_output_router(
         mut self,
         router: crate::tools::large_output_router::LargeOutputRouter,
-        vars: std::sync::Arc<
-            tokio::sync::Mutex<crate::tools::large_output_router::WorkshopVariables>,
-        >,
     ) -> Self {
         self.large_output_router = Some(router);
-        self.workshop_vars = Some(vars);
         self
     }
 
@@ -994,10 +996,16 @@ pub trait ToolSpec: Send + Sync {
     /// Returns the capabilities this tool has.
     fn capabilities(&self) -> Vec<ToolCapability>;
 
-    /// Returns the approval requirement for this tool.
+    /// Returns the approval requirement for this tool. A tool that declares
+    /// [`ToolCapability::RequiresApproval`] and overrides nothing is
+    /// `Required`, as the engine's static fallback reads the same
+    /// capability: reporting `Auto` here let the MCP adapters run inside a
+    /// non-approved sub-agent with no prompt.
     fn approval_requirement(&self) -> ApprovalRequirement {
         let caps = self.capabilities();
-        if caps.contains(&ToolCapability::ExecutesCode) {
+        if caps.contains(&ToolCapability::ExecutesCode)
+            || caps.contains(&ToolCapability::RequiresApproval)
+        {
             ApprovalRequirement::Required
         } else if caps.contains(&ToolCapability::WritesFiles) {
             ApprovalRequirement::Suggest
@@ -1136,6 +1144,23 @@ mod tests {
         // Try to escape workspace
         let result = ctx.resolve_path("/etc/passwd");
         assert!(result.is_err());
+    }
+
+    /// `link -> <outside>/new.sh`, a target that does not exist yet. The
+    /// resolver used to return `<ws>/link` as a fresh name, and a write
+    /// through it created the file outside the workspace.
+    #[cfg(unix)]
+    #[test]
+    fn test_tool_context_resolve_path_refuses_a_dangling_symlink() {
+        let tmp = tempdir().expect("tempdir");
+        let outside = tempdir().expect("tempdir");
+        let ctx = ToolContext::new(tmp.path().to_path_buf());
+        std::os::unix::fs::symlink(outside.path().join("new.sh"), tmp.path().join("link"))
+            .expect("symlink");
+        let err = ctx
+            .resolve_path("link")
+            .expect_err("a dangling symlink must not resolve");
+        assert!(format!("{err}").contains("dangling symlink"), "{err}");
     }
 
     #[test]
@@ -1346,5 +1371,52 @@ mod tests {
     fn test_approval_requirement_default() {
         let level = ApprovalRequirement::default();
         assert_eq!(level, ApprovalRequirement::Auto);
+    }
+
+    /// A tool that only declares `RequiresApproval` — the shape of the MCP
+    /// adapter — reported `Auto`, so a non-approved sub-agent ran it unasked.
+    #[test]
+    fn test_approval_requirement_honours_the_capability() {
+        struct Probe(Vec<ToolCapability>);
+
+        #[async_trait]
+        impl ToolSpec for Probe {
+            fn name(&self) -> &str {
+                "approval_probe"
+            }
+            fn description(&self) -> &str {
+                "probe"
+            }
+            fn input_schema(&self) -> Value {
+                json!({"type": "object"})
+            }
+            fn capabilities(&self) -> Vec<ToolCapability> {
+                self.0.clone()
+            }
+            async fn execute(
+                &self,
+                _input: Value,
+                _context: &ToolContext,
+            ) -> Result<ToolResult, ToolError> {
+                Ok(ToolResult::success("ok"))
+            }
+        }
+
+        assert_eq!(
+            Probe(vec![
+                ToolCapability::Network,
+                ToolCapability::RequiresApproval
+            ])
+            .approval_requirement(),
+            ApprovalRequirement::Required
+        );
+        assert_eq!(
+            Probe(vec![ToolCapability::ReadOnly]).approval_requirement(),
+            ApprovalRequirement::Auto
+        );
+        assert_eq!(
+            Probe(vec![ToolCapability::WritesFiles]).approval_requirement(),
+            ApprovalRequirement::Suggest
+        );
     }
 }

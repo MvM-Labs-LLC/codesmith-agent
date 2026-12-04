@@ -27,6 +27,10 @@
 //!   Compaction rewrites the transcript, so the index is stable only against
 //!   the session file as saved then; `excerpt` is what keeps the line
 //!   readable on its own.
+//! - `model` is the model that wrote the most recent reply (`reported_model`,
+//!   else `last_effective_model`). For `/feedback … N` with `N` > 1 the
+//!   per-reply route is not tracked, so the field is exact for reply #1 and
+//!   is the session's latest model for older ones.
 
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
@@ -163,7 +167,7 @@ fn print_usage() {
 /// Run `/feedback`: parse, address the reply, append the record, say where.
 ///
 /// Borrows the state immutably on purpose — see the module note.
-pub fn feedback(state: &ReplState, arg: &str) {
+pub async fn feedback(state: &ReplState, arg: &str) {
     let Some(Request {
         rating,
         nth_from_last,
@@ -186,14 +190,28 @@ pub fn feedback(state: &ReplState, arg: &str) {
     let record = FeedbackRecord {
         at: chrono::Utc::now().to_rfc3339(),
         session_id: state.current_session_id.clone(),
-        model: state.model.clone(),
+        // The model that wrote the rated reply. An auto-routed session's
+        // selection string is "auto", which says nothing about the model
+        // the rating is about.
+        model: state
+            .reported_model
+            .as_deref()
+            .filter(|model| !model.is_empty())
+            .or(state.last_effective_model.as_deref())
+            .unwrap_or(&state.model)
+            .to_string(),
         message_index: *message_index,
         nth_from_last,
         rating,
         comment,
         excerpt: excerpt(text),
     };
-    let written = ledger_path().and_then(|path| append_to(&path, &record).map(|()| path));
+    // The ledger is a file append: on the blocking pool, not the runtime.
+    let written = tokio::task::spawn_blocking(move || {
+        ledger_path().and_then(|path| append_to(&path, &record).map(|()| path))
+    })
+    .await
+    .unwrap_or_else(|err| Err(anyhow::anyhow!("feedback worker failed: {err}")));
     match written {
         Ok(path) => println!(
             "{}",
@@ -211,6 +229,9 @@ pub fn feedback(state: &ReplState, arg: &str) {
 
 #[cfg(test)]
 mod tests {
+    // Async tests hold the test-env mutex across awaits.
+    #![allow(clippy::await_holding_lock)]
+
     use super::*;
     use crate::models::{ContentBlock, Message};
 
@@ -373,11 +394,12 @@ mod tests {
 
     /// The contract the command exists for: rating a reply changes nothing
     /// the model will see, and the record lands under the feedback dir.
-    #[test]
-    fn a_rating_never_reaches_the_model_context() {
+    #[tokio::test]
+    async fn a_rating_never_reaches_the_model_context() {
         let _lock = codesmith_agent_runtime::test_support::lock_test_env();
         let home = codesmith_agent_runtime::test_support::ScopedCodeSmithHome::new();
         let options = crate::app_state::InteractiveOptions {
+            load_project_presets: false,
             model: "test-model".to_string(),
             workspace: std::env::temp_dir(),
             config_path: None,
@@ -402,7 +424,7 @@ mod tests {
         ]);
         let before = state.api_messages.clone();
 
-        feedback(&state, "down 2 wrong file");
+        feedback(&state, "down 2 wrong file").await;
 
         assert_eq!(
             state.api_messages, before,
@@ -420,6 +442,43 @@ mod tests {
         assert_eq!(record.session_id, None, "unsaved session has no id yet");
     }
 
+    /// An auto-routed session's selection string is "auto": the record
+    /// names the model that wrote the reply instead.
+    #[tokio::test]
+    async fn an_auto_routed_session_records_the_replying_model() {
+        let _lock = codesmith_agent_runtime::test_support::lock_test_env();
+        let home = codesmith_agent_runtime::test_support::ScopedCodeSmithHome::new();
+        let options = crate::app_state::InteractiveOptions {
+            load_project_presets: false,
+            model: "test-model".to_string(),
+            workspace: std::env::temp_dir(),
+            config_path: None,
+            config_profile: None,
+            allow_shell: false,
+            max_subagents: 2,
+            skills_dir: std::env::temp_dir(),
+            memory_path: std::env::temp_dir().join("memory.md"),
+            mcp_config_path: std::env::temp_dir().join("mcp.json"),
+            use_memory: false,
+            start_in_agent_mode: true,
+            yolo: false,
+            resume_session_id: None,
+            initial_input: None,
+        };
+        let mut state = ReplState::new(options, &crate::config::Config::default());
+        state.model = "auto".to_string();
+        state.auto_model = true;
+        state.last_effective_model = Some("deepseek-v4-pro".into());
+        state.api_messages = std::sync::Arc::new(vec![text("user", "q"), text("assistant", "a")]);
+
+        feedback(&state, "up").await;
+
+        let ledger = home.path().join("feedback").join("feedback.jsonl");
+        let body = std::fs::read_to_string(&ledger).expect("ledger written");
+        let record: FeedbackRecord = serde_json::from_str(body.trim()).expect("record parses");
+        assert_eq!(record.model, "deepseek-v4-pro");
+    }
+
     #[test]
     fn excerpts_flatten_whitespace_and_cap_length() {
         assert_eq!(excerpt("  one   two\nthree\tfour  "), "one two three four");
@@ -430,11 +489,12 @@ mod tests {
         assert!(cut.ends_with('…'));
     }
 
-    #[test]
-    fn usage_and_out_of_range_never_write_a_ledger() {
+    #[tokio::test]
+    async fn usage_and_out_of_range_never_write_a_ledger() {
         let _lock = codesmith_agent_runtime::test_support::lock_test_env();
         let home = codesmith_agent_runtime::test_support::ScopedCodeSmithHome::new();
         let options = crate::app_state::InteractiveOptions {
+            load_project_presets: false,
             model: "test-model".to_string(),
             workspace: std::env::temp_dir(),
             config_path: None,
@@ -453,11 +513,11 @@ mod tests {
         let mut state = ReplState::new(options, &crate::config::Config::default());
         assert!(state.api_messages.is_empty());
 
-        feedback(&state, "sideways"); // not up/down → usage
-        feedback(&state, "up 0"); // reply #0 does not exist → usage
-        feedback(&state, "up"); // valid rating, but no replies yet → addressed error
+        feedback(&state, "sideways").await; // not up/down → usage
+        feedback(&state, "up 0").await; // reply #0 does not exist → usage
+        feedback(&state, "up").await; // valid rating, but no replies yet → addressed error
         state.api_messages = std::sync::Arc::new(vec![text("user", "q"), text("assistant", "a")]);
-        feedback(&state, "up 9 too far"); // reply #9 does not exist → addressed error
+        feedback(&state, "up 9 too far").await; // reply #9 does not exist → addressed error
 
         assert!(
             !home.path().join("feedback").join("feedback.jsonl").exists(),

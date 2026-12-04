@@ -21,8 +21,7 @@ use crate::tools::task_v2::{SharedTaskV2Manager, TaskV2Record, TaskV2Status};
 use crate::tools::team::protocol_handlers::{PermissionDecision, SharedPermissionRequestRegistry};
 use crate::tools::team::{
     IdleReason, StructuredProtocolMessage, TeammateMessage, is_structured_protocol_message,
-    mark_messages_as_read, parse_structured_protocol_from, read_unread_messages, team_lead_name,
-    write_to_mailbox,
+    parse_structured_protocol_from, take_unread_messages, team_lead_name, write_to_mailbox,
 };
 
 // ---------------------------------------------------------------------------
@@ -67,7 +66,12 @@ pub struct TeammateRuntime {
     pub cancel_token: CancellationToken,
     pub task_v2_manager: SharedTaskV2Manager,
     pub initial_prompt: String,
-    /// Current permission mode, updated by ModeSetRequest and PlanApprovalResponse.
+    /// Permission mode recorded by ModeSetRequest and by an approved
+    /// PlanApprovalResponse.
+    ///
+    /// Known limitation: recorded, not enforced. Nothing reads it when the
+    /// teammate's prompts run, so the mode never reaches the sub-agent run;
+    /// the sending side says so in its result.
     pub permission_mode: String,
     /// Registry for pending permission requests awaiting leader approval.
     pub permission_registry: SharedPermissionRequestRegistry,
@@ -167,8 +171,7 @@ pub fn scan_inbox_with_priority(
     agent_name: &str,
     team_name: &str,
 ) -> anyhow::Result<PriorityInboxResult> {
-    let unread = read_unread_messages(agent_name, team_name)?;
-    mark_messages_as_read(agent_name, team_name)?;
+    let unread = take_unread_messages(agent_name, team_name)?;
 
     let mut result = PriorityInboxResult::default();
 
@@ -304,12 +307,23 @@ pub async fn try_claim_next_task(
     agent_name: &str,
     task_v2_manager: &SharedTaskV2Manager,
 ) -> Option<TaskV2Record> {
+    try_claim_next_task_skipping(agent_name, task_v2_manager, &Default::default()).await
+}
+
+/// [`try_claim_next_task`] that also skips the ids in `skip` — the tasks
+/// this teammate gave up after `MAX_TASK_ATTEMPTS` failed runs.
+pub async fn try_claim_next_task_skipping(
+    agent_name: &str,
+    task_v2_manager: &SharedTaskV2Manager,
+    skip: &std::collections::HashSet<String>,
+) -> Option<TaskV2Record> {
+    let skip = skip.clone();
     // The manager's calls are blocking fs+flock under a std Mutex (never
     // held across an await), so the whole claim runs off the runtime
     // worker thread.
     let manager = task_v2_manager.clone();
     let agent = agent_name.to_string();
-    tokio::task::spawn_blocking(move || claim_next_task_blocking(&agent, &manager))
+    tokio::task::spawn_blocking(move || claim_next_task_blocking(&agent, &manager, &skip))
         .await
         .ok()
         .flatten()
@@ -319,6 +333,7 @@ pub async fn try_claim_next_task(
 fn claim_next_task_blocking(
     agent_name: &str,
     task_v2_manager: &SharedTaskV2Manager,
+    skip: &std::collections::HashSet<String>,
 ) -> Option<TaskV2Record> {
     let mut manager = task_v2_manager.lock().unwrap_or_else(|e| e.into_inner());
 
@@ -341,6 +356,9 @@ fn claim_next_task_blocking(
 
     // Find first pending, unassigned, unblocked task.
     for task in &tasks {
+        if skip.contains(&task.id) {
+            continue;
+        }
         if task.status != TaskV2Status::Pending {
             continue;
         }
@@ -427,6 +445,14 @@ pub enum WaitResult {
 /// Wait for next prompt, shutdown, or available task.
 /// Polls every 500ms with priority checks.
 pub async fn wait_for_next_prompt_or_shutdown(rt: &mut TeammateRuntime) -> WaitResult {
+    wait_for_next_prompt_or_shutdown_skipping(rt, &Default::default()).await
+}
+
+/// [`wait_for_next_prompt_or_shutdown`] that never claims the ids in `skip`.
+pub async fn wait_for_next_prompt_or_shutdown_skipping(
+    rt: &mut TeammateRuntime,
+    skip: &std::collections::HashSet<String>,
+) -> WaitResult {
     let mut interval = tokio::time::interval(Duration::from_millis(500));
     let mut scan_failures: u32 = 0;
 
@@ -538,7 +564,9 @@ pub async fn wait_for_next_prompt_or_shutdown(rt: &mut TeammateRuntime) -> WaitR
         }
 
         // Try to claim a task if idle.
-        if let Some(task) = try_claim_next_task(&rt.agent_name, &rt.task_v2_manager).await {
+        if let Some(task) =
+            try_claim_next_task_skipping(&rt.agent_name, &rt.task_v2_manager, skip).await
+        {
             return WaitResult::TaskClaimed(task);
         }
     }
@@ -614,8 +642,7 @@ pub fn process_inbox_messages(
     agent_name: &str,
     team_name: &str,
 ) -> anyhow::Result<(Vec<StructuredProtocolMessage>, Vec<TeammateMessage>)> {
-    let unread = read_unread_messages(agent_name, team_name)?;
-    mark_messages_as_read(agent_name, team_name)?;
+    let unread = take_unread_messages(agent_name, team_name)?;
 
     let mut protocol_msgs = Vec::new();
     let mut text_msgs = Vec::new();
@@ -759,6 +786,47 @@ pub async fn handle_shutdown_request(
     })
 }
 
+/// Answer the lead when a shutdown request could not be evaluated. The
+/// scanner has already marked the request read, so a teammate that just
+/// keeps working leaves the lead waiting on a request id that is never
+/// answered; the busy case writes a rejection, and so does this one.
+pub async fn reject_shutdown_request(rt: &TeammateRuntime, request_id: &str, err: &anyhow::Error) {
+    let now = chrono::Utc::now().to_rfc3339();
+    let protocol = StructuredProtocolMessage::ShutdownRejected {
+        request_id: request_id.to_string(),
+        from: rt.agent_name.clone(),
+        reason: format!("shutdown deferred: {err:#}"),
+        timestamp: now.clone(),
+    };
+    let text = match serde_json::to_string(&protocol) {
+        Ok(text) => text,
+        Err(err) => {
+            crate::logging::warn(format!(
+                "teammate '{}' could not answer shutdown request {request_id}: {err}",
+                rt.agent_name
+            ));
+            return;
+        }
+    };
+    let msg = TeammateMessage {
+        from: rt.agent_name.clone(),
+        text,
+        timestamp: now,
+        read: false,
+        color: None,
+        summary: Some("shutdown deferred".to_string()),
+    };
+    let team = rt.team_name.clone();
+    let written =
+        tokio::task::spawn_blocking(move || write_to_mailbox(team_lead_name(), &team, msg)).await;
+    if !matches!(written, Ok(Ok(()))) {
+        crate::logging::warn(format!(
+            "teammate '{}' could not answer shutdown request {request_id}: the lead's mailbox is unwritable",
+            rt.agent_name
+        ));
+    }
+}
+
 /// Format a prompt from a PriorityInboxResult.
 fn format_prompt_from_inbox(inbox: &PriorityInboxResult) -> String {
     let mut parts = Vec::new();
@@ -892,6 +960,20 @@ async fn record_task_error(rt: &TeammateRuntime, task_id: &str, error: &str) {
 // Teammate Loop
 // ---------------------------------------------------------------------------
 
+/// Failed runs of one task this teammate attempts before it leaves the task
+/// for someone else. A repeating failure (an auth or config error) was
+/// re-claimed with no pause and no bound.
+const MAX_TASK_ATTEMPTS: u32 = 3;
+/// Base of the wait before a retry; multiplied by the attempts so far.
+const TASK_RETRY_BACKOFF: Duration = Duration::from_secs(5);
+
+/// How long to wait before attempt number `attempts + 1`, or `None` once
+/// this teammate gives the task up.
+#[must_use]
+fn retry_backoff(attempts: u32) -> Option<Duration> {
+    (attempts < MAX_TASK_ATTEMPTS).then(|| TASK_RETRY_BACKOFF.saturating_mul(attempts.max(1)))
+}
+
 /// Run the teammate's continuous prompt loop.
 ///
 /// State machine:
@@ -907,12 +989,17 @@ pub async fn run_teammate_loop(mut rt: TeammateRuntime) -> TeammateResult {
         match execute_teammate_prompt(&rt, rt.initial_prompt.clone()).await {
             Ok(result_summary) => {
                 summary = result_summary.clone();
-                let _ = send_idle_notification(
+                if let Err(err) = send_idle_notification(
                     &rt.agent_name,
                     &rt.team_name,
                     result_summary.or_else(|| Some("initial prompt complete".to_string())),
                     None,
-                );
+                ) {
+                    crate::logging::warn(format!(
+                        "teammate '{}' could not send its idle notification: {err:#}",
+                        rt.agent_name
+                    ));
+                }
             }
             Err(error) => {
                 summary = Some(format!("initial prompt failed: {error}"));
@@ -927,12 +1014,23 @@ pub async fn run_teammate_loop(mut rt: TeammateRuntime) -> TeammateResult {
     // writes overwritten by a trailing `state = Idle` (hidden behind
     // `#![allow(unused_assignments)]`), so the loop could never report
     // `Active` externally.
+    // A task whose run keeps failing must not be re-claimed in a hot loop:
+    // the wait returns its first tick at once, so each retry was immediate
+    // and unbounded. Attempts are counted per task, spaced, and stop at
+    // `MAX_TASK_ATTEMPTS` — the task stays Pending for another teammate.
+    let mut task_attempts: std::collections::HashMap<String, u32> =
+        std::collections::HashMap::new();
     let final_state = loop {
         if rt.cancel_token.is_cancelled() {
             break TeammateState::Terminated;
         }
 
-        let wait_result = wait_for_next_prompt_or_shutdown(&mut rt).await;
+        let given_up: std::collections::HashSet<String> = task_attempts
+            .iter()
+            .filter(|(_, attempts)| **attempts >= MAX_TASK_ATTEMPTS)
+            .map(|(id, _)| id.clone())
+            .collect();
+        let wait_result = wait_for_next_prompt_or_shutdown_skipping(&mut rt, &given_up).await;
 
         match wait_result {
             WaitResult::Aborted => break TeammateState::Terminated,
@@ -946,21 +1044,31 @@ pub async fn run_teammate_loop(mut rt: TeammateRuntime) -> TeammateResult {
                     match execute_teammate_prompt(&rt, pending_prompt).await {
                         Ok(result_summary) => {
                             summary = result_summary.clone();
-                            let _ = send_idle_notification(
+                            if let Err(err) = send_idle_notification(
                                 &rt.agent_name,
                                 &rt.team_name,
                                 result_summary.or_else(|| Some("messages handled".to_string())),
                                 None,
-                            );
+                            ) {
+                                crate::logging::warn(format!(
+                                    "teammate '{}' could not send its idle notification: {err:#}",
+                                    rt.agent_name
+                                ));
+                            }
                         }
                         Err(error) => {
                             summary = Some(format!("message handling failed: {error}"));
-                            let _ = send_idle_notification(
+                            if let Err(err) = send_idle_notification(
                                 &rt.agent_name,
                                 &rt.team_name,
                                 summary.clone(),
                                 None,
-                            );
+                            ) {
+                                crate::logging::warn(format!(
+                                    "teammate '{}' could not send its idle notification: {err:#}",
+                                    rt.agent_name
+                                ));
+                            }
                         }
                     }
                 }
@@ -971,15 +1079,41 @@ pub async fn run_teammate_loop(mut rt: TeammateRuntime) -> TeammateResult {
                         // Release owned tasks before exiting — the manager
                         // provides `unassign_teammate_tasks` for exactly
                         // this; skipping it stranded owned tasks.
-                        {
-                            let mut manager =
-                                rt.task_v2_manager.lock().unwrap_or_else(|e| e.into_inner());
-                            let _ = manager.unassign_teammate_tasks(&rt.agent_name);
+                        // Release on the blocking pool (the call takes the
+                        // cross-process task lock) and say so when it fails:
+                        // a teammate that exits with tasks still owned leaves
+                        // them stranded.
+                        let manager = rt.task_v2_manager.clone();
+                        let agent = rt.agent_name.clone();
+                        let released = tokio::task::spawn_blocking(move || {
+                            manager
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner())
+                                .unassign_teammate_tasks(&agent)
+                        })
+                        .await
+                        .unwrap_or_else(|err| Err(err.into()));
+                        if let Err(err) = released {
+                            crate::logging::warn(format!(
+                                "teammate '{}' exited after shutdown approval but failed to release its tasks: {err:#}",
+                                rt.agent_name
+                            ));
                         }
                         break TeammateState::ShutdownApproved;
                     }
-                    // Rejected or handler error: the teammate keeps working.
-                    _ => continue,
+                    // Rejected: the handler already told the lead.
+                    Ok(_) => continue,
+                    // The handler could not evaluate the request (the task
+                    // store was unreadable): the lead is answered anyway, or
+                    // it waits forever on a request the scanner consumed.
+                    Err(err) => {
+                        crate::logging::warn(format!(
+                            "teammate '{}' could not evaluate shutdown request {}: {err:#}",
+                            rt.agent_name, entry.request_id
+                        ));
+                        reject_shutdown_request(&rt, &entry.request_id, &err).await;
+                        continue;
+                    }
                 }
             }
             WaitResult::NewMessage(inbox) => {
@@ -990,21 +1124,31 @@ pub async fn run_teammate_loop(mut rt: TeammateRuntime) -> TeammateResult {
                 match execute_teammate_prompt(&rt, prompt).await {
                     Ok(result_summary) => {
                         summary = result_summary.clone();
-                        let _ = send_idle_notification(
+                        if let Err(err) = send_idle_notification(
                             &rt.agent_name,
                             &rt.team_name,
                             result_summary.or_else(|| Some("message handled".to_string())),
                             None,
-                        );
+                        ) {
+                            crate::logging::warn(format!(
+                                "teammate '{}' could not send its idle notification: {err:#}",
+                                rt.agent_name
+                            ));
+                        }
                     }
                     Err(error) => {
                         summary = Some(format!("message handling failed: {error}"));
-                        let _ = send_idle_notification(
+                        if let Err(err) = send_idle_notification(
                             &rt.agent_name,
                             &rt.team_name,
                             summary.clone(),
                             None,
-                        );
+                        ) {
+                            crate::logging::warn(format!(
+                                "teammate '{}' could not send its idle notification: {err:#}",
+                                rt.agent_name
+                            ));
+                        }
                     }
                 }
             }
@@ -1015,24 +1159,47 @@ pub async fn run_teammate_loop(mut rt: TeammateRuntime) -> TeammateResult {
                 );
                 match execute_teammate_prompt(&rt, prompt).await {
                     Ok(result_summary) => {
+                        task_attempts.remove(&task.id);
                         summary = result_summary.clone();
                         mark_task_completed(&rt, &task.id, summary.as_deref()).await;
-                        let _ = send_idle_notification(
+                        if let Err(err) = send_idle_notification(
                             &rt.agent_name,
                             &rt.team_name,
                             result_summary.or_else(|| Some("task complete".to_string())),
                             Some(task.id),
-                        );
+                        ) {
+                            crate::logging::warn(format!(
+                                "teammate '{}' could not send its idle notification: {err:#}",
+                                rt.agent_name
+                            ));
+                        }
                     }
                     Err(error) => {
+                        let attempts = task_attempts.entry(task.id.clone()).or_default();
+                        *attempts += 1;
                         summary = Some(format!("task failed: {error}"));
                         record_task_error(&rt, &task.id, &error).await;
-                        let _ = send_idle_notification(
-                            &rt.agent_name,
-                            &rt.team_name,
-                            summary.clone(),
-                            Some(task.id),
-                        );
+                        // One notification per attempt, and none once this
+                        // teammate gave the task up.
+                        if let Some(backoff) = retry_backoff(*attempts) {
+                            if let Err(err) = send_idle_notification(
+                                &rt.agent_name,
+                                &rt.team_name,
+                                summary.clone(),
+                                Some(task.id),
+                            ) {
+                                crate::logging::warn(format!(
+                                    "teammate '{}' could not send its idle notification: {err:#}",
+                                    rt.agent_name
+                                ));
+                            }
+                            // The next wait's first tick fires at once; a
+                            // shutdown still interrupts the pause.
+                            tokio::select! {
+                                _ = tokio::time::sleep(backoff) => {}
+                                _ = rt.cancel_token.cancelled() => {}
+                            }
+                        }
                     }
                 }
             }
@@ -1574,6 +1741,37 @@ mod tests {
 
     // ---- task claiming + lifecycle state machine on tempdir stores ----
 
+    /// A failing task is retried a bounded, spaced number of times, then
+    /// left for another teammate: the next wait must not claim it again.
+    #[test]
+    fn retry_backoff_is_bounded_and_spaced() {
+        assert_eq!(retry_backoff(0), Some(Duration::from_secs(5)));
+        assert_eq!(retry_backoff(1), Some(Duration::from_secs(5)));
+        assert_eq!(retry_backoff(2), Some(Duration::from_secs(10)));
+        assert_eq!(retry_backoff(MAX_TASK_ATTEMPTS), None, "no fourth attempt");
+    }
+
+    #[tokio::test]
+    async fn a_task_this_teammate_gave_up_is_not_claimed_again() {
+        let _guard = lock_test_env();
+        let _home = ScopedCodeSmithHome::new();
+        create_team_file(&wide_team_file("giveup-team")).expect("team");
+        let tasks = shared_tasks("giveup-team");
+        let doomed = create_task(&tasks, "doomed", None, Vec::new());
+
+        let skip: std::collections::HashSet<String> = [doomed].into_iter().collect();
+        assert!(
+            try_claim_next_task_skipping("worker1", &tasks, &skip)
+                .await
+                .is_none(),
+            "a task in the skip set is never claimed"
+        );
+        assert!(
+            try_claim_next_task("worker1", &tasks).await.is_some(),
+            "without the skip set it is claimable (left Pending for others)"
+        );
+    }
+
     fn shared_tasks(team: &str) -> SharedTaskV2Manager {
         crate::tools::task_v2::new_shared_task_v2_manager(team).expect("task manager")
     }
@@ -1766,6 +1964,29 @@ mod tests {
                 .any(|msg| msg.text.contains("shutdown_rejected")
                     && msg.text.contains("pending work")),
             "rejection lands with the reason"
+        );
+    }
+
+    /// A shutdown request the handler could not evaluate must still be
+    /// answered: the scanner marked it read, so silence leaves the lead
+    /// waiting on that request id forever.
+    #[tokio::test]
+    async fn a_shutdown_request_that_cannot_be_evaluated_is_still_answered() {
+        let _guard = lock_test_env();
+        let _home = ScopedCodeSmithHome::new();
+        create_team_file(&wide_team_file("sd-defer")).expect("team");
+        let rt = teammate_runtime("sd-defer", "worker1", shared_tasks("sd-defer"));
+
+        reject_shutdown_request(&rt, "req-9", &anyhow::anyhow!("task state unknown")).await;
+
+        let lead = crate::tools::team::teammate_mailbox::read_mailbox(team_lead_name(), "sd-defer")
+            .expect("lead");
+        assert!(
+            lead.iter().any(|msg| msg.text.contains("shutdown_rejected")
+                && msg.text.contains("req-9")
+                && msg.text.contains("shutdown deferred")),
+            "the lead learns the request was deferred: {:?}",
+            lead.iter().map(|m| m.text.as_str()).collect::<Vec<_>>()
         );
     }
 

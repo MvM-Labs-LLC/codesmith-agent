@@ -1,5 +1,5 @@
 use std::net::SocketAddr;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use anyhow::{Result, bail};
@@ -66,11 +66,12 @@ impl std::fmt::Debug for AppServerOptions {
 struct AppState {
     config_path: Option<PathBuf>,
     config: Arc<RwLock<codesmith_config::ConfigToml>>,
-    /// Shared runtime. Every `Runtime` method takes `&self` (the
-    /// running-thread table and its state store are behind an internal
+    /// Shared runtime. Every handler-reachable `Runtime` method takes `&self`
+    /// (the running-thread table and its state store are behind an internal
     /// mutex), so handlers run concurrently with no process-global lock:
-    /// hook emission, tool dispatch, MCP startup, and job reads overlap,
-    /// and only thread-table mutations serialize against each other.
+    /// hook emission, tool dispatch, MCP startup, and job reads overlap, and
+    /// only thread-table mutations serialize against each other. The job
+    /// mutators take `&mut self` and are not reachable through this `Arc`.
     runtime: Arc<Runtime>,
     registry: ModelRegistry,
     auth_token: Option<String>,
@@ -348,15 +349,15 @@ fn build_state(
     let config = store.config.clone();
     let registry = ModelRegistry::default();
 
-    let state_db_path = config_path
-        .as_ref()
-        .and_then(|p| p.parent().map(|parent| parent.join("state.db")));
-    let state_store = StateStore::open(state_db_path)?;
+    let (state_db_path, hook_log_path) = state_store_paths(
+        &codesmith_config::codesmith_home()?,
+        config_path.as_deref(),
+        // Only the lookup of a legacy `./.codesmith/events.jsonl` needs the
+        // launch directory, so one that cannot be read is not fatal.
+        std::env::current_dir().ok().as_deref(),
+    );
+    let state_store = StateStore::open(Some(state_db_path))?;
 
-    let hook_log_path = config_path
-        .as_ref()
-        .and_then(|p| p.parent().map(|parent| parent.join("events.jsonl")))
-        .unwrap_or_else(|| PathBuf::from(".codesmith/events.jsonl"));
     let unix_socket_path = config
         .hook_sinks
         .as_ref()
@@ -382,6 +383,98 @@ fn build_state(
         auth_token,
         config_write: Arc::new(tokio::sync::Mutex::new(())),
     })
+}
+
+/// Where the app server keeps its thread database and its hook log: both
+/// under `home` (`$CODESMITH_HOME`, default `~/.codesmith/`) — `--config`
+/// selects the config file only, never the state location.
+///
+/// Earlier versions put both next to the `--config` file, or, without one,
+/// wrote the log to `.codesmith/events.jsonl` in the launch directory (the
+/// database already used the location above). A legacy file whose place under
+/// `home` is still free moves there once; one whose place is taken, or that
+/// cannot move, stays put and is reported on stderr. Nothing is overwritten.
+fn state_store_paths(
+    home: &Path,
+    config_path: Option<&Path>,
+    launch_dir: Option<&Path>,
+) -> (PathBuf, PathBuf) {
+    let state_db_path = home.join("state.db");
+    let hook_log_path = home.join("events.jsonl");
+    // A legacy file can only move into an existing home; `StateStore::open`
+    // reports a home it cannot create.
+    let _ = std::fs::create_dir_all(home);
+    match config_path {
+        Some(config) => {
+            if let Some(dir) = config.parent() {
+                // The WAL holds transactions a killed process never
+                // checkpointed into `state.db`: it travels with the database,
+                // or they are lost.
+                if adopt_legacy_file(&dir.join("state.db"), &state_db_path) {
+                    for sidecar in ["state.db-wal", "state.db-shm"] {
+                        adopt_legacy_file(&dir.join(sidecar), &home.join(sidecar));
+                    }
+                }
+                adopt_legacy_file(&dir.join("events.jsonl"), &hook_log_path);
+            }
+        }
+        None => {
+            if let Some(dir) = launch_dir {
+                adopt_legacy_file(&dir.join(".codesmith").join("events.jsonl"), &hook_log_path);
+            }
+        }
+    }
+    (state_db_path, hook_log_path)
+}
+
+/// Move the legacy file `legacy` onto `target`, and report whether the file
+/// now sits at `target`.
+///
+/// A `target` that already holds another file is never overwritten, and a
+/// `legacy` that cannot move is left in place: both print a warning, so no
+/// old state is ignored silently.
+fn adopt_legacy_file(legacy: &Path, target: &Path) -> bool {
+    match std::fs::metadata(legacy) {
+        Ok(meta) if meta.is_file() => {}
+        // Nothing to migrate (a directory of that name is not ours to move).
+        Ok(_) => return false,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return false,
+        Err(err) => {
+            eprintln!(
+                "warning: app-server cannot inspect the legacy {}: {err}",
+                legacy.display()
+            );
+            return false;
+        }
+    }
+    let already_home = match (legacy.canonicalize(), target.canonicalize()) {
+        (Ok(from), Ok(to)) => from == to,
+        _ => false,
+    };
+    if already_home {
+        return true;
+    }
+    if target.try_exists().unwrap_or(false) {
+        eprintln!(
+            "warning: app-server did not move the legacy {}: {} already exists, \
+             and that is the file in use",
+            legacy.display(),
+            target.display()
+        );
+        return false;
+    }
+    match std::fs::rename(legacy, target) {
+        Ok(()) => true,
+        Err(err) => {
+            eprintln!(
+                "warning: app-server could not move the legacy {} to {}: {err}; \
+                 it was left in place",
+                legacy.display(),
+                target.display()
+            );
+            false
+        }
+    }
 }
 
 fn resolve_auth_token(options: &AppServerOptions) -> Result<Option<String>> {
@@ -1120,15 +1213,27 @@ mod tests {
 
     fn app_with_config(auth_token: Option<&str>) -> (Router, tempfile::TempDir) {
         let tmp = tempfile::tempdir().expect("tempdir");
-        let config_path = tmp.path().join("config.toml");
-        fs::write(&config_path, "api_key = \"sk-codesmith-test-secret\"\n").expect("write config");
-        let state = build_state(
-            Some(config_path),
-            auth_token.map(std::string::ToString::to_string),
+        fs::write(
+            tmp.path().join("config.toml"),
+            "api_key = \"sk-codesmith-test-secret\"\n",
+        )
+        .expect("write config");
+        let state = build_state_in_scratch_home(tmp.path(), auth_token.map(str::to_string));
+        (app_router(state, &[]), tmp)
+    }
+
+    /// `build_state` with `--config <dir>/config.toml` under a scratch
+    /// `CODESMITH_HOME`: `state.db` and `events.jsonl` live there now, so the
+    /// call must not reach the real home. The config shares the directory,
+    /// which makes its legacy state location the new one.
+    fn build_state_in_scratch_home(dir: &Path, auth_token: Option<String>) -> AppState {
+        let _env = ScopedCodeSmithHome::set(dir, None);
+        build_state(
+            Some(dir.join("config.toml")),
+            auth_token,
             AppTransport::Http,
         )
-        .expect("state");
-        (app_router(state, &[]), tmp)
+        .expect("state")
     }
 
     async fn response_body_json(response: Response) -> Value {
@@ -1230,7 +1335,7 @@ mod tests {
 
     #[tokio::test]
     async fn stdio_transport_keeps_raw_config_get_for_legacy_clients() {
-        let state = build_state(None, None, AppTransport::Http).expect("state");
+        let (state, _tmp) = state_with_config();
         {
             let mut cfg = state.config.write().await;
             cfg.api_key = Some("sk-codesmith-test-secret".to_string());
@@ -1264,20 +1369,6 @@ mod tests {
     }
 
     #[test]
-    fn auth_token_generated_when_none_provided() {
-        let options = AppServerOptions {
-            listen: "127.0.0.1:0".parse().expect("addr"),
-            config_path: None,
-            auth_token: None,
-            insecure_no_auth: false,
-            cors_origins: Vec::new(),
-        };
-        let token = resolve_auth_token(&options).unwrap();
-        assert!(token.is_some());
-        assert!(token.unwrap().starts_with("cwapp_"));
-    }
-
-    #[test]
     fn auth_token_explicit_is_preserved() {
         let options = AppServerOptions {
             listen: "127.0.0.1:0".parse().expect("addr"),
@@ -1305,25 +1396,63 @@ mod tests {
 
     // ── cors_layer ─────────────────────────────────────────────────────
 
-    #[test]
-    fn cors_layer_includes_default_origins() {
-        let layer = cors_layer(&[]);
-        // Just verify it doesn't panic and creates successfully
-        let _ = layer;
+    /// Send a GET carrying `Origin` through a router with `layer` and return
+    /// the `Access-Control-Allow-Origin` header it is answered with, if any.
+    /// `CorsLayer` has no reader for the origins it was built with, so the
+    /// wire is the only honest place to look.
+    async fn allow_origin_for(layer: CorsLayer, origin: &str) -> Option<String> {
+        let app = Router::new().route("/healthz", get(healthz)).layer(layer);
+        let response = app
+            .oneshot(
+                Request::builder()
+                    .method(Method::GET)
+                    .uri("/healthz")
+                    .header(header::ORIGIN, origin)
+                    .body(Body::empty())
+                    .expect("request"),
+            )
+            .await
+            .expect("response");
+        response
+            .headers()
+            .get(header::ACCESS_CONTROL_ALLOW_ORIGIN)
+            .and_then(|value| value.to_str().ok())
+            .map(str::to_string)
     }
 
-    #[test]
-    fn cors_layer_adds_extra_origins() {
+    #[tokio::test]
+    async fn cors_layer_includes_default_origins() {
+        for origin in ["http://localhost:5173", "tauri://localhost"] {
+            assert_eq!(
+                allow_origin_for(cors_layer(&[]), origin).await.as_deref(),
+                Some(origin),
+                "a default origin must be allowed"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn cors_layer_adds_extra_origins() {
         let extras = vec!["https://example.com".to_string()];
-        let layer = cors_layer(&extras);
-        let _ = layer;
-    }
-
-    #[test]
-    fn cors_layer_skips_empty_origins() {
-        let extras = vec!["".to_string(), "  ".to_string()];
-        let layer = cors_layer(&extras);
-        let _ = layer;
+        // The grant comes from the extra entry: without it the same origin is
+        // refused, and the defaults keep their grants alongside it.
+        assert_eq!(
+            allow_origin_for(cors_layer(&extras), "https://example.com")
+                .await
+                .as_deref(),
+            Some("https://example.com")
+        );
+        assert!(
+            allow_origin_for(cors_layer(&[]), "https://example.com")
+                .await
+                .is_none()
+        );
+        assert_eq!(
+            allow_origin_for(cors_layer(&extras), "http://localhost:5173")
+                .await
+                .as_deref(),
+            Some("http://localhost:5173")
+        );
     }
 
     // ── JsonRpc helpers ────────────────────────────────────────────────
@@ -1428,7 +1557,7 @@ mod tests {
     /// handler serialized behind the single global runtime mutex.
     #[tokio::test]
     async fn read_handlers_are_not_blocked_by_a_slow_write_handler() {
-        let mut state = build_state(None, None, AppTransport::Http).expect("state");
+        let (mut state, _tmp) = state_with_config();
         {
             let mut hooks = codesmith_hooks::HookDispatcher::default();
             hooks.add_sink(Arc::new(StallingSink(std::time::Duration::from_millis(
@@ -1474,8 +1603,7 @@ mod tests {
         let tmp = tempfile::tempdir().expect("tempdir");
         let config_path = tmp.path().join("config.toml");
         fs::write(&config_path, "api_key = \"sk-a\"\n").expect("write config");
-        let state =
-            build_state(Some(config_path.clone()), None, AppTransport::Http).expect("state");
+        let state = build_state_in_scratch_home(tmp.path(), None);
 
         // An external edit lands after this process loaded its config.
         fs::write(
@@ -1507,9 +1635,12 @@ mod tests {
 
     fn state_with_config() -> (AppState, tempfile::TempDir) {
         let tmp = tempfile::tempdir().expect("tempdir");
-        let config_path = tmp.path().join("config.toml");
-        fs::write(&config_path, "api_key = \"sk-codesmith-test-secret\"\n").expect("write config");
-        let state = build_state(Some(config_path), None, AppTransport::Http).expect("state");
+        fs::write(
+            tmp.path().join("config.toml"),
+            "api_key = \"sk-codesmith-test-secret\"\n",
+        )
+        .expect("write config");
+        let state = build_state_in_scratch_home(tmp.path(), None);
         (state, tmp)
     }
 
@@ -2197,11 +2328,26 @@ mod tests {
         assert_eq!(body["data"]["value"], "sk-c***cret");
     }
 
-    #[test]
-    fn cors_layer_ignores_invalid_extra_origin() {
-        // A space makes the header value invalid; the branch warns and skips.
-        let extras = vec!["https://bad origin".to_string()];
-        let _ = cors_layer(&extras);
+    #[tokio::test]
+    async fn cors_layer_ignores_invalid_extra_origin() {
+        // A control character is what a header value cannot hold. (A space
+        // it accepts, and such an origin then simply never matches.) The
+        // entry is skipped (the branch warns) and the valid entry after it
+        // still lands.
+        let extras = vec![
+            "https://bad\norigin".to_string(),
+            "https://good.example".to_string(),
+        ];
+        assert!(
+            HeaderValue::from_str("https://bad\norigin").is_err(),
+            "the fixture must be no header value"
+        );
+        assert_eq!(
+            allow_origin_for(cors_layer(&extras), "https://good.example")
+                .await
+                .as_deref(),
+            Some("https://good.example")
+        );
     }
 
     // ── auth token resolution / generated token file ────────────────────
@@ -2444,16 +2590,175 @@ mod tests {
     #[test]
     fn build_state_registers_unix_socket_hook_sink_when_configured() {
         let tmp = tempfile::tempdir().expect("tempdir");
-        let config_path = tmp.path().join("config.toml");
         fs::write(
-            &config_path,
+            tmp.path().join("config.toml"),
             "api_key = \"sk-codesmith-test-secret\"\n\n[hook_sinks]\nunix_socket_path = \"/tmp/cw-hook-test.sock\"\n",
         )
         .expect("write config");
-        // Construction succeeds; the sink connects lazily per emit and
-        // skips silently when no listener owns the socket.
-        let _state =
-            build_state(Some(config_path), None, AppTransport::Http).expect("state with hook sink");
+        // The sink connects lazily per emit and drops the event when no
+        // listener owns the socket, but it is registered: HTTP carries the
+        // stdout mirror and the jsonl log, plus the configured socket sink.
+        let state = build_state_in_scratch_home(tmp.path(), None);
+        assert_eq!(state.runtime.hooks.sink_count(), 3);
+    }
+
+    // ── state location and legacy migration ─────────────────────────────
+
+    fn write_fixture(path: &Path, body: &str) {
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent).expect("create fixture dir");
+        }
+        fs::write(path, body).expect("write fixture");
+    }
+
+    fn read_fixture(path: &Path) -> String {
+        fs::read_to_string(path).expect("read fixture")
+    }
+
+    /// `state.db` and `events.jsonl` live under `$CODESMITH_HOME` whatever
+    /// `--config` says, and the legacy copies next to the config file move
+    /// there before the store opens on them.
+    #[tokio::test]
+    async fn build_state_keeps_state_and_hook_log_under_codesmith_home() {
+        let home = tempfile::tempdir().expect("home");
+        let home_path = home.path().to_path_buf();
+        let legacy = tempfile::tempdir().expect("legacy dir");
+        let config_path = legacy.path().join("config.toml");
+        write_fixture(&config_path, "api_key = \"sk-codesmith-test-secret\"\n");
+        write_fixture(&legacy.path().join("state.db"), "");
+        write_fixture(&legacy.path().join("events.jsonl"), "{\"legacy\":true}\n");
+        let _env = ScopedCodeSmithHome::set(&home_path, Some(home));
+
+        let state = build_state(Some(config_path), None, AppTransport::Http).expect("state");
+        state
+            .runtime
+            .hooks
+            .emit(codesmith_hooks::HookEvent::ResponseStart {
+                response_id: "resp-1".to_string(),
+            })
+            .await;
+
+        let db_path = state
+            .runtime
+            .thread_manager
+            .lock()
+            .expect("thread manager")
+            .state_store()
+            .db_path()
+            .to_path_buf();
+        assert_eq!(db_path, home_path.join("state.db"));
+        let log = read_fixture(&home_path.join("events.jsonl"));
+        assert!(
+            log.starts_with("{\"legacy\":true}\n"),
+            "the legacy log was not carried over: {log}"
+        );
+        assert_eq!(log.lines().count(), 2, "one legacy line, one new: {log}");
+        for name in ["state.db", "events.jsonl"] {
+            assert!(
+                !legacy.path().join(name).exists(),
+                "the legacy {name} stayed behind"
+            );
+        }
+    }
+
+    #[test]
+    fn state_without_an_explicit_config_moves_the_launch_dir_log_to_home() {
+        let home = tempfile::tempdir().expect("home");
+        let launch = tempfile::tempdir().expect("launch dir");
+        write_fixture(
+            &launch.path().join(".codesmith").join("events.jsonl"),
+            "old\n",
+        );
+
+        let (db, log) = state_store_paths(home.path(), None, Some(launch.path()));
+
+        assert_eq!(db, home.path().join("state.db"));
+        assert_eq!(log, home.path().join("events.jsonl"));
+        assert_eq!(read_fixture(&log), "old\n");
+        assert!(
+            !launch
+                .path()
+                .join(".codesmith")
+                .join("events.jsonl")
+                .exists()
+        );
+    }
+
+    #[test]
+    fn legacy_state_next_to_the_config_moves_with_its_wal() {
+        let home = tempfile::tempdir().expect("home");
+        let legacy = tempfile::tempdir().expect("legacy dir");
+        let names = ["state.db", "state.db-wal", "state.db-shm", "events.jsonl"];
+        for name in names {
+            write_fixture(&legacy.path().join(name), name);
+        }
+
+        let (db, log) =
+            state_store_paths(home.path(), Some(&legacy.path().join("config.toml")), None);
+
+        assert_eq!(db, home.path().join("state.db"));
+        assert_eq!(log, home.path().join("events.jsonl"));
+        for name in names {
+            assert!(!legacy.path().join(name).exists(), "{name} stayed behind");
+            assert_eq!(read_fixture(&home.path().join(name)), name);
+        }
+    }
+
+    #[test]
+    fn legacy_state_never_replaces_a_file_already_under_home() {
+        let home = tempfile::tempdir().expect("home");
+        let legacy = tempfile::tempdir().expect("legacy dir");
+        for name in ["state.db", "state.db-wal", "events.jsonl"] {
+            write_fixture(&home.path().join(name), "new");
+            write_fixture(&legacy.path().join(name), "old");
+        }
+
+        let (db, log) =
+            state_store_paths(home.path(), Some(&legacy.path().join("config.toml")), None);
+
+        assert_eq!(db, home.path().join("state.db"));
+        assert_eq!(log, home.path().join("events.jsonl"));
+        for name in ["state.db", "state.db-wal", "events.jsonl"] {
+            assert_eq!(read_fixture(&home.path().join(name)), "new");
+            assert_eq!(
+                read_fixture(&legacy.path().join(name)),
+                "old",
+                "the legacy {name} was not left in place"
+            );
+        }
+    }
+
+    /// `--config ~/.codesmith/config.toml`: the legacy location is the new
+    /// one, so the files there are neither moved nor reported.
+    #[test]
+    fn a_config_inside_home_is_not_its_own_legacy() {
+        let home = tempfile::tempdir().expect("home");
+        write_fixture(&home.path().join("config.toml"), "");
+        write_fixture(&home.path().join("state.db"), "db");
+        write_fixture(&home.path().join("events.jsonl"), "log");
+
+        let (db, log) =
+            state_store_paths(home.path(), Some(&home.path().join("config.toml")), None);
+
+        assert_eq!(db, home.path().join("state.db"));
+        assert_eq!(log, home.path().join("events.jsonl"));
+        assert_eq!(read_fixture(&home.path().join("state.db")), "db");
+        assert_eq!(read_fixture(&home.path().join("events.jsonl")), "log");
+    }
+
+    #[test]
+    fn legacy_state_that_cannot_move_is_left_in_place() {
+        // `home` is a file: nothing can be created under it.
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let home = tmp.path().join("home");
+        write_fixture(&home, "not a directory");
+        let legacy = tempfile::tempdir().expect("legacy dir");
+        write_fixture(&legacy.path().join("state.db"), "old db");
+
+        let (db, _) = state_store_paths(&home, Some(&legacy.path().join("config.toml")), None);
+
+        assert_eq!(db, home.join("state.db"));
+        assert_eq!(read_fixture(&legacy.path().join("state.db")), "old db");
     }
 
     // ── tool endpoint cwd fallback ──────────────────────────────────────

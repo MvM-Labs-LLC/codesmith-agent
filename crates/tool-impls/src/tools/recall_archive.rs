@@ -480,7 +480,9 @@ pub(crate) fn round_score(score: f64) -> f64 {
 /// when truncated. Falls back to a head-of-text excerpt when no tokens hit.
 /// Shared with the cross-session search tool (round-3 TODO-43).
 pub(crate) fn best_window(text: &str, query_tokens: &[String], window_chars: usize) -> String {
-    let lower = text.to_ascii_lowercase();
+    // Lowercase the way the tokenizer does: an ASCII-only fold never
+    // finds `Привет` given `привет`.
+    let lower = text.to_lowercase();
     let mut hit_positions: Vec<usize> = Vec::new();
     for token in query_tokens {
         let mut start = 0usize;
@@ -579,8 +581,13 @@ mod tests {
     /// lifetime and restores the original on drop. On Unix this means
     /// `HOME`; on Windows it means `USERPROFILE`. We set both so the same
     /// guard works portably. Holds process-wide lock to serialize.
+    /// `CODESMITH_HOME` is scoped too: `archive_cycle` resolves the archive
+    /// root through `codesmith_home()`, which reads it before the home
+    /// directory — an exported `CODESMITH_HOME` used to take the archives
+    /// written here into the real state tree.
     struct HomeGuard {
         _tmp: TempDir,
+        original_codesmith_home: Option<String>,
         original_home: Option<String>,
         original_userprofile: Option<String>,
         _lock: std::sync::MutexGuard<'static, ()>,
@@ -589,16 +596,19 @@ mod tests {
         fn new() -> Self {
             let lock = codesmith_agent_runtime::test_support::lock_test_env();
             let tmp = TempDir::new().expect("tempdir");
+            let original_codesmith_home = std::env::var("CODESMITH_HOME").ok();
             let original_home = std::env::var("HOME").ok();
             let original_userprofile = std::env::var("USERPROFILE").ok();
             // SAFETY: serialized by process-wide lock; only this thread mutates the
             // env vars for the duration of the guard.
             unsafe {
+                std::env::set_var("CODESMITH_HOME", tmp.path().join(".codesmith"));
                 std::env::set_var("HOME", tmp.path());
                 std::env::set_var("USERPROFILE", tmp.path());
             }
             Self {
                 _tmp: tmp,
+                original_codesmith_home,
                 original_home,
                 original_userprofile,
                 _lock: lock,
@@ -609,6 +619,10 @@ mod tests {
         fn drop(&mut self) {
             // SAFETY: still holding HOME_LOCK.
             unsafe {
+                match self.original_codesmith_home.take() {
+                    Some(v) => std::env::set_var("CODESMITH_HOME", v),
+                    None => std::env::remove_var("CODESMITH_HOME"),
+                }
                 match self.original_home.take() {
                     Some(v) => std::env::set_var("HOME", v),
                     None => std::env::remove_var("HOME"),
@@ -810,6 +824,17 @@ mod tests {
         let text = "lorem ipsum dolor sit amet, the quick brown fox jumps over the lazy dog";
         let win = best_window(text, &["fox".to_string()], 30);
         assert!(win.contains("fox"), "got: {win}");
+    }
+
+    /// The tokenizer lowercases Unicode-aware; the locator used to fold
+    /// A-Z only and fell back to the head excerpt for every other capital.
+    #[test]
+    fn best_window_finds_a_non_ascii_capital() {
+        let filler = "vanilla filler ".repeat(30);
+        let text = format!("{filler}Привет, мир{filler}");
+        let win = best_window(&text, &["привет".to_string()], 30);
+        assert!(win.contains("Привет"), "the hit is located: {win}");
+        assert!(win.starts_with('…'), "not the head excerpt: {win}");
     }
 
     #[test]

@@ -66,6 +66,24 @@ fn record(session_id: Option<&str>, question: &str, answer: &str) -> Result<(), 
     writeln!(file, "{entry}").map_err(|err| format!("{}: {err}", path.display()))
 }
 
+/// Why `/btw` answers without a model call: a bare `/btw` prints its usage,
+/// and an empty session has nothing to answer from. `None` sends the
+/// question to the model.
+fn refusal(state: &ReplState, question: &str) -> Option<&'static str> {
+    let question = question.trim();
+    if question.is_empty() {
+        Some(
+            "usage: /btw <question> — answered from this session's conversation, without tools, and not added to it",
+        )
+    } else if state.api_messages.is_empty() {
+        Some(
+            "nothing to answer from yet — /btw reads the session's own conversation, so ask it after a turn",
+        )
+    } else {
+        None
+    }
+}
+
 /// Run a side question: ask, print, record.
 ///
 /// Returns `Ok(())` even when the model call fails after printing the error,
@@ -73,21 +91,10 @@ fn record(session_id: Option<&str>, question: &str, answer: &str) -> Result<(), 
 /// failed *record* is printed as a warning, since that is the promise that
 /// must not be broken quietly.
 pub async fn ask(state: &ReplState, question: &str) -> anyhow::Result<()> {
-    let question = question.trim();
-    if question.is_empty() {
-        println!(
-            "{}",
-            "usage: /btw <question> — answered from this session's conversation, without tools, and not added to it"
-                .dimmed()
-        );
-        return Ok(());
-    }
-    if state.api_messages.is_empty() {
-        println!(
-            "{}",
-            "nothing to answer from yet — /btw reads the session's own conversation, so ask it after a turn"
-                .dimmed()
-        );
+    let owned_question = question.trim().to_string();
+    let question = owned_question.as_str();
+    if let Some(message) = refusal(state, question) {
+        println!("{}", message.dimmed());
         return Ok(());
     }
 
@@ -113,7 +120,15 @@ pub async fn ask(state: &ReplState, question: &str) -> anyhow::Result<()> {
         "— side question: not added to the conversation (ask another /btw to continue)".dimmed()
     );
 
-    if let Err(err) = record(state.current_session_id.as_deref(), question, answer.trim()) {
+    // The record is a file append: on the blocking pool, like the model
+    // call it follows is awaited.
+    let session_id = state.current_session_id.clone();
+    let recorded = tokio::task::spawn_blocking(move || {
+        record(session_id.as_deref(), &owned_question, answer.trim())
+    })
+    .await
+    .unwrap_or_else(|err| Err(format!("record worker failed: {err}")));
+    if let Err(err) = recorded {
         println!(
             "{}",
             format!("warning: the side question could not be recorded: {err}").yellow()
@@ -132,6 +147,7 @@ mod tests {
 
     fn test_repl_state() -> ReplState {
         let options = crate::app_state::InteractiveOptions {
+            load_project_presets: false,
             model: "test-model".to_string(),
             workspace: std::env::temp_dir(),
             config_path: None,
@@ -156,12 +172,16 @@ mod tests {
         // other tests retarget `CODESMITH_HOME` under the env lock, so this
         // reader holds it too or the full-suite parallel run races.
         let _guard = lock_test_env();
-        // Resolvable on any machine with a home directory; the command says
-        // so out loud when it is not.
-        if let Some(path) = record_path() {
-            assert!(path.ends_with("side-questions.jsonl"));
-            assert!(path.to_string_lossy().contains(".codesmith"));
-        }
+        // Pinned to a scratch home: the assertion holds whatever the shell
+        // exported, and an unresolvable path fails instead of passing
+        // without asserting anything.
+        let home = tempfile::tempdir().expect("tempdir");
+        let _env =
+            codesmith_agent_runtime::test_support::EnvVarGuard::set("CODESMITH_HOME", home.path());
+        assert_eq!(
+            record_path(),
+            Some(home.path().join("side-questions.jsonl"))
+        );
     }
 
     #[test]
@@ -193,28 +213,50 @@ mod tests {
 
     /// The two guards before any model call: a bare `/btw` prints usage and
     /// an empty session has nothing to answer from — neither reaches the
-    /// model, so neither is a network test.
+    /// model, so neither is a network test. Asserted on the decision:
+    /// `ask` returns `Ok(())` on every branch, a failed model call included,
+    /// so its result and an absent record would prove nothing on their own.
     #[tokio::test]
     async fn ask_refuses_empty_questions_and_empty_sessions() {
         let _guard = lock_test_env();
         let home = tempfile::tempdir().expect("tempdir");
         let _env =
             codesmith_agent_runtime::test_support::EnvVarGuard::set("CODESMITH_HOME", home.path());
-        let state = test_repl_state();
+        let mut state = test_repl_state();
         assert!(
             state.api_messages.is_empty(),
             "a fresh state has no conversation to answer from"
         );
 
+        // Which guard refuses, by the message it prints.
+        let usage = refusal(&state, "   ").expect("a bare /btw is refused");
+        assert!(usage.starts_with("usage:"), "{usage}");
+        let empty = refusal(&state, "what happened so far?").expect("an empty session is refused");
+        assert!(empty.starts_with("nothing to answer from"), "{empty}");
+
+        // `ask` refuses and records nothing. The blank question on the empty
+        // session is the one call that no single broken guard sends to a model.
         ask(&state, "   ")
             .await
             .expect("usage branch is not an error");
-        ask(&state, "what happened so far?")
-            .await
-            .expect("empty-session branch is not an error");
         assert!(
             !home.path().join("side-questions.jsonl").exists(),
             "no exchange happened, so none was recorded"
+        );
+
+        // With a conversation behind it the same question goes to the model:
+        // the guards refuse these two cases, not everything.
+        state.api_messages = std::sync::Arc::new(vec![crate::models::Message {
+            role: "user".to_string(),
+            content: vec![crate::models::ContentBlock::Text {
+                text: "read the config".to_string(),
+                cache_control: None,
+            }],
+        }]);
+        assert!(refusal(&state, "what happened so far?").is_none());
+        assert!(
+            refusal(&state, "   ").is_some(),
+            "the usage guard comes first"
         );
     }
 }

@@ -24,9 +24,8 @@
 //!   budget, carries no bytes and degrades to a path citation (the composer
 //!   never sees it as an image);
 //! - drops need an open, idle composer: the page ignores the payload when no
-//!   visible `[data-composer-input]` accepts it, and there is no drag-hover
-//!   highlight (upstream renders one from DOM drag events, which never fire
-//!   here);
+//!   visible `[data-composer-input]` accepts it (the drag-hover overlay is
+//!   announced by [`hover_script`], not by DOM drag events);
 //! - the paperclip picker and a real paste stay path-less (no host path
 //!   exists for them); they upload as before.
 
@@ -45,9 +44,9 @@ use super::uploads::MAX_UPLOAD_BYTES;
 /// consumer), which live before/under different owners in `lib.rs`.
 pub type DropStaging = Arc<Mutex<HashMap<String, Vec<u8>>>>;
 
-/// Total bytes one drop may stage: the composer's per-message upload cap
-/// (`MAX_STAGED_PER_SESSION` files of `MAX_UPLOAD_BYTES` each) — a bigger
-/// drop would only error at attach time, so its later members cite by path.
+/// Total bytes one drop may stage: the composer's per-message attachment
+/// cap (eight files of `MAX_UPLOAD_BYTES` each) — a bigger drop would only
+/// error at send time, so its later members cite by path.
 const MAX_DROP_STAGED_BYTES: usize = 8 * MAX_UPLOAD_BYTES;
 
 /// Describe a dropped batch to the page. Directories and files carry their

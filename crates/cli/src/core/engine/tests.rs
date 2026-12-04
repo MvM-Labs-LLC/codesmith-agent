@@ -51,7 +51,6 @@ use std::ffi::OsString;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::LazyLock;
-use std::time::Instant;
 use tempfile::tempdir;
 
 const WORKING_SET_SUMMARY_MARKER: &str = "## Repo Working Set";
@@ -175,7 +174,7 @@ async fn capacity_decision_routes_to_telemetry_sink() {
     let tmp = tempdir().expect("tempdir");
     let sink_path = tmp.path().join("events.jsonl");
     let sink = LocalJsonlSink::new_skeleton(true, Some(sink_path.clone()));
-    // Post-trust: writes go straight to disk (no queueing).
+    // Post-trust: no queueing — the sink hands each event to its writer task.
     sink.attach();
 
     let engine_config = EngineConfig {
@@ -209,7 +208,22 @@ async fn capacity_decision_routes_to_telemetry_sink() {
         .emit_capacity_decision(&turn, Some(&snapshot), &decision)
         .await;
 
-    let contents = fs::read_to_string(&sink_path).expect("jsonl should be written");
+    // The sink appends through a writer task on this runtime, so the line
+    // lands once this task yields: wait for it, bounded.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    let contents = loop {
+        if let Ok(contents) = fs::read_to_string(&sink_path)
+            && contents.contains("\"type\":\"capacity_decision\"")
+        {
+            break contents;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "capacity_decision line not written in 5 s; file: {:?}",
+            fs::read_to_string(&sink_path).ok()
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    };
     assert!(
         contents.contains("\"type\":\"capacity_decision\""),
         "expected capacity_decision line, got: {contents}"
@@ -400,6 +414,41 @@ fn resolve_utility_llm_builds_cross_provider_client() {
         .expect("cross-provider utility builds a dedicated client");
     assert_eq!(utility.model, "claude-haiku-4-5");
     assert_eq!(utility.client.provider_name(), "anthropic");
+}
+
+/// The utility provider's own key, read by the host: the deepseek / openai /
+/// openai-compat factories resolve no environment of their own, and the host
+/// used to hand them an empty string — every assist went out as `Bearer `.
+#[test]
+fn utility_provider_own_key_reads_the_providers_config_and_env() {
+    let _guard = lock_test_env();
+    let _code_smith_key = EnvVarGuard::set("CODESMITH_API_KEY", "");
+    let _deepseek_key = EnvVarGuard::set("DEEPSEEK_API_KEY", "k-from-env");
+    let _openai_key = EnvVarGuard::set("OPENAI_API_KEY", "k-openai");
+
+    let deepseek = crate::config::ApiProvider::Deepseek;
+    let from_env = super::utility_provider_own_key(&Config::default(), deepseek);
+    assert_eq!(from_env.as_deref(), Some("k-from-env"));
+    let from_openai =
+        super::utility_provider_own_key(&Config::default(), crate::config::ApiProvider::Openai);
+    assert_eq!(from_openai.as_deref(), Some("k-openai"));
+
+    let mut providers = crate::config::ProvidersConfig::default();
+    providers.deepseek.api_key = Some("k-from-config".to_string());
+    let cfg = Config {
+        providers: Some(providers),
+        ..Config::default()
+    };
+    let from_config = super::utility_provider_own_key(&cfg, deepseek);
+    assert_eq!(
+        from_config.as_deref(),
+        Some("k-from-config"),
+        "the config entry wins over the environment"
+    );
+
+    // Another provider's key is never picked up.
+    let anthropic = super::utility_provider_own_key(&cfg, crate::config::ApiProvider::Anthropic);
+    assert_eq!(anthropic, None);
 }
 
 /// Under `CODESMITH_RECORD_LLM` a same-provider `[utility_model]` stays the
@@ -1198,21 +1247,6 @@ fn tool_error_messages_include_actionable_hints() {
     assert!(formatted.contains("timed out"));
 }
 
-#[test]
-fn tool_exec_outcome_tracks_duration() {
-    let outcome = ToolExecOutcome {
-        index: 0,
-        id: "tool-1".to_string(),
-        name: "grep_files".to_string(),
-        input: json!({"pattern": "test"}),
-        context_patch: None,
-        started_at: Instant::now(),
-        result: Ok(ToolResult::success("ok")),
-    };
-
-    assert!(outcome.started_at.elapsed().as_nanos() > 0);
-}
-
 /// Deferral is declared per tool (`ToolSpec::defer_loading`), with exactly two
 /// overrides above the declaration: `[tools] always_load` (wins) and the YOLO
 /// MCP rule (that mode sends a server's whole surface resident).
@@ -1559,7 +1593,10 @@ fn print_agent_tool_catalog_metrics() {
         manager.clone(),
     );
     let registry = crate::tools::ToolRegistryBuilder::new()
-        .with_agent_tools(true)
+        .with_agent_tools(
+            true,
+            &codesmith_agent_runtime::features::Features::with_defaults(),
+        )
         .with_todo_tool(new_shared_todo_list())
         .with_plan_tool(new_shared_plan_state())
         .with_review_tool(None, DEFAULT_TEXT_MODEL.to_string())
@@ -2038,6 +2075,37 @@ fn coordinator_workers_get_agent_sandbox_not_the_router_readonly() {
     ));
 }
 
+#[tokio::test]
+async fn fork_state_block_states_the_session_cwd_not_the_process_cwd() {
+    let _env = HermeticEnv::new();
+    let tmp = tempdir().expect("tempdir");
+    let host = EngineHost::default();
+    let session = Session::new(
+        DEFAULT_TEXT_MODEL.to_string(),
+        tmp.path().to_path_buf(),
+        false,
+        false,
+        PathBuf::from("notes.md"),
+        PathBuf::from("mcp.json"),
+    );
+
+    let fork = super::runtime_traits::fork_context(
+        &host,
+        &session,
+        &EngineConfig::default(),
+        AppMode::Agent,
+    )
+    .await;
+
+    let block = fork
+        .structured_state_block
+        .expect("the block always names the workspace");
+    assert!(
+        block.contains(&format!("- Cwd: `{}`", tmp.path().display())),
+        "a forked child is told where the session's tools resolve relative paths: {block}"
+    );
+}
+
 #[test]
 fn parent_turn_registry_includes_recall_archive_for_investigative_modes() {
     let _env = HermeticEnv::new();
@@ -2056,6 +2124,87 @@ fn parent_turn_registry_includes_recall_archive_for_investigative_modes() {
             registry.contains("recall_archive"),
             "parent {mode:?} registry should expose recall_archive"
         );
+    }
+}
+
+#[test]
+fn agent_and_yolo_registries_follow_the_web_search_apply_patch_and_shell_tool_flags() {
+    let _env = HermeticEnv::new();
+    let mut features = codesmith_agent_runtime::features::Features::with_defaults();
+    features.disable(Feature::WebSearch);
+    features.disable(Feature::ApplyPatch);
+    features.disable(Feature::ShellTool);
+    let build = |config: EngineConfig, mode: AppMode| {
+        let (engine, _handle) = Engine::new(config, &Config::default());
+        engine
+            .build_turn_tool_registry_builder(
+                mode,
+                engine.config.todos.clone(),
+                engine.config.plan_state.clone(),
+            )
+            .build(engine.build_tool_context(mode, false))
+    };
+
+    // `[features] web_search = false` keeps the model off the network;
+    // `apply_patch = false` and `shell_tool = false` remove those families —
+    // the shell one despite the session's `allow_shell`.
+    for mode in [AppMode::Agent, AppMode::Yolo, AppMode::Plan] {
+        let registry = build(
+            EngineConfig {
+                features: features.clone(),
+                allow_shell: true,
+                ..EngineConfig::default()
+            },
+            mode,
+        );
+        for tool in [
+            "web_search",
+            "fetch_url",
+            "web.run",
+            "finance",
+            "apply_patch",
+        ] {
+            assert!(
+                !registry.contains(tool),
+                "{mode:?} registry should drop {tool} when its [features] switch is off"
+            );
+        }
+        if mode != AppMode::Plan {
+            assert!(
+                !registry.contains("exec_shell"),
+                "{mode:?} registry should drop exec_shell when shell_tool is off"
+            );
+        }
+        assert!(
+            registry.contains("read_file"),
+            "{mode:?} keeps its other tools"
+        );
+    }
+
+    // All three default to on: a default session keeps every family, and
+    // Plan's web tools ride the same switch.
+    for mode in [AppMode::Agent, AppMode::Yolo, AppMode::Plan] {
+        let registry = build(
+            EngineConfig {
+                allow_shell: true,
+                ..EngineConfig::default()
+            },
+            mode,
+        );
+        assert!(
+            registry.contains("web_search"),
+            "{mode:?} keeps web_search by default"
+        );
+        if mode != AppMode::Plan {
+            assert!(
+                registry.contains("exec_shell"),
+                "{mode:?} keeps the shell by default"
+            );
+            assert!(
+                registry.contains("apply_patch"),
+                "{mode:?} keeps apply_patch by default"
+            );
+        }
     }
 }
 
@@ -3190,6 +3339,56 @@ fn compaction_summary_stays_in_stable_system_prompt() {
     assert!(!prompt.contains(WORKING_SET_SUMMARY_MARKER));
 }
 
+/// The SlopLedger completion gate survives a compaction summary: merging
+/// the summary turns the `Text` prompt into `Blocks`, and a gate appended
+/// after the merge was dropped from the first compaction on.
+#[test]
+fn slop_gate_survives_a_compaction_summary() {
+    let _env = HermeticEnv::new();
+    let tmp = tempdir().expect("tempdir");
+    use codesmith_agent_runtime::slop_ledger::{
+        SlopBucket, SlopConfidence, SlopEntry, SlopLedger, SlopSeverity,
+    };
+    let mut ledger = SlopLedger::load().expect("ledger at the default path");
+    ledger.append(vec![SlopEntry::new(
+        SlopBucket::StaleDocs,
+        SlopSeverity::Low,
+        SlopConfidence::Certain,
+        "stale pair".to_string(),
+        "docs/CLI.md drifted from its cn twin".to_string(),
+    )]);
+    ledger.save().expect("save ledger");
+
+    let config = EngineConfig {
+        workspace: tmp.path().to_path_buf(),
+        ..Default::default()
+    };
+    let (mut engine, _handle) = Engine::new(config, &Config::default());
+    // A summary left by an earlier compaction.
+    engine.session.compaction_summary_prompt = Some(SystemPrompt::Blocks(vec![SystemBlock {
+        block_type: "text".to_string(),
+        text: format!("{COMPACTION_SUMMARY_MARKER}\nsummary"),
+        cache_control: None,
+    }]));
+    engine.session.last_system_prompt_hash = None;
+    engine.refresh_system_prompt(AppMode::Agent);
+
+    let prompt = match &engine.session.system_prompt {
+        Some(SystemPrompt::Text(text)) => text.clone(),
+        Some(SystemPrompt::Blocks(blocks)) => blocks
+            .iter()
+            .map(|block| block.text.as_str())
+            .collect::<Vec<_>>()
+            .join("\n"),
+        None => panic!("expected system prompt"),
+    };
+    assert!(prompt.contains(COMPACTION_SUMMARY_MARKER));
+    assert!(
+        prompt.contains("stale pair"),
+        "the gate is still in the prompt after a compaction"
+    );
+}
+
 /// A folded summary REPLACES the carrier: after two folded merges the
 /// carrier holds exactly one block (the newest) and the system prompt no
 /// longer carries the older text — repeated compactions cannot grow the
@@ -3451,14 +3650,59 @@ async fn error_escalation_triggers_replan_when_severe_or_repeated_failures() {
 
     let before_len = engine.session.messages.len();
     let turn = TurnContext::new(10);
+    let decision = decide_error_escalation(&engine, 2, 2, &[])
+        .expect("repeated failures escalate to a replan");
+    assert_eq!(decision.action, GuardrailAction::VerifyAndReplan);
+    assert!(
+        decision
+            .reason
+            .starts_with("error_escalation: step_errors=2, consecutive_steps=2"),
+        "the host records the probe's reason, got: {}",
+        decision.reason
+    );
+
+    // The controller's latest snapshot is what the host's post-`run` arm
+    // hands the apply call.
+    let snapshot = engine
+        .capacity_controller
+        .lock()
+        .expect("capacity_controller poisoned")
+        .last_snapshot()
+        .cloned();
+    // The transcript reset. The executor applies it mid-loop from
+    // `kept_verify_and_replan_messages`; `skip_transcript = false` is the
+    // engine-side form of that same reset.
     let restarted = engine
-        .run_capacity_error_escalation_checkpoint(&turn, AppMode::Agent, 2, 2, &[])
+        .apply_verify_and_replan(
+            &turn,
+            AppMode::Agent,
+            snapshot.as_ref(),
+            &decision.reason,
+            false,
+            None,
+        )
         .await;
 
     assert!(restarted);
     assert!(engine.session.messages.len() < before_len);
     assert!(engine.session.messages.len() <= 2);
 
+    // The host's post-`run` state work for that decision: it persists the
+    // canonical record and leaves the reset transcript alone.
+    let after_reset = engine.session.messages.to_vec();
+    let applied = engine
+        .apply_verify_and_replan(
+            &turn,
+            AppMode::Agent,
+            snapshot.as_ref(),
+            &decision.reason,
+            true,
+            None,
+        )
+        .await;
+
+    assert!(applied);
+    assert_eq!(engine.session.messages.to_vec(), after_reset);
     let records = load_last_k_capacity_records(&engine.session.id, 1).expect("load memory");
     assert!(!records.is_empty());
     assert!(!records[0].canonical_state.goal.is_empty());
@@ -3511,13 +3755,11 @@ async fn capacity_disabled_by_default_keeps_messages_intact() {
     });
 
     let before_len = engine.session.messages.len();
-    let turn = TurnContext::new(10);
-    let restarted = engine
-        .run_capacity_error_escalation_checkpoint(&turn, AppMode::Agent, 2, 2, &[])
-        .await;
+    let decision = decide_error_escalation(&engine, 2, 2, &[]);
 
-    // Capacity is disabled → no replan, no message clear.
-    assert!(!restarted);
+    // Capacity is disabled → the controller observes nothing → no replan
+    // decision, so no message clear.
+    assert!(decision.is_none());
     assert_eq!(engine.session.messages.len(), before_len);
 }
 
@@ -3585,7 +3827,14 @@ async fn apply_verify_and_replan_skip_transcript_preserves_messages() {
     let turn = TurnContext::new(10);
 
     let applied = engine
-        .apply_verify_and_replan(&turn, AppMode::Agent, None, "test skip_transcript", true)
+        .apply_verify_and_replan(
+            &turn,
+            AppMode::Agent,
+            None,
+            "test skip_transcript",
+            true,
+            None,
+        )
         .await;
 
     // State work ran to completion (canonical persist, system-prompt fold,
@@ -3597,6 +3846,55 @@ async fn apply_verify_and_replan_skip_transcript_preserves_messages() {
     // not wipe the growth the model produced after the mid-loop reset).
     assert_eq!(engine.session.messages.len(), before_len);
     assert_eq!(engine.session.messages.to_vec(), before_messages);
+}
+
+/// A mid-loop reset already replaced the transcript, so the post-`run` event
+/// has no "before" level of its own to sample: it reports the count the
+/// executor carried from just before the reset. Sampling here — after the
+/// reset and the replanning — made the reported reduction always 0.
+#[tokio::test]
+async fn replan_intervention_reports_the_carried_pre_reset_level() {
+    let _env = HermeticEnv::new();
+    let _env_lock = CAPACITY_MEMORY_ENV_LOCK.lock().await;
+    let tmp = tempdir().expect("tempdir");
+    let _env = ScopedCapacityMemoryDir::set(tmp.path());
+
+    let engine_config = EngineConfig {
+        capacity: CapacityControllerConfig::default(),
+        ..Default::default()
+    };
+    let (mut engine, handle) = Engine::new(engine_config, &Config::default());
+    let turn = TurnContext::new(11);
+
+    engine
+        .apply_verify_and_replan(
+            &turn,
+            AppMode::Agent,
+            None,
+            "carried before",
+            true,
+            Some(4321),
+        )
+        .await;
+
+    let mut rx = handle.rx_event.write().await;
+    // Session updates and a status line come first; the intervention follows.
+    let mut before_reported = None;
+    for _ in 0..8 {
+        if let Event::CapacityIntervention {
+            before_prompt_tokens,
+            ..
+        } = rx.recv().await.expect("event")
+        {
+            before_reported = Some(before_prompt_tokens);
+            break;
+        }
+    }
+    assert_eq!(
+        before_reported.expect("the intervention event was emitted"),
+        4321,
+        "the pre-reset level the executor carried"
+    );
 }
 
 /// §E slice 3b: `apply_verify_with_tool_replay(skip_transcript = true)` runs
@@ -4229,81 +4527,211 @@ fn stream_retry_threshold_relaxed_to_five() {
 
 // === Issue #66: error taxonomy wired through engine + audit + capacity ===
 
-/// A failed-tool audit entry must carry the typed `category` and `severity`
-/// fields derived from the underlying `ToolError`. This is what makes
-/// downstream tooling able to bucket failures without scraping the message
-/// string.
+/// The escalation fixture of the tests below: capacity on, no minimum turn
+/// count, six started turns, and a three-message transcript that a
+/// `VerifyAndReplan` resets. The decision is forced High + severe whenever
+/// `step_error_count >= 2` or `consecutive_tool_error_steps >= 2`, so a
+/// restart is the gate's doing and nothing else's.
+fn escalation_engine() -> Engine {
+    let capacity = CapacityControllerConfig {
+        enabled: true,
+        low_risk_max: 0.0,
+        medium_risk_max: 0.0,
+        min_turns_before_guardrail: 0,
+        ..Default::default()
+    };
+    let mut engine = build_engine_with_capacity(capacity.clone());
+    engine.config.capacity = capacity.clone();
+    engine.capacity_controller = Arc::new(StdMutex::new(CapacityController::new(capacity)));
+    engine.turn_counter = 6;
+    engine
+        .capacity_controller
+        .lock()
+        .expect("capacity_controller poisoned")
+        .mark_turn_start(engine.turn_counter);
+    for (role, text) in [
+        ("user", "noise before the task"),
+        ("assistant", "noise reply"),
+        ("user", "Please finish task"),
+    ] {
+        engine.session.messages.push(Message {
+            role: role.to_string(),
+            content: vec![ContentBlock::Text {
+                text: text.to_string(),
+                cache_control: None,
+            }],
+        });
+    }
+    engine
+}
+
+/// The production capacity-gate probe over `engine`'s own controller, model,
+/// workspace, working set and turn — the inputs `build_host_executor` hands
+/// it — so a test drives the error-escalation checkpoint the executor loop
+/// calls. `Engine::effective_context_window` is crate-private; the fixtures
+/// are built on `Config::default()`, so its provider resolves the window.
+fn capacity_gate_probe(engine: &Engine) -> CapacityGateProbe {
+    CapacityGateProbe::new(
+        Arc::clone(&engine.capacity_controller),
+        engine.session.model.clone(),
+        codesmith_agent_runtime::config_types::effective_context_window(
+            Config::default().api_provider(),
+            &engine.session.model,
+            engine.config.context_window_override,
+        ),
+        engine.session.workspace.clone(),
+        Arc::clone(&engine.session.working_set),
+        engine.config.capacity.profile_window,
+        engine.turn_counter,
+    )
+}
+
+/// `decide_error_escalation` the way the executor loop calls it: over the
+/// session's transcript and system prompt, at step 10, with no tool calls
+/// this run.
+fn decide_error_escalation(
+    engine: &Engine,
+    step_error_count: usize,
+    consecutive_tool_error_steps: u32,
+    error_envelopes: &[codesmith_agent_runtime::error_taxonomy::ErrorEnvelope],
+) -> Option<CapacityDecision> {
+    capacity_gate_probe(engine).decide_error_escalation(
+        &engine.session.messages,
+        10,
+        &[],
+        engine.session.system_prompt.as_ref(),
+        step_error_count,
+        consecutive_tool_error_steps,
+        error_envelopes,
+    )
+}
+
+/// A failed tool reaches the capacity escalation gate as the envelope
+/// `From<ToolError>` builds for it (the dispatch path's `into()`). A timeout
+/// is a transient, warning-severity envelope there, so the gate skips it —
+/// repeated tool timeouts neither restart the turn nor clear the transcript
+/// (that step is `error_escalation_skipped_transient_only`, on the executor).
+/// No audit record carries `category` / `severity` keys today; the envelope
+/// is the typed surface.
 #[test]
-fn tool_failure_audit_payload_carries_category_and_severity() {
-    use crate::tools::spec::ToolError;
+fn tool_timeout_envelope_is_transient_for_capacity_escalation() {
+    use codesmith_agent_runtime::error_taxonomy::{ErrorCategory, ErrorEnvelope, ErrorSeverity};
+
+    let envelope = ErrorEnvelope::from(ToolError::Timeout { seconds: 30 });
+    assert_eq!(envelope.category, ErrorCategory::Timeout);
+    assert_eq!(envelope.severity, ErrorSeverity::Warning);
+}
+
+/// The overflow signal is the envelope CODE: a `context_overflow` error
+/// escalates without a second consecutive error step — the same counts stay
+/// out of the transcript for a plain `InvalidInput` (next test).
+///
+/// A live turn cannot produce this code today: only tool-dispatch errors
+/// reach the gate, and no `ToolError` variant maps to `context_overflow`. The
+/// test pins the gate function's decision branch at the probe.
+#[tokio::test]
+async fn capacity_escalation_restarts_on_a_context_overflow_code_without_consecutive_failures() {
     use codesmith_agent_runtime::error_taxonomy::ErrorEnvelope;
 
-    let error = ToolError::Timeout { seconds: 30 };
-    let envelope: ErrorEnvelope = error.clone().into();
-    let payload = json!({
-        "event": "tool.result",
-        "tool_id": "tool-1",
-        "tool_name": "exec_shell",
-        "success": false,
-        "error": error.to_string(),
-        "category": envelope.category.to_string(),
-        "severity": envelope.severity.to_string(),
-    });
+    let _env = HermeticEnv::new();
+    let _env_lock = CAPACITY_MEMORY_ENV_LOCK.lock().await;
+    let tmp = tempdir().expect("tempdir");
+    let _env = ScopedCapacityMemoryDir::set(tmp.path());
 
-    assert_eq!(payload["category"], "timeout");
-    assert_eq!(payload["severity"], "warning");
-    assert_eq!(payload["success"], false);
+    let mut engine = escalation_engine();
+    let envelopes = [ErrorEnvelope::context_overflow(
+        "input exceeds the context window",
+    )];
+    let decision = decide_error_escalation(&engine, 2, 0, &envelopes)
+        .expect("a context_overflow code escalates on its own");
+    assert_eq!(decision.action, GuardrailAction::VerifyAndReplan);
+
+    // Applying that decision resets the transcript (the engine-side form of
+    // the reset the executor applies mid-loop).
+    let restarted = engine
+        .apply_verify_and_replan(
+            &TurnContext::new(10),
+            AppMode::Agent,
+            None,
+            &decision.reason,
+            false,
+            None,
+        )
+        .await;
+
+    assert!(restarted);
+    assert!(
+        engine.session.messages.len() < 3,
+        "the transcript was reset"
+    );
 }
 
-/// Capacity escalation sees `ErrorCategory::InvalidInput` as a context-overflow
-/// signal that must escalate even on the first failure (no consecutive
-/// requirement). The previous string-matching path scanned the message for
-/// "context length" — categories give us a typed contract instead.
-#[test]
-fn capacity_escalation_treats_invalid_input_as_overflow_signal() {
-    use codesmith_agent_runtime::error_taxonomy::ErrorCategory;
+/// The broad `ErrorCategory::InvalidInput` is NOT the overflow signal — bad
+/// tool arguments and bad model names are InvalidInput too. With no second
+/// consecutive error step the checkpoint leaves the transcript alone.
+#[tokio::test]
+async fn capacity_escalation_ignores_a_plain_invalid_input_category() {
+    use codesmith_agent_runtime::error_taxonomy::{ErrorCategory, ErrorEnvelope, ErrorSeverity};
 
-    // Replays the categorization branches inside
-    // `run_capacity_error_escalation_checkpoint`. Keeping the assertions on
-    // the typed surface (slice of `ErrorCategory`) means this test fails
-    // loudly if a future refactor reverts to substring matching.
-    let categories: &[ErrorCategory] = &[ErrorCategory::InvalidInput];
-    let has_context_overflow = categories.contains(&ErrorCategory::InvalidInput);
-    assert!(has_context_overflow);
+    let _env = HermeticEnv::new();
+    let _env_lock = CAPACITY_MEMORY_ENV_LOCK.lock().await;
+    let tmp = tempdir().expect("tempdir");
+    let _env = ScopedCapacityMemoryDir::set(tmp.path());
 
-    let only_transient = !categories.is_empty()
-        && categories.iter().all(|c| {
-            matches!(
-                c,
-                ErrorCategory::Network | ErrorCategory::RateLimit | ErrorCategory::Timeout
-            )
-        });
-    assert!(!only_transient);
+    let engine = escalation_engine();
+    let envelopes = [ErrorEnvelope::new(
+        ErrorCategory::InvalidInput,
+        ErrorSeverity::Error,
+        false,
+        "tool_invalid_input",
+        "unknown field `pattren`",
+    )];
+    let decision = decide_error_escalation(&engine, 2, 0, &envelopes);
+
+    assert!(
+        decision.is_none(),
+        "a plain InvalidInput category must not escalate, got {decision:?}"
+    );
+    assert_eq!(engine.session.messages.len(), 3);
 }
 
-/// Transient categories (network / rate limit / timeout) must NOT escalate by
-/// themselves — those resolve via the existing retry loop and shouldn't
-/// trigger a capacity-driven replan.
-#[test]
-fn capacity_escalation_skips_pure_transient_categories() {
-    use codesmith_agent_runtime::error_taxonomy::ErrorCategory;
+/// Network / rate-limit / timeout resolve through the retry loop: a
+/// transient-only step never escalates, however many in a row — a
+/// `VerifyAndReplan` would clear the transcript over a network blip.
+#[tokio::test]
+async fn capacity_escalation_skips_transient_only_errors_even_when_repeated() {
+    use codesmith_agent_runtime::error_taxonomy::{ErrorCategory, ErrorEnvelope, ErrorSeverity};
 
-    let categories: &[ErrorCategory] = &[
-        ErrorCategory::Network,
-        ErrorCategory::RateLimit,
-        ErrorCategory::Timeout,
+    let _env = HermeticEnv::new();
+    let _env_lock = CAPACITY_MEMORY_ENV_LOCK.lock().await;
+    let tmp = tempdir().expect("tempdir");
+    let _env = ScopedCapacityMemoryDir::set(tmp.path());
+
+    let engine = escalation_engine();
+    let envelopes = [
+        ErrorEnvelope::network("connection reset"),
+        ErrorEnvelope::new(
+            ErrorCategory::RateLimit,
+            ErrorSeverity::Warning,
+            true,
+            "rate_limited",
+            "HTTP 429",
+        ),
+        ErrorEnvelope::new(
+            ErrorCategory::Timeout,
+            ErrorSeverity::Warning,
+            true,
+            "upstream_timeout",
+            "the model gateway did not answer in time",
+        ),
     ];
-    let has_context_overflow = categories.contains(&ErrorCategory::InvalidInput);
-    assert!(!has_context_overflow);
+    let decision = decide_error_escalation(&engine, 1, 2, &envelopes);
 
-    let only_transient = !categories.is_empty()
-        && categories.iter().all(|c| {
-            matches!(
-                c,
-                ErrorCategory::Network | ErrorCategory::RateLimit | ErrorCategory::Timeout
-            )
-        });
-    assert!(only_transient);
+    assert!(
+        decision.is_none(),
+        "a transient-only step must not escalate, got {decision:?}"
+    );
+    assert_eq!(engine.session.messages.len(), 3);
 }
 
 // ── #136: post-edit LSP diagnostics hook ─────────────────────────────────
@@ -4962,6 +5390,264 @@ async fn goal_round_driver_pauses_on_exhausted_budget() {
         "the pause is surfaced to the user"
     );
     assert_eq!(goal_state.lock().unwrap().snapshot().status, "paused");
+}
+
+/// A synthesized turn takes the session's current model: `/model` between
+/// turns moves `session.model`, and the idle-wake turn used to re-send the
+/// snapshot's model — running on the old model and reverting the switch.
+#[tokio::test]
+async fn idle_wake_turn_keeps_the_model_set_between_turns() {
+    let _env = HermeticEnv::new();
+    let tmp = tempdir().expect("tempdir");
+    let mock = MockLlmClient::new(vec![
+        canned::simple_text_turn("first turn done"),
+        canned::simple_text_turn("coordinated"),
+    ]);
+    let mut config = test_engine_config(tmp.path());
+    config.idle_wake = true;
+    let (handle, mock_arc) = spawn_engine_with_mock(config, mock);
+
+    handle.send(make_send_op("hello")).await.expect("send op");
+    let _ = collect_until_turn_complete(&handle).await;
+
+    // `/model other-model`: the engine's session model moves.
+    handle
+        .send(Op::SetModel {
+            model: "other-model".to_string(),
+        })
+        .await
+        .expect("set model");
+
+    handle
+        .tx_subagent_completion
+        .send(parked_completion("agent_a", "Built the widget"));
+    let second = tokio::time::timeout(
+        std::time::Duration::from_secs(10),
+        collect_until_turn_complete(&handle),
+    )
+    .await
+    .expect("idle wake synthesizes the next turn");
+
+    assert_eq!(
+        mock_arc.captured_requests().len(),
+        2,
+        "exactly two model requests"
+    );
+    // The session record is what the hosts read (and what a gateway would
+    // be asked for): the synthesized turn must not revert the switch.
+    let reported = second.iter().find_map(|e| match e {
+        Event::SessionUpdated { model, .. } => Some(model.clone()),
+        _ => None,
+    });
+    assert_eq!(
+        reported.as_deref(),
+        Some("other-model"),
+        "the switch is not reverted by the synthesized turn"
+    );
+}
+
+/// The model-visible tool names of the (single) `TurnComplete` among
+/// `events`, sorted so two turns' surfaces compare directly.
+fn turn_catalog(events: &[Event]) -> Vec<String> {
+    let Event::TurnComplete {
+        tool_catalog: Some(catalog),
+        ..
+    } = events
+        .iter()
+        .find(|event| matches!(event, Event::TurnComplete { .. }))
+        .expect("the turn completes")
+    else {
+        panic!("TurnComplete carries the turn's tool catalog");
+    };
+    let mut names: Vec<String> = catalog.iter().map(|tool| tool.name.clone()).collect();
+    names.sort();
+    names
+}
+
+/// The system prompt the turn published in its `SessionUpdated`.
+fn turn_system_prompt(events: &[Event]) -> SystemPrompt {
+    events
+        .iter()
+        .find_map(|event| match event {
+            Event::SessionUpdated {
+                system_prompt: Some(prompt),
+                ..
+            } => Some(prompt.clone()),
+            _ => None,
+        })
+        .expect("the turn publishes its system prompt")
+}
+
+/// The posture of a narrowed Plan turn: no shell, untrusted, approvals on,
+/// one read tool.
+fn plan_posture() -> codesmith_agent_runtime::ops::TurnPosture {
+    codesmith_agent_runtime::ops::TurnPosture {
+        mode: AppMode::Plan,
+        allow_shell: false,
+        trust_mode: false,
+        auto_approve: false,
+        approval_mode: ApprovalMode::Suggest,
+        allowed_tools: Some(vec!["read_file".to_string()]),
+        blocked_tools: Vec::new(),
+    }
+}
+
+/// An `Op::SendMessage` for a simple turn under `posture`.
+fn send_op_under(content: &str, posture: codesmith_agent_runtime::ops::TurnPosture) -> Op {
+    let mut op = make_send_op(content);
+    let Op::SendMessage {
+        mode,
+        allow_shell,
+        trust_mode,
+        auto_approve,
+        approval_mode,
+        allowed_tools,
+        blocked_tools,
+        ..
+    } = &mut op
+    else {
+        unreachable!("make_send_op builds a SendMessage");
+    };
+    *mode = posture.mode;
+    *allow_shell = posture.allow_shell;
+    *trust_mode = posture.trust_mode;
+    *auto_approve = posture.auto_approve;
+    *approval_mode = posture.approval_mode;
+    *allowed_tools = posture.allowed_tools;
+    *blocked_tools = posture.blocked_tools;
+    op
+}
+
+/// A synthesized turn takes the posture the host recorded between turns.
+/// `Op::ChangeMode` folds it into the snapshot and into the fields a real
+/// turn writes, so an idle-wake turn after a switch to a narrowed Plan
+/// posture gets exactly the tool surface and system prompt a real Plan turn
+/// gets — not the trusted, auto-approving Agent posture the last real turn
+/// ran with.
+#[tokio::test]
+async fn idle_wake_turn_takes_the_posture_recorded_between_turns() {
+    let _env = HermeticEnv::new();
+    let tmp = tempdir().expect("tempdir");
+    let mock = MockLlmClient::new(vec![
+        canned::simple_text_turn("first turn done"),
+        canned::simple_text_turn("coordinated"),
+        canned::simple_text_turn("a real plan turn"),
+    ]);
+    let mut config = test_engine_config(tmp.path());
+    config.idle_wake = true;
+    let (handle, _mock_arc) = spawn_engine_with_mock(config, mock);
+
+    handle.send(make_send_op("hello")).await.expect("send op");
+    let first = collect_until_turn_complete(&handle).await;
+    assert!(
+        turn_catalog(&first)
+            .iter()
+            .any(|name| name == "search_sessions"),
+        "the first turn ran with the unrestricted Agent surface"
+    );
+
+    // `/mode plan` while idle: recorded, no turn running.
+    let plan = plan_posture();
+    handle
+        .send(Op::ChangeMode {
+            posture: plan.clone(),
+        })
+        .await
+        .expect("record posture");
+
+    handle
+        .tx_subagent_completion
+        .send(parked_completion("agent_a", "Surveyed the tree"));
+    let second = tokio::time::timeout(
+        std::time::Duration::from_secs(10),
+        collect_until_turn_complete(&handle),
+    )
+    .await
+    .expect("idle wake synthesizes the next turn");
+    assert!(turn_started_tag(&second));
+
+    // What a real turn under the same posture gets.
+    handle
+        .send(send_op_under("a real plan turn", plan))
+        .await
+        .expect("send op");
+    let third = collect_until_turn_complete(&handle).await;
+
+    assert_eq!(
+        turn_catalog(&second),
+        turn_catalog(&third),
+        "the synthesized turn's tool surface is the one a real turn under the \
+         recorded posture gets"
+    );
+    assert!(
+        !turn_catalog(&second)
+            .iter()
+            .any(|name| name == "search_sessions"),
+        "the replaced posture's surface is gone"
+    );
+    assert_eq!(
+        turn_system_prompt(&second),
+        turn_system_prompt(&third),
+        "the synthesized turn's system prompt is the one a real turn under the \
+         recorded posture gets"
+    );
+    assert_ne!(
+        turn_system_prompt(&second),
+        turn_system_prompt(&first),
+        "the synthesized turn left the last real turn's posture"
+    );
+}
+
+/// `Op::ChangeMode` starts no turn, and a real turn states its own posture:
+/// recorded while idle with nothing parked, the op returns the loop to its
+/// idle wait, and the next `Op::SendMessage` runs under the posture it
+/// carries — not the recorded one.
+#[tokio::test]
+async fn change_mode_starts_no_turn_and_a_real_turn_keeps_its_own_posture() {
+    let _env = HermeticEnv::new();
+    let tmp = tempdir().expect("tempdir");
+    let mock = MockLlmClient::new(vec![
+        canned::simple_text_turn("first turn done"),
+        canned::simple_text_turn("second turn done"),
+    ]);
+    let mut config = test_engine_config(tmp.path());
+    config.idle_wake = true;
+    let (handle, mock_arc) = spawn_engine_with_mock(config, mock);
+
+    handle.send(make_send_op("hello")).await.expect("send op");
+    let first = collect_until_turn_complete(&handle).await;
+
+    handle
+        .send(Op::ChangeMode {
+            posture: plan_posture(),
+        })
+        .await
+        .expect("record posture");
+
+    // Nothing is parked and the op started nothing: no turn, no request.
+    let leaked = tokio::time::timeout(
+        std::time::Duration::from_millis(750),
+        collect_until_turn_complete(&handle),
+    )
+    .await;
+    assert!(leaked.is_err(), "a posture record must not start a turn");
+    drop(leaked);
+    assert_eq!(mock_arc.captured_requests().len(), 1);
+
+    handle
+        .send(make_send_op("a real agent turn"))
+        .await
+        .expect("send op");
+    let second = collect_until_turn_complete(&handle).await;
+    assert!(
+        !turn_started_tag(&second),
+        "the real turn is not synthesized"
+    );
+    assert_eq!(
+        turn_catalog(&second),
+        turn_catalog(&first),
+        "the real turn runs under the posture its own op states"
+    );
 }
 
 /// Idle wake off (the default): the same completion stays parked — no
@@ -5889,6 +6575,199 @@ async fn sync_session_without_a_prompt_keeps_the_assembled_system_prompt() {
     assert!(
         matches!(&system, Some(SystemPrompt::Text(text)) if !text.trim().is_empty()),
         "a resumed thread's turn carries the assembled system prompt: {system:?}"
+    );
+}
+
+/// A resumed thread gets its durable id back; the ephemeral telemetry id is
+/// construction-scoped and never persisted, so `Op::SyncSession` must leave
+/// it alone — otherwise telemetry can be joined back to a saved
+/// conversation thread. Read the way a host reads it: `Event::SessionUpdated`
+/// carries the durable id, the session log's turn summary the telemetry id.
+#[tokio::test]
+async fn sync_session_resume_keeps_the_telemetry_session_id() {
+    let _env = HermeticEnv::new();
+    let tmp = tempdir().expect("tempdir");
+    let sink = LocalJsonlSink::new_skeleton(true, Some(tmp.path().join("events.jsonl")));
+    // Post-trust: the turn summary is appended through the sink's writer task.
+    sink.attach();
+    let mut config = test_engine_config(tmp.path());
+    config.telemetry_sink = Some(Arc::new(sink));
+    // Built here rather than through `spawn_engine_with_mock`: the telemetry
+    // id is read off the engine before `run` consumes it.
+    let client: LlmClientHandle =
+        Arc::new(MockLlmClient::new(vec![canned::simple_text_turn("ok")]));
+    let (engine, handle) = Engine::new_with_client(config, &Config::default(), client);
+    let minted = engine.session.telemetry_session_id.clone();
+    tokio::spawn(async move { engine.run().await });
+
+    handle
+        .send(Op::SyncSession {
+            session_id: Some("restored-thread-id".to_string()),
+            messages: Vec::new(),
+            system_prompt: None,
+            system_prompt_override: false,
+            model: "mock-model".to_string(),
+            workspace: tmp.path().to_path_buf(),
+        })
+        .await
+        .expect("sync op");
+    handle.send(make_send_op("hello")).await.expect("send op");
+    let events = collect_until_turn_complete(&handle).await;
+
+    let durable_id = events.iter().rev().find_map(|event| match event {
+        Event::SessionUpdated { session_id, .. } => Some(session_id.clone()),
+        _ => None,
+    });
+    assert_eq!(
+        durable_id.as_deref(),
+        Some("restored-thread-id"),
+        "the resume restores the durable thread id"
+    );
+
+    // The sink appends through a writer task, so the summary lands once this
+    // task yields: wait for it, bounded.
+    let session_log_path = tmp.path().join("session-log.jsonl");
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    let session_log = loop {
+        if let Ok(contents) = fs::read_to_string(&session_log_path)
+            && contents.contains("\"turn_summary\"")
+        {
+            break contents;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "turn summary not written in 5 s; file: {:?}",
+            fs::read_to_string(&session_log_path).ok()
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    };
+    let telemetry_ids: Vec<String> = session_log
+        .lines()
+        .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
+        .filter(|record| record["type"] == "turn_summary")
+        .filter_map(|record| record["session_id"].as_str().map(str::to_owned))
+        .collect();
+    assert!(
+        !telemetry_ids.is_empty(),
+        "no turn summary in {session_log}"
+    );
+    assert!(
+        telemetry_ids.iter().all(|id| id == &minted),
+        "the turn after the resume must keep the minted telemetry id {minted}: {telemetry_ids:?}"
+    );
+}
+
+/// A session with no archived seam — every session today, since the only
+/// seam producer has no caller — gets the conversation-aware briefing. The
+/// Flash path briefs from seams plus structured state and used to be taken
+/// anyway, so the briefing never saw the conversation.
+#[tokio::test]
+async fn cycle_briefing_of_a_seamless_session_reads_the_conversation() {
+    let _env = HermeticEnv::new();
+    let tmp = tempdir().expect("tempdir");
+    let main = Arc::new(MockLlmClient::new(vec![
+        canned::simple_text_turn("the answer mentions a warp core breach"),
+        canned::simple_text_turn("briefing: the warp core breach is contained"),
+    ]));
+    let flash = Arc::new(MockLlmClient::new(Vec::new()));
+    // A canned Flash answer, so a Flash call would succeed and be counted.
+    flash.push_message_response(codesmith_agent::models::MessageResponse {
+        id: "flash".to_string(),
+        r#type: "message".to_string(),
+        role: "assistant".to_string(),
+        content: vec![ContentBlock::Text {
+            text: "FLASH BRIEFING".to_string(),
+            cache_control: None,
+        }],
+        model: "mock-model".to_string(),
+        stop_reason: Some("end_turn".to_string()),
+        stop_sequence: None,
+        container: None,
+        usage: codesmith_agent::models::Usage::default(),
+    });
+    let mut config = test_engine_config(tmp.path());
+    config.cycle.enabled = true;
+    config.cycle.threshold_tokens = 1;
+    let host = crate::core::engine::EngineHost {
+        seam_manager: Some(crate::seam_manager::SeamManager::new(
+            flash.clone(),
+            crate::seam_manager::SeamConfig::default(),
+        )),
+        ..Default::default()
+    };
+    let client: LlmClientHandle = main.clone();
+    let (engine, handle) =
+        crate::core::engine::build_engine(config, &Config::default(), Some(client), host);
+    tokio::spawn(async move { engine.run().await });
+
+    handle.send(make_send_op("status?")).await.expect("send op");
+    let events = collect_until_turn_complete(&handle).await;
+    let advanced = events
+        .iter()
+        .any(|e| matches!(e, Event::CycleAdvanced { .. }))
+        || {
+            // The handoff may trail TurnComplete.
+            let mut rx = handle.rx_event.write().await;
+            tokio::time::timeout(std::time::Duration::from_secs(10), async {
+                while let Some(event) = rx.recv().await {
+                    if matches!(event, Event::CycleAdvanced { .. }) {
+                        return true;
+                    }
+                }
+                false
+            })
+            .await
+            .unwrap_or(false)
+        };
+    assert!(advanced, "the cycle handoff ran");
+
+    assert_eq!(
+        flash.call_count(),
+        0,
+        "a seam-less session does not brief from the structured state alone"
+    );
+    assert_eq!(main.call_count(), 2, "the turn, then one briefing request");
+    let requests = main.captured_requests();
+    assert!(
+        format!("{:?}", requests[1].messages).contains("warp core breach"),
+        "the briefing request carries the conversation"
+    );
+}
+
+/// The base prompt tells the model to use `task_create_v2`; the registry
+/// only mounted the four tools behind a manager that no production config
+/// set, so the call answered "not registered".
+#[tokio::test]
+async fn task_v2_tools_are_registered_in_a_plain_session() {
+    let _env = HermeticEnv::new();
+    let tmp = tempdir().expect("tempdir");
+    let mock = MockLlmClient::new(vec![
+        canned::tool_call_turn(
+            "t1",
+            "task_create_v2",
+            r#"{"subject":"ship it","description":"the thing"}"#,
+        ),
+        canned::simple_text_turn("tracked"),
+    ]);
+    let (handle, _m) = spawn_engine_with_mock(test_engine_config(tmp.path()), mock);
+
+    handle
+        .send(make_send_op("track the work"))
+        .await
+        .expect("send op");
+    let events = collect_until_turn_complete(&handle).await;
+    let results: Vec<String> = events
+        .iter()
+        .filter_map(|e| match e {
+            Event::ToolCallComplete {
+                result: Ok(result), ..
+            } => Some(result.content.clone()),
+            _ => None,
+        })
+        .collect();
+    assert!(
+        results.iter().any(|r| !r.contains("is not registered")),
+        "task_create_v2 is registered: {results:?}"
     );
 }
 

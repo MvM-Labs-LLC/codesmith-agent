@@ -76,7 +76,8 @@ pub(crate) struct Cli {
     #[arg(long)]
     pub(crate) config: Option<PathBuf>,
 
-    /// Enable verbose logging
+    /// Enable verbose logging: verbose lines on stderr, and the file log at
+    /// debug for this run
     #[arg(short, long)]
     pub(crate) verbose: bool,
 
@@ -406,12 +407,17 @@ pub(crate) struct TeamTeammateArgs {
     /// Working directory for the teammate run.
     #[arg(long, value_name = "DIR")]
     cwd: Option<PathBuf>,
-    /// Sub-agent type (defaults to `team`).
+    /// Sub-agent type (defaults to `team`). Any other type appends that
+    /// role's prompt to the teammate's base prompt.
     #[arg(long = "agent-type", default_value = "team")]
     agent_type: String,
     /// Permission mode: `auto` (auto-approve tools) or `ask`.
     #[arg(long = "permission-mode", default_value = "ask")]
     permission_mode: String,
+    /// Carry the lead's YOLO trust (the sandbox bypass) into the teammate.
+    /// Off by default: an auto-approved lead's teammate keeps the sandbox.
+    #[arg(long = "trust-mode")]
+    trust_mode: bool,
     /// Optional comma-separated tool allowlist.
     #[arg(long = "allowed-tools", value_name = "CSV")]
     allowed_tools: Option<String>,
@@ -466,27 +472,74 @@ pub(crate) struct SwebenchExportArgs {
     model_name_or_path: Option<String>,
 }
 
-/// Spawn a tokio task that listens for terminating signals (SIGINT
-/// always; SIGTERM and SIGHUP on Unix) and, on receipt, restores the
-/// terminal modes and exits with the conventional 128 + signal code.
-/// Multiple deliveries are tolerated: once the cleanup runs, a second
-/// signal short-circuits to plain exit so a stuck cleanup can never
-/// trap a frustrated user pressing Ctrl+C repeatedly.
+/// Whether a terminating signal ends the process now. Ctrl+C does not
+/// while the REPL's turn pump holds it: every SIGINT listener is notified
+/// at once, so exiting there ended the session on the first press instead
+/// of letting the pump cancel the turn (a second press quits). `130` is
+/// the Ctrl+C exit code on every platform [`wait_for_terminating_signal`]
+/// serves.
+/// `(auto_approve, trust_mode)` for a headless run. `--auto` (and the YOLO
+/// opt-in) automate approvals; only the YOLO opt-in buys what `trust_mode`
+/// means — the unsandboxed shell and unconfined paths. Passing `--auto` as
+/// both ran the whole turn as YOLO.
+#[must_use]
+pub(crate) fn headless_posture(auto: bool, yolo: bool) -> (bool, bool) {
+    (auto || yolo, yolo)
+}
+
+/// The app mode of a headless run, from its trust: YOLO only under the
+/// YOLO opt-in.
+#[must_use]
+pub(crate) fn headless_mode(trust_mode: bool) -> crate::app_state::AppMode {
+    if trust_mode {
+        crate::app_state::AppMode::Yolo
+    } else {
+        crate::app_state::AppMode::Agent
+    }
+}
+
+fn signal_ends_process(exit_code: i32, turn_pump_holds_sigint: bool) -> bool {
+    exit_code != 130 || !turn_pump_holds_sigint
+}
+
+/// Spawn a tokio task that listens for terminating signals (SIGINT,
+/// SIGTERM and SIGHUP on Unix) and, on receipt, restores the terminal
+/// modes and exits with the conventional 128 + signal code. A Ctrl+C the
+/// REPL's turn pump is handling is left to it (see
+/// [`signal_ends_process`]); the task keeps listening, so a later SIGTERM
+/// or SIGHUP still restores the terminal.
 ///
 /// See the call site in `main` for the rationale (#1583).
 pub(crate) fn spawn_signal_cleanup_task() {
     tokio::spawn(async {
-        let exit_code = wait_for_terminating_signal().await;
-        // If we get here a fatal signal arrived. Restore the terminal
-        // and exit. A second signal during cleanup re-enters this
-        // path and aborts via `std::process::exit` directly.
-        static CLEANED_UP: std::sync::atomic::AtomicBool =
-            std::sync::atomic::AtomicBool::new(false);
-        if !CLEANED_UP.swap(true, std::sync::atomic::Ordering::SeqCst) {
+        loop {
+            let exit_code = wait_for_terminating_signal().await;
+            if !signal_ends_process(exit_code, crate::interactive::turn_pump_holds_sigint()) {
+                continue;
+            }
             restore_terminal_best_effort();
+            std::process::exit(exit_code);
         }
-        std::process::exit(exit_code);
     });
+}
+
+#[cfg(test)]
+mod signal_cleanup_tests {
+    use super::*;
+
+    #[test]
+    fn ctrl_c_is_left_to_the_turn_pump_only_while_it_holds_it() {
+        assert!(
+            !signal_ends_process(130, true),
+            "the pump cancels the turn; the process stays up"
+        );
+        assert!(
+            signal_ends_process(130, false),
+            "no pump holding it: Ctrl+C exits"
+        );
+        assert!(signal_ends_process(143, true), "SIGTERM always exits");
+        assert!(signal_ends_process(129, true), "SIGHUP always exits");
+    }
 }
 
 #[cfg(unix)]
@@ -621,7 +674,6 @@ pub(crate) struct EvalArgs {
     #[arg(long, default_value_t = false)]
     json: bool,
     /// Append one JSONL fixture line per step to `<DIR>/<scenario>.jsonl`.
-    /// Mock LLM tests can later replay these fixtures.
     #[arg(long, value_name = "DIR")]
     record: Option<PathBuf>,
 }
@@ -982,13 +1034,13 @@ pub(crate) async fn real_main() -> Result<()> {
     // toggled) leaves the user's shell receiving raw CSI sequences
     // like `^[[>5u` until they run `reset` (#1583).
     //
-    // Once the REPL's raw mode is engaged the terminal driver delivers
-    // Ctrl+C as the byte 0x03 rather than SIGINT, so the in-REPL key
-    // handler — not this handler — is what processes user interrupts
-    // during normal operation. This handler exists for the gaps:
-    // pre-REPL subcommands (--version, doctor, login, …), the moments
-    // around enable_raw_mode / disable_raw_mode, the external-editor
-    // suspend path, and SIGTERM / SIGHUP from the OS.
+    // The REPL never enters raw mode, so a mid-turn Ctrl+C is a real
+    // SIGINT that reaches this task and the turn pump alike: the pump
+    // cancels the turn and this task stands down for that press (see
+    // `spawn_signal_cleanup_task`). This handler exists for everything
+    // the pump is not holding — pre-REPL subcommands (--version, doctor,
+    // login, …), the blocking prompts inside a turn, the external-editor
+    // suspend path — and for SIGTERM / SIGHUP from the OS.
     spawn_signal_cleanup_task();
 
     let argv: Vec<std::ffi::OsString> = std::env::args_os().collect();
@@ -1008,7 +1060,17 @@ pub(crate) async fn real_main() -> Result<()> {
             err.exit();
         }
     };
+
+    // The file log comes before anything that can log: config loading,
+    // presets and every subsystem emit `tracing` events, which were dropped
+    // on the floor before this subscriber existed. It resolves its home from
+    // `$CODESMITH_HOME` alone — `--config` selects a file, not a state root —
+    // so argv parsing is all it has to wait for.
+    let _file_log = logging::file_log::init(cli.verbose)?;
     logging::set_verbose(cli.verbose || logging::env_requests_verbose_logging());
+    // Before anything opens snapshots, tasks or pasted images: the state
+    // v0.10–v0.12 left under ~/.codesmith/.codesmith moves up to ~/.codesmith.
+    crate::task_manager::migrate_legacy_nested_home().await;
 
     // Handle subcommands first
     if let Some(command) = cli.command.clone() {
@@ -1017,8 +1079,19 @@ pub(crate) async fn real_main() -> Result<()> {
                 let mut config = load_config_from_cli(&cli)?;
                 let workspace = resolve_workspace(&cli);
                 // Fold the preset layer in so the reported tier (and the
-                // effective switches) match an interactive session.
-                crate::presets::apply_config_preset(&mut config, &workspace);
+                // effective switches) match an interactive session. Its
+                // workspace layer is workspace-controlled input: it loads
+                // under the same trust boundary as the project config.
+                let boundary = resolve_workspace_init_boundary(
+                    &workspace,
+                    cli.skip_onboarding,
+                    cli.yolo || config.yolo.unwrap_or(false),
+                );
+                crate::presets::apply_config_preset(
+                    &mut config,
+                    should_load_project_config(cli.no_project_config, &boundary)
+                        .then_some(workspace.as_path()),
+                )?;
                 if args.json {
                     run_doctor_json(&config, &workspace, cli.config.as_deref())
                 } else {
@@ -1115,7 +1188,7 @@ pub(crate) async fn real_main() -> Result<()> {
                 // `config.yolo`) is not a CLI flag. Honour either source.
                 let yolo = cli.yolo || config.yolo.unwrap_or(false);
                 let system_prompt_override = resolve_exec_system_prompt_override(&config, &args)?;
-                let append_system_prompts = resolve_exec_append_system_prompts(&config, &args);
+                let append_system_prompts = resolve_exec_append_system_prompts(&config, &args)?;
                 let prompt_cache_breaker = args.prompt_cache_breaker.clone();
                 let needs_engine = args.auto
                     || yolo
@@ -1126,15 +1199,15 @@ pub(crate) async fn real_main() -> Result<()> {
                         || config.max_subagents(),
                         |value| value.clamp(1, MAX_SUBAGENTS),
                     );
-                    let auto_mode = args.auto || yolo;
+                    let (auto_approve, trust_mode) = headless_posture(args.auto, yolo);
                     run_exec_agent(
                         &config,
                         &model,
                         &prompt,
                         workspace,
                         max_subagents,
-                        auto_mode,
-                        auto_mode,
+                        auto_approve,
+                        trust_mode,
                         args.json,
                         resume_session_id,
                         args.output_format,
@@ -1143,10 +1216,16 @@ pub(crate) async fn real_main() -> Result<()> {
                         prompt_cache_breaker,
                     )
                     .await
-                } else if args.json {
-                    run_one_shot_json(&config, &model, &prompt, system_prompt_override).await
                 } else {
-                    run_one_shot(&config, &model, &prompt, system_prompt_override).await
+                    // No engine assembles the prompt here: the append
+                    // sources are rendered after the override directly.
+                    let system =
+                        one_shot_system_prompt(system_prompt_override, &append_system_prompts);
+                    if args.json {
+                        run_one_shot_json(&config, &model, &prompt, system).await
+                    } else {
+                        run_one_shot(&config, &model, &prompt, system).await
+                    }
                 }
             }
             Commands::Swebench(args) => {
@@ -1200,8 +1279,18 @@ pub(crate) async fn real_main() -> Result<()> {
                 let mut config = load_config_from_cli(&cli)?;
                 let workspace = resolve_workspace(&cli);
                 // Apply the layer so the reported effective preset (diy
-                // detection, alias canonicalization) matches a live session.
-                crate::presets::apply_config_preset(&mut config, &workspace);
+                // detection, alias canonicalization) matches a live session —
+                // with the workspace layer under the project-config trust gate.
+                let boundary = resolve_workspace_init_boundary(
+                    &workspace,
+                    cli.skip_onboarding,
+                    cli.yolo || config.yolo.unwrap_or(false),
+                );
+                crate::presets::apply_config_preset(
+                    &mut config,
+                    should_load_project_config(cli.no_project_config, &boundary)
+                        .then_some(workspace.as_path()),
+                )?;
                 run_preset_command(&config, command)
             }
             Commands::Sandbox(args) => match args.command {
@@ -1281,9 +1370,6 @@ pub(crate) async fn real_main() -> Result<()> {
     // for follow-up messages. Use `codesmith exec` for explicit non-interactive
     // one-shot behavior (#2370).
     let config = load_config_from_cli(&cli)?;
-    if let Some(initial_input) = top_level_prompt_initial_input(&cli.prompt) {
-        return run_interactive(&cli, &config, None, Some(initial_input)).await;
-    }
 
     // Handle session resume. Plain `codesmith` starts fresh: interrupted
     // snapshots are preserved for explicit resume, but never auto-attached.
@@ -1300,6 +1386,12 @@ pub(crate) async fn real_main() -> Result<()> {
     } else {
         None
     };
+
+    // `--resume` / `--continue` apply to prompt mode as they do to
+    // `codesmith pr`: the prompt continues that session.
+    if let Some(initial_input) = top_level_prompt_initial_input(&cli.prompt) {
+        return run_interactive(&cli, &config, resume_session_id, Some(initial_input)).await;
+    }
 
     // Default: Interactive REPL
     // --yolo starts in YOLO mode (shell + trust + auto-approve)
@@ -1565,6 +1657,15 @@ pub(crate) fn prediction_path_inside_workspace(
     } else {
         cwd.join(predictions_path)
     };
+    // Canonical form on both sides, as `workspace_abs` already is. The file
+    // need not exist yet (first run), so its parent is resolved and the name
+    // re-joined.
+    let resolved = prediction_abs.canonicalize().ok().or_else(|| {
+        let parent = prediction_abs.parent()?;
+        let name = prediction_abs.file_name()?;
+        Some(parent.canonicalize().ok()?.join(name))
+    });
+    let prediction_abs = resolved.unwrap_or(prediction_abs);
     let Ok(relative) = prediction_abs.strip_prefix(&workspace_abs) else {
         return Ok(None);
     };
@@ -1573,6 +1674,40 @@ pub(crate) fn prediction_path_inside_workspace(
         Ok(None)
     } else {
         Ok(Some(relative))
+    }
+}
+
+#[cfg(test)]
+mod prediction_path_tests {
+    use super::*;
+
+    /// A spelled path (`sub/..`, or a symlinked `/tmp`, `/var`) inside the
+    /// workspace must still be recognised, or the predictions file leaks
+    /// into the exported diff.
+    #[test]
+    fn prediction_path_is_matched_in_canonical_form() {
+        let workspace = tempfile::tempdir().expect("workspace");
+        std::fs::create_dir(workspace.path().join("sub")).expect("subdir");
+        let spelled = workspace
+            .path()
+            .join("sub")
+            .join("..")
+            .join("all_preds.jsonl");
+        assert_eq!(
+            prediction_path_inside_workspace(workspace.path(), &spelled).unwrap(),
+            Some("all_preds.jsonl".to_string())
+        );
+
+        let elsewhere = tempfile::tempdir().expect("elsewhere");
+        let outside = elsewhere
+            .path()
+            .join("sub")
+            .join("..")
+            .join("all_preds.jsonl");
+        assert_eq!(
+            prediction_path_inside_workspace(workspace.path(), &outside).unwrap(),
+            None
+        );
     }
 }
 
@@ -1984,9 +2119,9 @@ pub(crate) fn run_setup(config: &Config, workspace: &Path, args: SetupArgs) -> R
 
     println!(
         "{}",
-        "DeepSeek Setup".truecolor(aqua_r, aqua_g, aqua_b).bold()
+        "CodeSmith Setup".truecolor(aqua_r, aqua_g, aqua_b).bold()
     );
-    println!("{}", "==============".truecolor(sky_r, sky_g, sky_b));
+    println!("{}", "===============".truecolor(sky_r, sky_g, sky_b));
     println!(
         "Workspace: {}",
         codesmith_agent_runtime::utils::display_path(workspace)
@@ -2095,7 +2230,77 @@ pub(crate) fn report_write_status(label: &str, path: &Path, status: WriteStatus)
     }
 }
 
-/// Source of the resolved DeepSeek API key, used in status reports.
+/// Where a provider's key comes from, and the command that saves one —
+/// the hint `setup --status` prints and the doctor's advice on a rejected
+/// key. DeepSeek is only one provider among the configured ones.
+fn provider_key_hints(provider: crate::config::ApiProvider) -> (&'static str, &'static str) {
+    match provider {
+        crate::config::ApiProvider::NvidiaNim => (
+            "NVIDIA_API_KEY",
+            "codesmith auth set --provider nvidia-nim --api-key \"...\"",
+        ),
+        crate::config::ApiProvider::Openai => (
+            "OPENAI_API_KEY",
+            "codesmith auth set --provider openai --api-key \"...\"",
+        ),
+        crate::config::ApiProvider::Atlascloud => (
+            "ATLASCLOUD_API_KEY",
+            "codesmith auth set --provider atlascloud --api-key \"...\"",
+        ),
+        crate::config::ApiProvider::WanjieArk => (
+            "WANJIE_ARK_API_KEY",
+            "codesmith auth set --provider wanjie-ark --api-key \"...\"",
+        ),
+        crate::config::ApiProvider::Openrouter => (
+            "OPENROUTER_API_KEY",
+            "codesmith auth set --provider openrouter --api-key \"...\"",
+        ),
+        crate::config::ApiProvider::XiaomiMimo => (
+            "XIAOMI_MIMO_API_KEY/XIAOMI_API_KEY/MIMO_API_KEY",
+            "codesmith auth set --provider xiaomi-mimo --api-key \"...\"",
+        ),
+        crate::config::ApiProvider::Novita => (
+            "NOVITA_API_KEY",
+            "codesmith auth set --provider novita --api-key \"...\"",
+        ),
+        crate::config::ApiProvider::Fireworks => (
+            "FIREWORKS_API_KEY",
+            "codesmith auth set --provider fireworks --api-key \"...\"",
+        ),
+        crate::config::ApiProvider::Siliconflow => (
+            "SILICONFLOW_API_KEY",
+            "codesmith auth set --provider siliconflow --api-key \"...\"",
+        ),
+        crate::config::ApiProvider::Moonshot => (
+            "MOONSHOT_API_KEY/KIMI_API_KEY",
+            "codesmith auth set --provider moonshot --api-key \"...\"",
+        ),
+        crate::config::ApiProvider::Sglang => (
+            "SGLANG_API_KEY",
+            "codesmith auth set --provider sglang --api-key \"...\"",
+        ),
+        crate::config::ApiProvider::Vllm => (
+            "VLLM_API_KEY",
+            "codesmith auth set --provider vllm --api-key \"...\"",
+        ),
+        crate::config::ApiProvider::Ollama => {
+            ("OLLAMA_API_KEY", "codesmith auth set --provider ollama")
+        }
+        crate::config::ApiProvider::Volcengine => (
+            "VOLCENGINE_API_KEY",
+            "codesmith auth set --provider volcengine",
+        ),
+        crate::config::ApiProvider::Anthropic => (
+            "ANTHROPIC_API_KEY/CLAUDE_API_KEY",
+            "codesmith auth set --provider anthropic --api-key \"...\"",
+        ),
+        crate::config::ApiProvider::Deepseek => {
+            ("DEEPSEEK_API_KEY", "codesmith auth set --provider deepseek")
+        }
+    }
+}
+
+/// Source of the resolved provider API key, used in status reports.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum ApiKeySource {
     Env,
@@ -2156,14 +2361,14 @@ pub(crate) fn run_setup_status(config: &Config, workspace: &Path) -> Result<()> 
 
     println!(
         "{}",
-        "DeepSeek Status".truecolor(aqua_r, aqua_g, aqua_b).bold()
+        "CodeSmith Status".truecolor(aqua_r, aqua_g, aqua_b).bold()
     );
-    println!("{}", "===============".truecolor(sky_r, sky_g, sky_b));
+    println!("{}", "================".truecolor(sky_r, sky_g, sky_b));
     println!("workspace: {}", workspace.display());
 
     match resolve_api_key_source(config) {
         ApiKeySource::Env => println!(
-            "  {} api_key: set via DEEPSEEK_API_KEY",
+            "  {} api_key: set via an environment variable",
             "✓".truecolor(aqua_r, aqua_g, aqua_b)
         ),
         ApiKeySource::Keyring => println!(
@@ -2175,70 +2380,7 @@ pub(crate) fn run_setup_status(config: &Config, workspace: &Path) -> Result<()> 
             "✓".truecolor(aqua_r, aqua_g, aqua_b)
         ),
         ApiKeySource::Missing => {
-            let (env_var, login_hint) = match config.api_provider() {
-                crate::config::ApiProvider::NvidiaNim => (
-                    "NVIDIA_API_KEY",
-                    "codesmith auth set --provider nvidia-nim --api-key \"...\"",
-                ),
-                crate::config::ApiProvider::Openai => (
-                    "OPENAI_API_KEY",
-                    "codesmith auth set --provider openai --api-key \"...\"",
-                ),
-                crate::config::ApiProvider::Atlascloud => (
-                    "ATLASCLOUD_API_KEY",
-                    "codesmith auth set --provider atlascloud --api-key \"...\"",
-                ),
-                crate::config::ApiProvider::WanjieArk => (
-                    "WANJIE_ARK_API_KEY",
-                    "codesmith auth set --provider wanjie-ark --api-key \"...\"",
-                ),
-                crate::config::ApiProvider::Openrouter => (
-                    "OPENROUTER_API_KEY",
-                    "codesmith auth set --provider openrouter --api-key \"...\"",
-                ),
-                crate::config::ApiProvider::XiaomiMimo => (
-                    "XIAOMI_MIMO_API_KEY/XIAOMI_API_KEY/MIMO_API_KEY",
-                    "codesmith auth set --provider xiaomi-mimo --api-key \"...\"",
-                ),
-                crate::config::ApiProvider::Novita => (
-                    "NOVITA_API_KEY",
-                    "codesmith auth set --provider novita --api-key \"...\"",
-                ),
-                crate::config::ApiProvider::Fireworks => (
-                    "FIREWORKS_API_KEY",
-                    "codesmith auth set --provider fireworks --api-key \"...\"",
-                ),
-                crate::config::ApiProvider::Siliconflow => (
-                    "SILICONFLOW_API_KEY",
-                    "codesmith auth set --provider siliconflow --api-key \"...\"",
-                ),
-                crate::config::ApiProvider::Moonshot => (
-                    "MOONSHOT_API_KEY/KIMI_API_KEY",
-                    "codesmith auth set --provider moonshot --api-key \"...\"",
-                ),
-                crate::config::ApiProvider::Sglang => (
-                    "SGLANG_API_KEY",
-                    "codesmith auth set --provider sglang --api-key \"...\"",
-                ),
-                crate::config::ApiProvider::Vllm => (
-                    "VLLM_API_KEY",
-                    "codesmith auth set --provider vllm --api-key \"...\"",
-                ),
-                crate::config::ApiProvider::Ollama => {
-                    ("OLLAMA_API_KEY", "codesmith auth set --provider ollama")
-                }
-                crate::config::ApiProvider::Volcengine => (
-                    "VOLCENGINE_API_KEY",
-                    "codesmith auth set --provider volcengine",
-                ),
-                crate::config::ApiProvider::Anthropic => (
-                    "ANTHROPIC_API_KEY/CLAUDE_API_KEY",
-                    "codesmith auth set --provider anthropic --api-key \"...\"",
-                ),
-                crate::config::ApiProvider::Deepseek => {
-                    ("DEEPSEEK_API_KEY", "codesmith auth set --provider deepseek")
-                }
-            };
+            let (env_var, login_hint) = provider_key_hints(config.api_provider());
             println!(
                 "  {} api_key: missing  (set {env_var} or `[providers.{}].api_key` in ~/.codesmith/config.toml; or run `{login_hint}`)",
                 "✗".truecolor(red_r, red_g, red_b),
@@ -2421,7 +2563,12 @@ pub(crate) async fn run_doctor(
     // Version info
     println!("{}", "Version Information:".bold());
     println!("  codesmith: {}", env!("CODESMITH_BUILD_VERSION"));
-    println!("  rust: {}", rustc_version());
+    // Each probe spawns and waits on a child process: on the blocking
+    // pool, because `/doctor` also runs inside the live REPL.
+    let rust_version = tokio::task::spawn_blocking(rustc_version)
+        .await
+        .expect("the rustc version probe does not panic");
+    println!("  rust: {rust_version}");
     println!();
 
     println!("{}", "Updates:".bold());
@@ -2758,8 +2905,9 @@ pub(crate) async fn run_doctor(
                     ),
                 );
                 if error_msg.contains("401") || error_msg.contains("Unauthorized") {
+                    let (env_var, login_hint) = provider_key_hints(config.api_provider());
                     println!(
-                        "    Invalid API key. Check `codesmith auth status`, DEEPSEEK_API_KEY, or config.toml"
+                        "    Invalid API key. Check `codesmith auth status`, {env_var}, or config.toml"
                     );
                     if matches!(api_key_source, ApiKeySource::Keyring) {
                         println!(
@@ -2770,15 +2918,15 @@ pub(crate) async fn run_doctor(
                         );
                     } else if matches!(api_key_source, ApiKeySource::Env) {
                         println!(
-                            "    The rejected key came from DEEPSEEK_API_KEY; no saved config key is present."
+                            "    The rejected key came from an environment variable; no saved config key is present."
                         );
                         println!(
-                            "    Run `codesmith auth set --provider deepseek` to save a config key that overrides stale env."
+                            "    Run `{login_hint}` to save a config key that overrides stale env."
                         );
                     }
                 } else if error_msg.contains("403") || error_msg.contains("Forbidden") {
                     println!(
-                        "    API key lacks permissions. Verify key is active at platform.deepseek.com"
+                        "    API key lacks permissions. Verify the key is active for your provider"
                     );
                 } else if error_msg.contains("timeout") || error_msg.contains("Timeout") {
                     for line in doctor_timeout_recovery_lines(config) {
@@ -2866,7 +3014,7 @@ pub(crate) async fn run_doctor(
                         }
                     };
                     println!("{icon}");
-                    if !server.enabled {
+                    if !server.is_enabled() {
                         println!("      (disabled)");
                     }
                 }
@@ -3098,7 +3246,19 @@ pub(crate) async fn run_doctor(
     println!();
     println!("{}", "Tool Dependencies:".bold());
 
-    match codesmith_agent_runtime::dependencies::resolve_python_interpreter() {
+    let (python, node, pandoc, tesseract, pdftotext) = tokio::task::spawn_blocking(|| {
+        (
+            codesmith_agent_runtime::dependencies::resolve_python_interpreter(),
+            codesmith_agent_runtime::dependencies::resolve_node(),
+            codesmith_agent_runtime::dependencies::resolve_pandoc(),
+            codesmith_agent_runtime::dependencies::resolve_tesseract(),
+            codesmith_agent_runtime::dependencies::resolve_pdftotext(),
+        )
+    })
+    .await
+    .expect("the tool dependency probes do not panic");
+
+    match python {
         Some(name) => println!(
             "  {} Python: {} → code_execution tool registered",
             "✓".truecolor(aqua_r, aqua_g, aqua_b),
@@ -3134,7 +3294,7 @@ pub(crate) async fn run_doctor(
         }
     }
 
-    match codesmith_agent_runtime::dependencies::resolve_node() {
+    match node {
         Some(_) => println!(
             "  {} Node.js: present → js_execution tool registered",
             "✓".truecolor(aqua_r, aqua_g, aqua_b),
@@ -3163,7 +3323,7 @@ pub(crate) async fn run_doctor(
         }
     }
 
-    match codesmith_agent_runtime::dependencies::resolve_pandoc() {
+    match pandoc {
         Some(_) => println!(
             "  {} pandoc: present → pandoc_convert tool registered",
             "✓".truecolor(aqua_r, aqua_g, aqua_b),
@@ -3186,7 +3346,7 @@ pub(crate) async fn run_doctor(
         }
     }
 
-    match codesmith_agent_runtime::dependencies::resolve_tesseract() {
+    match tesseract {
         Some(_) => {
             if cfg!(target_os = "macos") {
                 println!(
@@ -3234,10 +3394,11 @@ pub(crate) async fn run_doctor(
     // know they can opt in via `prefer_external_pdftotext = true`, and
     // (b) so users who *did* opt in get a clean signal when the binary
     // is missing rather than discovering it on the next PDF read.
-    let prefer_external = crate::settings::Settings::load()
+    let prefer_external = crate::settings::Settings::load_off_runtime()
+        .await
         .map(|s| s.prefer_external_pdftotext)
         .unwrap_or(false);
-    match codesmith_agent_runtime::dependencies::resolve_pdftotext() {
+    match pdftotext {
         Some(_) => {
             if prefer_external {
                 println!(
@@ -3394,6 +3555,37 @@ pub(crate) async fn run_doctor(
     }
 }
 
+/// Memory feature state for `doctor --json` (#489): operators ask "is
+/// memory on?" and "where does it live?". `enabled` is the switch a
+/// session really honours — `Config::memory_enabled()`, on by default — not
+/// the `CODESMITH_MEMORY` variable on its own.
+fn memory_summary(config: &Config) -> serde_json::Value {
+    let memory_path = config.memory_path();
+    serde_json::json!({
+        "enabled": config.memory_enabled(),
+        "path": memory_path.display().to_string(),
+        "file_present": memory_path.exists(),
+    })
+}
+
+#[cfg(test)]
+mod doctor_memory_tests {
+    use super::*;
+
+    #[test]
+    fn memory_summary_reports_the_switch_a_session_honours() {
+        let _guard = codesmith_agent_runtime::test_support::lock_test_env();
+        unsafe { std::env::remove_var("CODESMITH_DISABLE_AUTO_MEMORY") };
+        let enabled_by_default = memory_summary(&Config::default())["enabled"].clone();
+        unsafe { std::env::set_var("CODESMITH_DISABLE_AUTO_MEMORY", "1") };
+        let disabled = memory_summary(&Config::default())["enabled"].clone();
+        unsafe { std::env::remove_var("CODESMITH_DISABLE_AUTO_MEMORY") };
+
+        assert_eq!(enabled_by_default, serde_json::json!(true));
+        assert_eq!(disabled, serde_json::json!(false));
+    }
+}
+
 /// Machine-readable counterpart to `run_doctor`. Skips the live API call so it
 /// is safe to run in CI and from non-interactive scripts.
 pub(crate) fn run_doctor_json(
@@ -3497,28 +3689,7 @@ pub(crate) fn run_doctor_json(
     let tools_dir = default_tools_dir();
     let plugins_dir = default_plugins_dir();
 
-    // Memory feature state (#489). Operators ask "is memory on?" and
-    // "where does it live?" — surface both here so the question can be
-    // answered without booting the REPL. Both inputs are checked: the
-    // config flag and the env-var override that the runtime would
-    // honour. (The dedicated `Config::memory_enabled()` accessor lives
-    // on the memory-MVP branch (#518); this duplicates the same logic
-    // until the two PRs land and it can be replaced with a single
-    // method call.)
-    let memory_path = config.memory_path();
-    let memory_enabled_env = codesmith_config::codesmith_env("MEMORY").is_some_and(|raw| {
-        matches!(
-            raw.trim().to_ascii_lowercase().as_str(),
-            "1" | "on" | "true" | "yes" | "y" | "enabled"
-        )
-    });
-    let memory_summary = json!({
-        // The MVP feature is opt-in by default; this defaults to false
-        // on branches without the [memory] section in `Config`.
-        "enabled": memory_enabled_env,
-        "path": memory_path.display().to_string(),
-        "file_present": memory_path.exists(),
-    });
+    let memory_summary = memory_summary(config);
     let api_target = doctor_api_target(config);
     let strict_tool_mode = doctor_strict_tool_mode_status(config);
 
@@ -4035,6 +4206,9 @@ pub(crate) fn init_project() -> Result<()> {
                 "✗".truecolor(red_r, red_g, red_b),
                 e
             );
+            // Scripts chain on this exit code: a missing file must not
+            // read as success.
+            return Err(e.into());
         }
     }
 
@@ -4136,13 +4310,17 @@ fn dump_effective_config(cli: &Cli) -> Result<()> {
     }
     if should_load_project_config(cli.no_project_config, &boundary) {
         merge_project_config(&mut config, &workspace);
+        crate::config::apply_requirements(&mut config)?;
     }
     if config.preset_selection().is_none()
         && let Some(persisted) = crate::presets::persisted_selection()
     {
         config.preset = Some(persisted);
     }
-    crate::presets::apply_config_preset(&mut config, &workspace);
+    crate::presets::apply_config_preset(
+        &mut config,
+        should_load_project_config(cli.no_project_config, &boundary).then_some(workspace.as_path()),
+    )?;
     println!(
         "# Effective configuration for {} (secrets redacted)",
         workspace.display()
@@ -4180,6 +4358,20 @@ pub(crate) fn load_config_from_cli_with_exec_model(
         .or_else(|| codesmith_config::codesmith_env("PROFILE"));
     let mut config = Config::load(cli.config.clone(), profile.as_deref())?;
     warn_unknown_config_keys(&config);
+    // Top-level `--custom-provider <id>`: the same fold `Config::load`
+    // performs for the `CODESMITH_CUSTOM_PROVIDER` handoff. `validate` runs
+    // again so a bad id fails loud here instead of being silently dropped.
+    // Folded before `--model`, so the model flag lands on the entry it
+    // selects (after it, the flag was dropped for a custom route).
+    if let Some(id) = cli
+        .custom_provider
+        .as_deref()
+        .map(str::trim)
+        .filter(|id| !id.is_empty())
+    {
+        config.custom_provider = Some(id.to_string());
+        config.validate()?;
+    }
     // Top-level `--model <id>`: the same slot fold as the facade's
     // `CODESMITH_MODEL` handoff — wins over config.toml and satisfies the
     // custom-gateway explicit-model check below.
@@ -4190,17 +4382,32 @@ pub(crate) fn load_config_from_cli_with_exec_model(
     {
         config.set_explicit_model_override(model);
     }
-    // Top-level `--custom-provider <id>`: the same fold `Config::load`
-    // performs for the `CODESMITH_CUSTOM_PROVIDER` handoff. `validate` runs
-    // again so a bad id fails loud here instead of being silently dropped.
-    if let Some(id) = cli
-        .custom_provider
+    // Top-level `--approval-policy` / `--sandbox-mode`: parsed and listed in
+    // `--help` since the flags landed, but never read — the session ran on
+    // the config/default posture. An explicit flag wins over config.toml.
+    if let Some(policy) = cli
+        .approval_policy
         .as_deref()
         .map(str::trim)
-        .filter(|id| !id.is_empty())
+        .filter(|policy| !policy.is_empty())
     {
-        config.custom_provider = Some(id.to_string());
+        config.approval_policy = Some(policy.to_string());
+    }
+    if let Some(mode) = cli
+        .sandbox_mode
+        .as_deref()
+        .map(str::trim)
+        .filter(|mode| !mode.is_empty())
+    {
+        config.sandbox_mode = Some(mode.to_string());
+    }
+    if cli.approval_policy.is_some() || cli.sandbox_mode.is_some() {
+        // Re-validate so a bad value fails loud here.
         config.validate()?;
+        // The allowlists ran inside `Config::load`, before these flags
+        // landed: a host allowing only `never` must still refuse
+        // `--approval-policy on-request`.
+        crate::config::apply_requirements(&mut config)?;
     }
     config.require_explicit_model_on_custom_gateway(exec_model)?;
     cli.feature_toggles.apply(&mut config)?;
@@ -4325,8 +4532,12 @@ pub(crate) fn pick_session_id() -> Result<String> {
     let idx: usize = input
         .parse()
         .map_err(|_| anyhow::anyhow!("Invalid input"))?;
+    // The list is 1-based: `0` is out of range, not the first entry.
     let session = sessions
-        .get(idx.saturating_sub(1))
+        .get(
+            idx.checked_sub(1)
+                .ok_or_else(|| anyhow::anyhow!("Selection out of range"))?,
+        )
         .ok_or_else(|| anyhow::anyhow!("Selection out of range"))?;
     Ok(session.id.clone())
 }
@@ -4418,11 +4629,11 @@ pub(crate) async fn run_pr(
         );
     }
 
-    let view = run_gh_pr_view(number, repo)?;
-    let diff = run_gh_pr_diff(number, repo)?;
+    let view = run_gh_pr_view(number, repo, None)?;
+    let diff = run_gh_pr_diff(number, repo, None)?;
 
     if checkout {
-        match run_gh_pr_checkout(number, repo) {
+        match run_gh_pr_checkout(number, repo, None) {
             Ok(()) => eprintln!("Checked out PR #{number} into the current workspace."),
             Err(err) => eprintln!(
                 "warning: gh pr checkout #{number} failed ({err}). Continuing without checkout."
@@ -4490,12 +4701,21 @@ pub(crate) struct GhPullRequest {
     pub(crate) url: String,
 }
 
-pub(crate) fn run_gh_pr_view(number: u32, repo: Option<&str>) -> Result<GhPullRequest> {
+/// `cwd` is where `gh` resolves the repository from; `None` keeps the
+/// process cwd.
+pub(crate) fn run_gh_pr_view(
+    number: u32,
+    repo: Option<&str>,
+    cwd: Option<&Path>,
+) -> Result<GhPullRequest> {
     let mut cmd = codesmith_agent_runtime::dependencies::Gh::command()
         .ok_or_else(|| anyhow::anyhow!("gh not found on PATH"))?;
     cmd.arg("pr").arg("view").arg(number.to_string());
     if let Some(r) = repo {
         cmd.arg("--repo").arg(r);
+    }
+    if let Some(cwd) = cwd {
+        cmd.current_dir(cwd);
     }
     cmd.arg("--json")
         .arg("title,body,baseRefName,headRefName,url");
@@ -4525,12 +4745,19 @@ pub(crate) fn run_gh_pr_view(number: u32, repo: Option<&str>) -> Result<GhPullRe
     })
 }
 
-pub(crate) fn run_gh_pr_diff(number: u32, repo: Option<&str>) -> Result<String> {
+pub(crate) fn run_gh_pr_diff(
+    number: u32,
+    repo: Option<&str>,
+    cwd: Option<&Path>,
+) -> Result<String> {
     let mut cmd = codesmith_agent_runtime::dependencies::Gh::command()
         .ok_or_else(|| anyhow::anyhow!("gh not found on PATH"))?;
     cmd.arg("pr").arg("diff").arg(number.to_string());
     if let Some(r) = repo {
         cmd.arg("--repo").arg(r);
+    }
+    if let Some(cwd) = cwd {
+        cmd.current_dir(cwd);
     }
     let output = cmd
         .output()
@@ -4542,12 +4769,19 @@ pub(crate) fn run_gh_pr_diff(number: u32, repo: Option<&str>) -> Result<String> 
     Ok(String::from_utf8_lossy(&output.stdout).to_string())
 }
 
-pub(crate) fn run_gh_pr_checkout(number: u32, repo: Option<&str>) -> Result<()> {
+pub(crate) fn run_gh_pr_checkout(
+    number: u32,
+    repo: Option<&str>,
+    cwd: Option<&Path>,
+) -> Result<()> {
     let mut cmd = codesmith_agent_runtime::dependencies::Gh::command()
         .ok_or_else(|| anyhow::anyhow!("gh not found on PATH"))?;
     cmd.arg("pr").arg("checkout").arg(number.to_string());
     if let Some(r) = repo {
         cmd.arg("--repo").arg(r);
+    }
+    if let Some(cwd) = cwd {
+        cmd.current_dir(cwd);
     }
     let output = cmd
         .output()
@@ -4777,6 +5011,9 @@ pub(crate) async fn run_mcp_command(config: &Config, command: McpCommand) -> Res
             let secrets = codesmith_agent_runtime::mcp_oauth::default_secrets();
             codesmith_agent_runtime::mcp_oauth::run_device_flow(&client, &secrets, &server, oauth)
                 .await?;
+            // A 401 recorded before this lingers in the needs-auth cache for
+            // its whole TTL; the reconnect below must reach the server.
+            codesmith_agent_runtime::mcp::forget_needs_auth(&server);
             println!("Reconnect with `codesmith mcp connect {server}` to use it.");
             Ok(())
         }
@@ -4800,7 +5037,14 @@ pub(crate) async fn run_mcp_command(config: &Config, command: McpCommand) -> Res
                     }
                 }
             } else {
-                let _ = pool.connect_all().await;
+                let errors = pool.connect_all().await;
+                // A server that failed to start (a typo'd package, an
+                // expired OAuth token) is the usual reason to run this
+                // command; `mcp connect` and `mcp validate` surface the same
+                // errors, this arm dropped them.
+                for (name, err) in &errors {
+                    eprintln!("warning: MCP server '{name}' failed to connect: {err:#}");
+                }
                 let tools = pool.all_tools();
                 if tools.is_empty() {
                     println!("No MCP tools discovered.");
@@ -4943,7 +5187,7 @@ pub(crate) async fn run_mcp_command(config: &Config, command: McpCommand) -> Res
             );
             save_mcp_config(&config_path, &cfg)?;
             println!(
-                "Registered DeepSeek as MCP server '{name}' in {}",
+                "Registered CodeSmith as MCP server '{name}' in {}",
                 config_path.display()
             );
             println!("  command: {exe_str}");
@@ -4987,10 +5231,19 @@ pub(crate) fn doctor_check_mcp_server(server: &McpServerConfig) -> McpServerDoct
 
     // URL-based server — report the configured transport and URL.
     if let Some(ref url) = server.url {
-        let label =
-            codesmith_agent_runtime::mcp::mcp_transport_label(server.transport.as_deref(), true)
-                .unwrap_or("invalid");
-        return McpServerDoctorStatus::Ok(format!("{label} server at {url}"));
+        return match codesmith_agent_runtime::mcp::mcp_transport_label(
+            server.transport.as_deref(),
+            true,
+        ) {
+            Ok(label) => McpServerDoctorStatus::Ok(format!("{label} server at {url}")),
+            // The pool refuses this server at connect time, and doctor is
+            // the command that failure points at — it performs no connection
+            // probe, so this check is the only place the mistake shows.
+            Err(err) => McpServerDoctorStatus::Error(format!(
+                "invalid transport {:?} for {url}: {err:#}",
+                server.transport
+            )),
+        };
     }
 
     // Command-based: validate command path exists.
@@ -5282,7 +5535,17 @@ pub(crate) fn recover_interrupted_checkpoint_for_resume(launch_workspace: &Path)
         // sessions`, then clear it so the next launch in this folder doesn't
         // re-trip the nag. Print a one-line notice pointing at the explicit
         // resume command — but DO NOT auto-load the session here.
-        let _ = manager.save_session(&session);
+        // Clear only once the session is on disk: the save is the largest
+        // write the store makes (a full disk is the ordinary failure) and
+        // deleting the checkpoint needs no space — cleared first, the
+        // transcript was lost and the note below advertised a session that
+        // was never written.
+        if let Err(err) = manager.save_session(&session) {
+            eprintln!(
+                "warning: could not preserve the interrupted session snapshot; it stays available for `codesmith --continue` (from its workspace): {err}"
+            );
+            return None;
+        }
         let _ = manager.clear_checkpoint();
         eprintln!(
             "Note: an interrupted session from another workspace ({}) is \
@@ -5323,7 +5586,17 @@ pub(crate) fn preserve_interrupted_checkpoint_for_explicit_resume(launch_workspa
     };
 
     let session_workspace = session.metadata.workspace.clone();
-    let _ = manager.save_session(&session);
+    // Clear only once the session is on disk: the save is the largest
+    // write the store makes (a full disk is the ordinary failure) and
+    // deleting the checkpoint needs no space — cleared first, the
+    // transcript was lost and the advertised `codesmith --continue` had
+    // nothing to resume.
+    if let Err(err) = manager.save_session(&session) {
+        eprintln!(
+            "warning: could not preserve the interrupted session snapshot; it stays available for `codesmith --continue`: {err}"
+        );
+        return;
+    }
     let _ = manager.clear_checkpoint();
 
     let age_str = checkpoint_age_label(age);
@@ -5367,11 +5640,31 @@ pub(crate) fn merge_project_config(config: &mut Config, workspace: &Path) {
         .join("config.toml");
     let raw = match std::fs::read_to_string(&path) {
         Ok(r) => r,
-        Err(_) => return,
+        // No file is the ordinary case; anything else (permissions, a
+        // directory) is a config the user wrote and this session will not
+        // see.
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return,
+        Err(err) => {
+            eprintln!(
+                "warning: ignoring project config {} — {err}",
+                path.display()
+            );
+            return;
+        }
     };
     let project: toml::Value = match toml::from_str(&raw) {
         Ok(v) => v,
-        Err(_) => return,
+        // A typo (a missing quote) dropped the whole file without a word:
+        // the session started on the user's global policy while the
+        // project's sandbox tightening and model override only looked
+        // applied.
+        Err(err) => {
+            eprintln!(
+                "warning: ignoring project config {} — {err}",
+                path.display()
+            );
+            return;
+        }
     };
     let table = match project.as_table() {
         Some(t) => t,
@@ -5472,6 +5765,33 @@ pub(crate) fn merge_project_config(config: &mut Config, workspace: &Path) {
             .collect();
         config.instructions = Some(entries);
     }
+
+    // A misspelled key (`approval_polcy`) is never visited above; diagnose it
+    // here rather than leave it silently unset. The four deny-listed keys
+    // already drew their own, more specific warning.
+    const DIAGNOSED_PROJECT_KEYS: &[&str] = &[
+        "model",
+        "reasoning_effort",
+        "notes_path",
+        "personality",
+        "approval_policy",
+        "sandbox_mode",
+        "max_subagents",
+        "allow_shell",
+        "instructions",
+        "api_key",
+        "base_url",
+        "provider",
+        "mcp_config_path",
+    ];
+    for key in table.keys() {
+        if !DIAGNOSED_PROJECT_KEYS.contains(&key.as_str()) {
+            eprintln!(
+                "warning: project config {}: unknown key `{key}` is ignored",
+                path.display()
+            );
+        }
+    }
 }
 
 pub(crate) async fn run_interactive(
@@ -5527,6 +5847,7 @@ pub(crate) async fn run_interactive(
     let mut merged_config = config.clone();
     if should_load_project_config(cli.no_project_config, &boundary) {
         merge_project_config(&mut merged_config, &workspace);
+        crate::config::apply_requirements(&mut merged_config)?;
     }
     // Configuration preset: CLI --preset (or the deprecated --mode) wins
     // over `preset = "..."` in config.toml, which wins over the preset
@@ -5543,7 +5864,11 @@ pub(crate) async fn run_interactive(
     {
         merged_config.preset = Some(persisted);
     }
-    let applied_preset = crate::presets::apply_config_preset(&mut merged_config, &workspace);
+    let load_project_presets = should_load_project_config(cli.no_project_config, &boundary);
+    let applied_preset = crate::presets::apply_config_preset(
+        &mut merged_config,
+        load_project_presets.then_some(workspace.as_path()),
+    )?;
     let config = &merged_config;
     match applied_preset.as_ref() {
         Some(applied) if applied.deviated => logging::info(format!(
@@ -5582,11 +5907,18 @@ pub(crate) async fn run_interactive(
         .as_ref()
         .and_then(crate::config::TelemetryOtlpConfig::exporter_settings)
     {
-        let otlp = crate::telemetry_otlp::OtlpHttpSink::new(url.to_string(), events, session_log);
-        if boundary.allow_workspace_initialization {
-            otlp.attach();
+        if let Some(otlp) =
+            crate::telemetry_otlp::OtlpHttpSink::new(url.to_string(), events, session_log)
+        {
+            if boundary.allow_workspace_initialization {
+                otlp.attach();
+            }
+            engine_sinks.push(std::sync::Arc::new(otlp));
+        } else {
+            eprintln!(
+                "warning: [telemetry_otlp] exporter not started — the HTTP client could not be built"
+            );
         }
-        engine_sinks.push(std::sync::Arc::new(otlp));
     }
     let engine_telemetry: std::sync::Arc<dyn TelemetrySink> =
         std::sync::Arc::new(TelemetryFanout(engine_sinks));
@@ -5681,7 +6013,8 @@ pub(crate) async fn run_interactive(
     // `App::new`: the settings-pinned provider outranks the config file.
     if !cli.skip_onboarding && !codesmith_agent_runtime::onboarding::is_onboarded() {
         let mut effective = config.clone();
-        if let Some(provider_str) = crate::settings::Settings::load()
+        if let Some(provider_str) = crate::settings::Settings::load_off_runtime()
+            .await
             .ok()
             .and_then(|settings| settings.default_provider)
             && let Some(parsed) = crate::config::ApiProvider::parse(&provider_str)
@@ -5707,6 +6040,7 @@ pub(crate) async fn run_interactive(
         use_memory: config.memory_enabled(),
         start_in_agent_mode: yolo,
         yolo, // YOLO mode auto-approves all tool executions
+        load_project_presets,
         resume_session_id,
         initial_input,
         max_subagents,
@@ -5774,10 +6108,16 @@ pub(crate) fn resolve_exec_system_prompt_override(
     Ok(config.system_prompt_override_text())
 }
 
+/// The append blocks of an `exec` run. A `--append-system-prompt-file`
+/// path is read eagerly, like its sibling `--system-prompt-file`: the engine
+/// only logs an unreadable append file — the line lands in the file log,
+/// where nobody is reading mid-run — and runs on without it, so a typo'd
+/// path ended the run with the role instructions absent and exit 0.
+/// Config-file paths keep the loader's own contract.
 pub(crate) fn resolve_exec_append_system_prompts(
     config: &Config,
     args: &ExecArgs,
-) -> Vec<crate::prompts::PromptAppendSource> {
+) -> Result<Vec<crate::prompts::PromptAppendSource>> {
     let mut sources = config
         .append_system_prompt_paths()
         .into_iter()
@@ -5795,13 +6135,49 @@ pub(crate) fn resolve_exec_append_system_prompts(
                 )
             }),
     );
-    sources.extend(
-        args.append_system_prompt_file
-            .iter()
-            .cloned()
-            .map(crate::prompts::PromptAppendSource::file),
-    );
-    sources
+    let mut files = Vec::with_capacity(args.append_system_prompt_file.len());
+    for path in &args.append_system_prompt_file {
+        std::fs::read_to_string(path)
+            .with_context(|| format!("failed to read {}", path.display()))?;
+        files.push(crate::prompts::PromptAppendSource::file(path.clone()));
+    }
+    sources.extend(files);
+    Ok(sources)
+}
+
+/// The role prompt a pane-backed teammate (`run_team_teammate`) runs under,
+/// as the append sources of its engine. `team` is the default posture — the
+/// base prompt already is the teammate's, so nothing is appended. Any other
+/// type appends the role prompt the in-process and external-provider paths
+/// give a sub-agent of that type (`SubAgentType::system_prompt`) AFTER the
+/// base prompt. It is an append source, not the override: the override
+/// replaces the assembled base prompt wholesale, and a teammate still needs
+/// its team-tool instructions. An unknown type fails loud, as it does at the
+/// lead's spawn — the pane backends only ever put a canonical
+/// `SubAgentType::as_str` value on this command line, so an unknown one is a
+/// hand-typed invocation.
+///
+/// Known limitation: the role's prompt is applied, not its tool surface —
+/// the teammate keeps the headless tool set narrowed only by
+/// `--allowed-tools`.
+pub(crate) fn teammate_role_append(
+    agent_type: &str,
+) -> Result<Vec<crate::prompts::PromptAppendSource>> {
+    let agent_type = codesmith_agent_runtime::subagent::SubAgentType::from_str(agent_type)
+        .with_context(|| {
+            format!(
+                "unknown --agent-type '{agent_type}'; a pane-backed teammate runs as one of: team, \
+                 general, explore, plan, review, implementer, verifier, tool_agent, \
+                 coordinator_worker, custom"
+            )
+        })?;
+    if agent_type == codesmith_agent_runtime::subagent::SubAgentType::Team {
+        return Ok(Vec::new());
+    }
+    Ok(vec![crate::prompts::PromptAppendSource::inline(
+        format!("team-teammate-role:{}", agent_type.as_str()),
+        agent_type.system_prompt(),
+    )])
 }
 
 /// One-shot completion over an explicit message list, returning the text.
@@ -5847,6 +6223,20 @@ pub(crate) async fn one_shot_messages(
         }
     }
     Ok(answer)
+}
+
+/// The one-shot system prompt: the override with every append source
+/// rendered after it — the block the engine path assembles — so
+/// `--append-system-prompt` means the same with and without `--auto`.
+pub(crate) fn one_shot_system_prompt(
+    system_prompt_override: Option<String>,
+    append_system_prompts: &[crate::prompts::PromptAppendSource],
+) -> Option<String> {
+    let append_block = crate::prompts::render_append_system_prompt_block(append_system_prompts);
+    match (system_prompt_override, append_block) {
+        (Some(base), Some(block)) => Some(format!("{base}\n\n{block}")),
+        (base, block) => base.or(block),
+    }
 }
 
 pub(crate) async fn run_one_shot(
@@ -5899,7 +6289,7 @@ pub(crate) async fn run_one_shot_json(
     config: &Config,
     model: &str,
     prompt: &str,
-    system_prompt_override: Option<String>,
+    system: Option<String>,
 ) -> Result<()> {
     use crate::models::{ContentBlock, Message, MessageRequest, SystemPrompt};
 
@@ -5919,9 +6309,9 @@ pub(crate) async fn run_one_shot_json(
             }],
         }],
         max_tokens: 4096,
-        system: Some(SystemPrompt::Text(system_prompt_override.unwrap_or_else(
-            || "You are a coding assistant. Give concise, actionable responses.".to_string(),
-        ))),
+        system: Some(SystemPrompt::Text(system.unwrap_or_else(|| {
+            "You are a coding assistant. Give concise, actionable responses.".to_string()
+        }))),
         tools: None,
         tool_choice: None,
         metadata: None,
@@ -5987,8 +6377,15 @@ pub(crate) enum ExecStreamEvent {
     Error { error: String },
 }
 
+/// The JSON line `emit_exec_stream_event` puts on stdout for `event`: one
+/// object whose `type` is the wire tag of its variant, and no newline of its
+/// own.
+fn exec_stream_event_json(event: &ExecStreamEvent) -> Result<String> {
+    serde_json::to_string(event).map_err(Into::into)
+}
+
 pub(crate) fn emit_exec_stream_event(event: &ExecStreamEvent) -> Result<()> {
-    println!("{}", serde_json::to_string(event)?);
+    println!("{}", exec_stream_event_json(event)?);
     Ok(())
 }
 
@@ -6004,12 +6401,17 @@ pub(crate) fn persist_exec_session(
         FileSessionStore::default_location().context("could not open session manager for save")?;
     let saved = if let Some(id) = session_id.filter(|id| !id.trim().is_empty()) {
         match manager.load_session(id) {
-            Ok(existing) => codesmith_session::store::update_session(
-                existing,
-                messages,
-                total_tokens,
-                system_prompt.as_ref(),
-            ),
+            // The stored count is cumulative; the argument is this run's
+            // own usage (the ACP path adds the same way).
+            Ok(existing) => {
+                let cumulative = existing.metadata.total_tokens.saturating_add(total_tokens);
+                codesmith_session::store::update_session(
+                    existing,
+                    messages,
+                    cumulative,
+                    system_prompt.as_ref(),
+                )
+            }
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
                 codesmith_session::store::create_saved_session_with_id_and_mode(
                     id.to_string(),
@@ -6055,7 +6457,6 @@ pub(crate) async fn run_exec_agent(
     append_system_prompts: Vec<crate::prompts::PromptAppendSource>,
     prompt_cache_breaker: Option<String>,
 ) -> Result<()> {
-    use crate::app_state::AppMode;
     use crate::core::engine::{HeadlessEngineOptions, headless_engine_config, spawn_engine};
     use crate::core::events::Event;
     use codesmith_agent_runtime::ops::Op;
@@ -6067,7 +6468,9 @@ pub(crate) async fn run_exec_agent(
         .reasoning_effort
         .map(|effort| effort.as_setting().to_string());
 
-    let settings = crate::settings::Settings::load().unwrap_or_default();
+    let settings = crate::settings::Settings::load_off_runtime()
+        .await
+        .unwrap_or_default();
 
     let engine_config = headless_engine_config(
         config,
@@ -6091,11 +6494,7 @@ pub(crate) async fn run_exec_agent(
         config,
         crate::core::engine::EngineHost::default(),
     );
-    let mode = if auto_approve {
-        AppMode::Yolo
-    } else {
-        AppMode::Agent
-    };
+    let mode = headless_mode(trust_mode);
 
     let mut loaded_session_id = None;
     if let Some(session_id) = resume_session_id.as_deref() {
@@ -6465,38 +6864,108 @@ pub(crate) async fn run_exec_agent(
         println!("{}", serde_json::to_string_pretty(&summary)?);
     }
 
-    if let Some(error) = summary.error.as_ref()
-        && !error.trim().is_empty()
-    {
+    exec_outcome(summary.status.as_deref(), summary.error.as_deref())
+}
+
+/// The post-loop verdict of an `exec` run. A run that never reached
+/// `TurnComplete` carries neither a status nor an error — when the engine
+/// task dies, its event channel closes and the loop simply ends — and both
+/// plain checks passed, so exec exited 0 on truncated output. "No result"
+/// is an error of its own, checked first.
+fn exec_outcome(status: Option<&str>, error: Option<&str>) -> Result<()> {
+    let Some(status) = status else {
+        bail!("exec ended without a turn result — the engine exited before TurnComplete");
+    };
+    if let Some(error) = error.filter(|error| !error.trim().is_empty()) {
         bail!("exec turn failed: {error}");
     }
-
-    if matches!(
-        summary.status.as_deref(),
-        Some("failed" | "canceled" | "interrupted")
-    ) {
-        let status = summary.status.as_deref().unwrap_or("unknown");
+    if matches!(status, "failed" | "interrupted") {
         bail!("exec turn ended with status {status}");
     }
-
     Ok(())
 }
 
 /// `codesmith team-teammate` — run a single teammate turn in this process.
 ///
+/// What the team-teammate loop does with a sandbox-denied tool. A pane
+/// teammate has no human to ask: a run that does not auto-approve is denied
+/// outright (`None`), and an auto-approving one elevates only on the
+/// trust/YOLO opt-in. That opt-in is [`crate::auto_mode::decide_auto_elevation`]'s
+/// second argument and it is `trust_mode`, never `auto_approve` — approval
+/// bypass is not sandbox bypass. `trust_mode` is the lead's YOLO trust
+/// carried into the teammate (`--trust-mode`), so the target is full access.
+fn teammate_elevation_decision(
+    command: Option<&str>,
+    auto_approve: bool,
+    trust_mode: bool,
+) -> Option<crate::auto_mode::AutoElevationDecision> {
+    if !auto_approve {
+        return None;
+    }
+    Some(crate::auto_mode::decide_auto_elevation(
+        command,
+        trust_mode,
+        crate::sandbox::SandboxPolicy::DangerFullAccess,
+    ))
+}
+
+#[cfg(test)]
+mod teammate_elevation_tests {
+    use super::teammate_elevation_decision;
+    use crate::auto_mode::AutoElevationDecision;
+    use crate::sandbox::SandboxPolicy;
+
+    /// Auto-approve alone never elevates — the contract
+    /// `auto_mode::decide_denies_when_not_allowed_and_not_dangerous` pins for
+    /// the decider. This loop used to pass `auto_approve` as the opt-in, so
+    /// an auto-approved teammate re-ran a sandbox-denied command with full
+    /// access.
+    #[test]
+    fn an_auto_approved_teammate_without_trust_is_denied_elevation() {
+        let decision = teammate_elevation_decision(Some("cargo build"), true, false);
+        assert!(
+            matches!(
+                &decision,
+                Some(AutoElevationDecision::Deny { reason })
+                    if reason.contains("does not bypass the sandbox")
+            ),
+            "unexpected decision: {decision:?}"
+        );
+    }
+
+    #[test]
+    fn a_trusted_auto_approved_teammate_elevates_unless_the_command_is_catastrophic() {
+        assert!(matches!(
+            teammate_elevation_decision(Some("cargo build"), true, true),
+            Some(AutoElevationDecision::ElevateTo(
+                SandboxPolicy::DangerFullAccess
+            ))
+        ));
+        assert!(matches!(
+            teammate_elevation_decision(Some("rm -rf /"), true, true),
+            Some(AutoElevationDecision::Deny { .. })
+        ));
+    }
+
+    #[test]
+    fn a_teammate_that_does_not_auto_approve_gets_no_elevation_decision() {
+        assert!(teammate_elevation_decision(Some("cargo build"), false, true).is_none());
+    }
+}
+
 /// Invoked by the tmux / iTerm2 pane backends. Loads the teammate's
 /// registration from the on-disk team file, runs the assigned prompt
 /// through the headless agent engine with the team context attached (so
-/// team tools — `send_message`, task claiming — work), reports a
-/// completion summary to the lead's mailbox, and marks the member
-/// inactive.
+/// team tools — `send_message`, task claiming — work) and, for an
+/// `--agent-type` other than `team`, that role's prompt appended
+/// ([`teammate_role_append`]), reports a completion summary to the lead's
+/// mailbox, and marks the member inactive.
 ///
 /// This is a bounded single-turn run, not the long-polling mailbox loop
 /// (`run_teammate_loop`). Full swarm participation (idle notifications,
 /// inbox polling, shutdown protocol) unifies with the exec path under
 /// Phase 6's execution-core extraction.
 pub(crate) async fn run_team_teammate(config: &Config, args: TeamTeammateArgs) -> Result<()> {
-    use crate::app_state::AppMode;
     use crate::core::engine::{HeadlessEngineOptions, headless_engine_config, spawn_engine};
     use crate::core::events::Event;
     use crate::tools::task_v2::new_shared_task_v2_manager;
@@ -6592,12 +7061,17 @@ pub(crate) async fn run_team_teammate(config: &Config, args: TeamTeammateArgs) -
         .reasoning_effort
         .map(|effort| effort.as_setting().to_string());
 
-    let settings = crate::settings::Settings::load().unwrap_or_default();
+    let settings = crate::settings::Settings::load_off_runtime()
+        .await
+        .unwrap_or_default();
 
     let mut runtime_services = crate::tools::spec::RuntimeToolServices::default();
     runtime_services.team_sender = Some(args.name.clone());
     runtime_services.task_v2_manager = Some(task_v2_manager);
 
+    let role_append = teammate_role_append(&args.agent_type)?;
+
+    let trust_mode = args.trust_mode;
     let engine_config = headless_engine_config(
         config,
         &settings,
@@ -6605,10 +7079,10 @@ pub(crate) async fn run_team_teammate(config: &Config, args: TeamTeammateArgs) -
             model: effective_model.clone(),
             workspace: cwd.clone(),
             auto_approve,
-            trust_mode: auto_approve,
+            trust_mode,
             max_subagents: config.max_subagents(),
             override_system_prompt: None,
-            append_system_prompts: vec![],
+            append_system_prompts: role_append,
             cache_breaker: None,
             allowed_tools: allowed_tools.clone(),
             team_context: Some(team_context),
@@ -6621,11 +7095,7 @@ pub(crate) async fn run_team_teammate(config: &Config, args: TeamTeammateArgs) -
         ..Default::default()
     };
     let engine_handle = spawn_engine(engine_config, config, engine_host);
-    let mode = if auto_approve {
-        AppMode::Yolo
-    } else {
-        AppMode::Agent
-    };
+    let mode = headless_mode(trust_mode);
 
     engine_handle
         .send(Op::SendMessage {
@@ -6640,7 +7110,7 @@ pub(crate) async fn run_team_teammate(config: &Config, args: TeamTeammateArgs) -
             reasoning_effort_auto: route.auto_model,
             auto_model: route.auto_model,
             allow_shell: auto_approve || config.allow_shell(),
-            trust_mode: auto_approve,
+            trust_mode,
             auto_approve,
             translation_enabled: false,
             show_thinking: settings.show_thinking,
@@ -6705,30 +7175,20 @@ pub(crate) async fn run_team_teammate(config: &Config, args: TeamTeammateArgs) -
                 command,
                 denial_reason,
                 ..
-            } => {
-                if auto_approve {
-                    let decision = crate::auto_mode::decide_auto_elevation(
-                        command.as_deref(),
-                        auto_approve,
-                        crate::sandbox::SandboxPolicy::DangerFullAccess,
-                    );
-                    match decision {
-                        crate::auto_mode::AutoElevationDecision::Deny { reason } => {
-                            eprintln!("sandbox denied {tool_name}: {reason}");
-                            let _ = engine_handle.deny_tool_call(tool_id).await;
-                        }
-                        crate::auto_mode::AutoElevationDecision::ElevateTo(policy) => {
-                            eprintln!(
-                                "sandbox denied {tool_name}: {denial_reason} (auto-elevating)"
-                            );
-                            let _ = engine_handle.retry_tool_with_policy(tool_id, policy).await;
-                        }
-                    }
-                } else {
+            } => match teammate_elevation_decision(command.as_deref(), auto_approve, trust_mode) {
+                Some(crate::auto_mode::AutoElevationDecision::Deny { reason }) => {
+                    eprintln!("sandbox denied {tool_name}: {reason}");
+                    let _ = engine_handle.deny_tool_call(tool_id).await;
+                }
+                Some(crate::auto_mode::AutoElevationDecision::ElevateTo(policy)) => {
+                    eprintln!("sandbox denied {tool_name}: {denial_reason} (auto-elevating)");
+                    let _ = engine_handle.retry_tool_with_policy(tool_id, policy).await;
+                }
+                None => {
                     eprintln!("sandbox denied {tool_name}: {denial_reason}");
                     let _ = engine_handle.deny_tool_call(tool_id).await;
                 }
-            }
+            },
             Event::Error { envelope, .. } => {
                 turn_error = Some(envelope.message.clone());
                 eprintln!("error: {}", envelope.message);
@@ -6746,6 +7206,12 @@ pub(crate) async fn run_team_teammate(config: &Config, args: TeamTeammateArgs) -
     }
 
     // 7. Report completion to the lead's mailbox + mark the member inactive.
+    // The engine task died before `TurnComplete`: its event channel closed
+    // and the loop ended. Without this the lead was mailed "turn complete
+    // (status: unknown)" and the process exited 0.
+    let Some(turn_status) = turn_status.as_deref() else {
+        bail!("team-teammate ended without a turn result — the engine exited before TurnComplete");
+    };
     let lead = team_lead_name();
     let body = if output.trim().is_empty() {
         "(no output)".to_string()
@@ -6753,11 +7219,12 @@ pub(crate) async fn run_team_teammate(config: &Config, args: TeamTeammateArgs) -
         output.trim().to_string()
     };
     let summary_text = format!(
-        "[teammate {}] turn complete (status: {})\n{body}",
+        "[teammate {}] turn complete (status: {turn_status})\n{body}",
         args.name,
-        turn_status.as_deref().unwrap_or("unknown"),
     );
-    let _ = write_to_mailbox(
+    // A lost completion must not pass silently: the member is still
+    // marked inactive below, but the pane is told the lead heard nothing.
+    if let Err(err) = write_to_mailbox(
         lead,
         &args.team,
         TeammateMessage {
@@ -6768,7 +7235,9 @@ pub(crate) async fn run_team_teammate(config: &Config, args: TeamTeammateArgs) -
             color: member.color.clone(),
             summary: Some(format!("teammate {} complete", args.name)),
         },
-    );
+    ) {
+        eprintln!("warning: could not deliver the completion to the lead's mailbox: {err:#}");
+    }
     // One locked read-modify-write: an unguarded read→set_inactive→write
     // could erase a concurrent roster change from another agent process.
     if let Err(err) = with_team_file(&args.team, |tf| set_member_inactive(tf, &args.name)) {
@@ -7242,6 +7711,46 @@ mod terminal_mode_tests {
         assert_eq!(args.allowed_tools.as_deref(), Some("Read,Write"));
     }
 
+    /// `team` is the pane teammate's default posture: the base prompt is
+    /// its prompt, with nothing appended.
+    #[test]
+    fn teammate_role_append_is_empty_for_the_default_team_type() {
+        let sources = teammate_role_append("team").expect("team resolves");
+        assert!(sources.is_empty());
+    }
+
+    /// A pane teammate of another type runs the role prompt the in-process
+    /// and external-provider paths give that type, appended after the base
+    /// prompt. It used to run the default prompt with no role at all.
+    #[test]
+    fn teammate_role_append_appends_the_role_prompt_for_a_typed_teammate() {
+        use crate::prompts::PromptAppendSource;
+        use codesmith_agent_runtime::subagent::SubAgentType;
+
+        let sources = teammate_role_append("reviewer").expect("reviewer resolves");
+        assert!(
+            matches!(
+                sources.as_slice(),
+                [PromptAppendSource::Inline { name, content }]
+                    if name == "team-teammate-role:review"
+                        && *content == SubAgentType::Review.system_prompt()
+            ),
+            "unexpected sources: {sources:?}"
+        );
+    }
+
+    /// Unknown types fail loud rather than falling back to `team`, as they
+    /// do at the lead's spawn.
+    #[test]
+    fn teammate_role_append_rejects_an_unknown_type() {
+        let err = teammate_role_append("auditor")
+            .expect_err("an unknown type must not fall back to team");
+        assert!(
+            err.to_string().contains("unknown --agent-type 'auditor'"),
+            "unexpected error: {err:#}"
+        );
+    }
+
     #[test]
     fn swebench_run_accepts_instance_issue_and_prediction_path() {
         let cli = parse_cli(&[
@@ -7394,6 +7903,7 @@ mod terminal_mode_tests {
 #[cfg(test)]
 mod project_config_tests {
     use super::*;
+    use codesmith_agent_runtime::test_support::EnvVarGuard;
     use std::fs;
     use tempfile::tempdir;
 
@@ -7407,27 +7917,140 @@ mod project_config_tests {
         tmp
     }
 
+    /// Redirect the home directories into `home` for `f`: `HOME` and
+    /// `USERPROFILE`, and `CODESMITH_HOME` — which outranks them wherever the
+    /// config file and the preset catalog resolve through `codesmith_home()`,
+    /// so an exported override kept those on the real home. Callers must
+    /// hold `lock_test_env()` for the whole call; the guards restore on
+    /// unwind too.
     fn with_home_dir<T>(home: &Path, f: impl FnOnce() -> T) -> T {
-        let prev_home = std::env::var_os("HOME");
-        let prev_userprofile = std::env::var_os("USERPROFILE");
-        unsafe {
-            std::env::set_var("HOME", home);
-            std::env::set_var("USERPROFILE", home);
-        }
-        let result = f();
-        unsafe {
-            match prev_home {
-                Some(value) => std::env::set_var("HOME", value),
-                None => std::env::remove_var("HOME"),
-            }
-            match prev_userprofile {
-                Some(value) => std::env::set_var("USERPROFILE", value),
-                None => std::env::remove_var("USERPROFILE"),
-            }
-        }
-        result
+        let _home = EnvVarGuard::set("HOME", home);
+        let _userprofile = EnvVarGuard::set("USERPROFILE", home);
+        let _codesmith_home = EnvVarGuard::set("CODESMITH_HOME", home.join(".codesmith"));
+        f()
     }
 
+    /// `--approval-policy` / `--sandbox-mode` were parsed and advertised but
+    /// never applied: the session ran on the config/default posture.
+    #[test]
+    fn cli_approval_and_sandbox_flags_reach_the_config() {
+        let _guard = codesmith_agent_runtime::test_support::lock_test_env();
+        let tmp = tempdir().expect("tempdir");
+        with_home_dir(tmp.path(), || {
+            let cli = Cli::try_parse_from([
+                "codesmith",
+                "--approval-policy",
+                "never",
+                "--sandbox-mode",
+                "read-only",
+            ])
+            .expect("flags parse");
+            let config = load_config_from_cli_with_exec_model(&cli, None).expect("config loads");
+            assert_eq!(config.approval_policy.as_deref(), Some("never"));
+            assert_eq!(config.sandbox_mode.as_deref(), Some("read-only"));
+        });
+    }
+
+    /// Found by the test review: the requirements allowlists ran inside
+    /// `Config::load`, before `--approval-policy` / `--sandbox-mode` landed,
+    /// so a host allowing only `never` / `read-only` accepted
+    /// `--approval-policy on-request --sandbox-mode danger-full-access`.
+    #[test]
+    fn cli_posture_flags_cannot_bypass_the_requirements_allowlists() {
+        let tmp = tempdir().expect("tempdir");
+        let requirements = tmp.path().join("requirements.toml");
+        fs::write(
+            &requirements,
+            "allowed_approval_policies = [\"never\"]\nallowed_sandbox_modes = [\"read-only\"]\n",
+        )
+        .expect("write requirements");
+        let config = tmp.path().join("config.toml");
+        fs::write(
+            &config,
+            format!("requirements_path = \"{}\"\n", requirements.display()),
+        )
+        .expect("write config");
+        let config = config.display().to_string();
+        let load = |args: &[&str]| {
+            let cli = Cli::try_parse_from(args).expect("flags parse");
+            load_config_from_cli_with_exec_model(&cli, None).map(|_| ())
+        };
+        let policy = load(&[
+            "codesmith",
+            "--config",
+            &config,
+            "--approval-policy",
+            "on-request",
+        ])
+        .expect_err("the allowlist must refuse the flag");
+        assert!(
+            policy
+                .to_string()
+                .contains("approval_policy 'on-request' is not allowed by requirements"),
+            "{policy:#}"
+        );
+        let mode = load(&[
+            "codesmith",
+            "--config",
+            &config,
+            "--sandbox-mode",
+            "danger-full-access",
+        ])
+        .expect_err("the allowlist must refuse the flag");
+        assert!(
+            mode.to_string()
+                .contains("sandbox_mode 'danger-full-access' is not allowed by requirements"),
+            "{mode:#}"
+        );
+        // An allowed flag still passes.
+        load(&[
+            "codesmith",
+            "--config",
+            &config,
+            "--approval-policy",
+            "never",
+            "--sandbox-mode",
+            "read-only",
+        ])
+        .expect("an allowed flag passes");
+    }
+
+    /// The same last word over a preset tier: a preset may set the approval
+    /// policy, and the allowlists ran before the tier was folded in.
+    #[test]
+    fn a_preset_cannot_set_a_posture_the_requirements_forbid() {
+        let _guard = codesmith_agent_runtime::test_support::lock_test_env();
+        let tmp = tempdir().expect("tempdir");
+        let requirements = tmp.path().join("requirements.toml");
+        fs::write(&requirements, "allowed_approval_policies = [\"never\"]\n")
+            .expect("write requirements");
+        let project_presets = tmp.path().join(".codesmith").join("presets");
+        fs::create_dir_all(&project_presets).expect("mkdir presets");
+        fs::write(
+            project_presets.join("loose.toml"),
+            "description = \"asks before it acts\"\napproval_policy = \"on-request\"\n",
+        )
+        .expect("write preset");
+        with_home_dir(tmp.path(), || {
+            let mut config = Config::default();
+            config.requirements_path = Some(requirements.display().to_string());
+            config.preset = Some("loose".to_string());
+            let err = crate::presets::apply_config_preset(&mut config, Some(tmp.path()))
+                .expect_err("the allowlist must refuse the tier's posture");
+            assert!(
+                err.to_string()
+                    .contains("approval_policy 'on-request' is not allowed by requirements"),
+                "{err:#}"
+            );
+            // A tier that sets no posture still applies (on a fresh config:
+            // the refused fold leaves the tier's value on the one it refused).
+            let mut fresh = Config::default();
+            fresh.requirements_path = Some(requirements.display().to_string());
+            fresh.preset = Some("middle".to_string());
+            crate::presets::apply_config_preset(&mut fresh, Some(tmp.path()))
+                .expect("a tier without a posture passes");
+        });
+    }
     #[test]
     fn startup_boundary_blocks_workspace_initialization_until_trusted() {
         let tmp = tempdir().expect("tempdir");
@@ -7940,6 +8563,22 @@ mod doctor_mcp_tests {
         }
     }
 
+    /// Found in the review: a hand-edited transport outside the accepted
+    /// set read `✓ myserver: invalid server at …` and `"ok"` in `--json`,
+    /// while the pool refuses that server at connect time.
+    #[test]
+    fn test_url_server_with_an_unknown_transport_is_an_error() {
+        let mut server = make_server(None, &[], Some("http://localhost:3000/mcp"));
+        server.transport = Some("streamable-htt".into());
+        match doctor_check_mcp_server(&server) {
+            McpServerDoctorStatus::Error(detail) => {
+                assert!(detail.contains("invalid transport"), "{detail}");
+                assert!(detail.contains("streamable-htt"), "{detail}");
+            }
+            other => panic!("Expected Error, got {other:?}"),
+        }
+    }
+
     #[test]
     fn test_command_server_is_ok() {
         let server = make_server(Some("node"), &["server.js"], None);
@@ -8025,6 +8664,46 @@ mod setup_helper_tests {
             );
         });
     }
+
+    /// Found in the review: the checkpoint was cleared whether or not the
+    /// session save succeeded — and the save is the largest write the store
+    /// makes, so a full disk is the ordinary failure. The transcript was
+    /// lost and the advertised `codesmith --continue` had nothing to resume.
+    #[test]
+    fn plain_launch_keeps_the_checkpoint_when_the_session_cannot_be_saved() {
+        let _guard = codesmith_agent_runtime::test_support::lock_test_env();
+        let tmp = TempDir::new().unwrap();
+        let workspace = tmp.path().join("workspace");
+        std::fs::create_dir_all(&workspace).unwrap();
+
+        with_home(tmp.path(), || {
+            let manager = FileSessionStore::default_location().expect("manager");
+            let messages = vec![Message {
+                role: "user".to_string(),
+                content: vec![ContentBlock::Text {
+                    text: "in flight".to_string(),
+                    cache_control: None,
+                }],
+            }];
+            let session = create_saved_session(&messages, "test-model", &workspace, 0, None);
+            let session_id = session.metadata.id.clone();
+            manager.save_checkpoint(&session).expect("save checkpoint");
+            // A directory where the session file goes: the save's atomic
+            // rename onto it fails.
+            std::fs::create_dir_all(manager.sessions_dir().join(format!("{session_id}.json")))
+                .unwrap();
+
+            preserve_interrupted_checkpoint_for_explicit_resume(&workspace);
+
+            assert!(
+                manager
+                    .load_checkpoint()
+                    .expect("load checkpoint")
+                    .is_some(),
+                "the checkpoint must survive a failed save — it is the only copy"
+            );
+        });
+    }
     #[test]
     fn continue_recovers_same_workspace_checkpoint() {
         let _guard = codesmith_agent_runtime::test_support::lock_test_env();
@@ -8060,6 +8739,7 @@ mod setup_helper_tests {
     }
 
     use super::*;
+    use codesmith_agent_runtime::test_support::EnvVarGuard;
     use std::collections::BTreeSet;
     use tempfile::TempDir;
 
@@ -8194,25 +8874,47 @@ mod setup_helper_tests {
         assert!(!dir.exists());
     }
 
+    /// Redirect the home directories into `home` for `f` — `CODESMITH_HOME`
+    /// included: it outranks `HOME` in `codesmith_home()`, which the session
+    /// store resolves through, so without it an exported override kept the
+    /// checkpoint tests above writing on the real store. Callers must hold
+    /// `lock_test_env()` for the whole call.
     fn with_home<T>(home: &Path, f: impl FnOnce() -> T) -> T {
-        let prev_home = std::env::var_os("HOME");
-        let prev_userprofile = std::env::var_os("USERPROFILE");
-        unsafe {
-            std::env::set_var("HOME", home);
-            std::env::set_var("USERPROFILE", home);
-        }
-        let result = f();
-        unsafe {
-            match prev_home {
-                Some(value) => std::env::set_var("HOME", value),
-                None => std::env::remove_var("HOME"),
-            }
-            match prev_userprofile {
-                Some(value) => std::env::set_var("USERPROFILE", value),
-                None => std::env::remove_var("USERPROFILE"),
-            }
-        }
-        result
+        let _home = EnvVarGuard::set("HOME", home);
+        let _userprofile = EnvVarGuard::set("USERPROFILE", home);
+        let _smith_home = EnvVarGuard::set("CODESMITH_HOME", home.join(".codesmith"));
+        f()
+    }
+
+    /// `with_home` has to pin the variable the session store resolves through
+    /// first: with `CODESMITH_HOME` exported, a redirect of `HOME` alone left
+    /// the store on the real home.
+    #[test]
+    fn with_home_scopes_the_codesmith_home_too() {
+        let _guard = codesmith_agent_runtime::test_support::lock_test_env();
+        // The override a developer may have exported.
+        let real = TempDir::new().unwrap();
+        let _exported = EnvVarGuard::set("CODESMITH_HOME", real.path());
+        let home = TempDir::new().unwrap();
+
+        let store = with_home(home.path(), || {
+            assert_eq!(
+                codesmith_config::codesmith_home().unwrap(),
+                home.path().join(".codesmith")
+            );
+            FileSessionStore::default_location().expect("manager")
+        });
+
+        assert_eq!(
+            store.sessions_dir(),
+            home.path().join(".codesmith").join("sessions"),
+            "the session store follows the redirect"
+        );
+        // The exported override is restored with the rest.
+        assert_eq!(
+            std::env::var_os("CODESMITH_HOME"),
+            Some(real.path().as_os_str().to_os_string())
+        );
     }
 
     #[test]
@@ -8255,27 +8957,88 @@ mod setup_helper_tests {
             );
         }
 
-        let sources = [
-            include_str!("config.rs"),
-            include_str!("logging.rs"),
-            include_str!("../../config/src/lib.rs"),
-            include_str!("../../cli/src/main.rs"),
-        ]
-        .join("\n");
+        // Every `.rs` under `crates/`, read here: the web-search keys are
+        // read in `crates/tool-impls`, which the old four-file search never
+        // opened.
+        let mut sources = String::new();
+        collect_rust_sources_without_comments(&root.join("crates"), &mut sources);
+        let reads = string_literal_arguments(&sources);
 
         for key in keys {
-            // Keys are wired either as a literal read or — for the
-            // `CODESMITH_*` tier — through the suffix-based alias helpers
-            // (`app_env("X")` / `codesmith_env("X")` resolve `CODESMITH_X`).
-            let suffix = key.strip_prefix("CODESMITH_").unwrap_or(&key);
-            let wired = sources.contains(&key)
-                || sources.contains(&format!("app_env(\"{suffix}\")"))
-                || sources.contains(&format!("codesmith_env(\"{suffix}\")"));
+            // Wired means read somewhere, not mentioned: a doc comment naming
+            // the key satisfied the old substring search.
             assert!(
-                wired,
-                ".env.example documents {key}, but no source file references it"
+                reads_env_key(&reads, &key),
+                ".env.example documents {key}, but no source under crates/ reads it"
             );
         }
+    }
+
+    /// Append every `.rs` under `dir` to `out`, line by line, without the
+    /// `//` comment lines. `target` and `node_modules` are not descended
+    /// into. An unreadable entry is skipped: a key whose only read sat there
+    /// then fails the check above rather than passing unheard.
+    fn collect_rust_sources_without_comments(dir: &Path, out: &mut String) {
+        let Ok(entries) = std::fs::read_dir(dir) else {
+            return;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let Ok(kind) = entry.file_type() else {
+                continue;
+            };
+            if kind.is_dir() {
+                let name = entry.file_name();
+                if name != "target" && name != "node_modules" {
+                    collect_rust_sources_without_comments(&path, out);
+                }
+            } else if path.extension().is_some_and(|ext| ext == "rs") {
+                let text = std::fs::read_to_string(path).expect("a .rs file is UTF-8");
+                for line in text
+                    .lines()
+                    .filter(|line| !line.trim_start().starts_with("//"))
+                {
+                    out.push_str(line);
+                    out.push('\n');
+                }
+            }
+        }
+    }
+
+    /// Every string literal that opens a call in `code`, with the call's
+    /// name: `(name, literal)` for each `name("literal"`. One pass over the
+    /// sources, so each key is a lookup afterwards. Known limitation: a call
+    /// whose first argument is not a literal, or that rustfmt splits between
+    /// the parenthesis and the literal, does not count.
+    fn string_literal_arguments(code: &str) -> Vec<(&str, &str)> {
+        let mut arguments = Vec::new();
+        for (at, _) in code.match_indices("(\"") {
+            let Some(close) = code[at + 2..].find('"') else {
+                continue;
+            };
+            let name = code[..at]
+                .rsplit(|ch: char| !ch.is_alphanumeric() && ch != '_')
+                .next()
+                .unwrap_or("");
+            arguments.push((name, &code[at + 2..at + 2 + close]));
+        }
+        arguments
+    }
+
+    /// Whether the sources read `key`: a call that names it. `var("KEY")`
+    /// with the whole call name — `set_var` / `remove_var` are writes — or
+    /// one of the alias helpers, which take the key without its
+    /// `CODESMITH_` prefix (`app_env`, `codesmith_env`,
+    /// `parsed_codesmith_env`) or whole (`codesmith_env_var`). Not
+    /// `var_os("KEY")`: every `var_os` of a documented key in the tree is a
+    /// test guard saving the previous value.
+    fn reads_env_key(reads: &[(&str, &str)], key: &str) -> bool {
+        let suffix = key.strip_prefix("CODESMITH_").unwrap_or(key);
+        reads.iter().any(|&(call, argument)| {
+            (argument == key && matches!(call, "var" | "codesmith_env_var"))
+                || (argument == suffix
+                    && matches!(call, "app_env" | "codesmith_env" | "parsed_codesmith_env"))
+        })
     }
 
     fn documented_env_keys(content: &str) -> BTreeSet<String> {
@@ -8435,17 +9198,22 @@ mod pr_prompt_tests {
 
     #[test]
     fn format_pr_prompt_truncates_oversize_diff_at_a_codepoint_boundary() {
-        // 300 KiB of `X` bytes with a multibyte char near the cap.
-        let mut diff = "X".repeat(190 * 1024);
+        // 190 KiB + 1 one-byte `X`s, then 4-byte rockets: the 200 KiB cap
+        // (byte 204 800) falls inside rocket 2 559, so the cut has to back
+        // up to the codepoint boundary before it — a plain slice at the cap
+        // panics.
+        let mut diff = "X".repeat(190 * 1024 + 1);
         diff.push_str(&"🚀".repeat(5_000));
         let prompt = format_pr_prompt(1, &sample_pr(), &diff);
         assert!(prompt.contains("[…diff truncated"));
         assert!(prompt.contains("at 200 KiB"));
-        // Ensure we didn't slice mid-codepoint — the result still
-        // round-trips as valid UTF-8 (it's a String, so this is by
-        // construction; the test pins behaviour against silent panics
-        // if the cut logic regresses).
-        assert!(prompt.is_ascii() || prompt.contains('🚀'));
+        // Rockets 0..=2558 are whole in the kept run (the cut is byte
+        // 204 797); the one the cap lands inside is dropped with the rest.
+        assert_eq!(
+            prompt.matches('🚀').count(),
+            2_559,
+            "the cut keeps the whole rockets before the cap"
+        );
     }
 
     #[test]
@@ -8518,31 +9286,69 @@ mod dispatch_helper_tests {
     use codesmith_agent_runtime::test_support::{EnvVarGuard, lock_test_env};
     use tempfile::TempDir;
 
-    /// Swap HOME/USERPROFILE for the duration of `f`. Callers must hold
-    /// `lock_test_env()` for the whole call.
+    /// Swap HOME/USERPROFILE for the duration of `f`, with `CODESMITH_HOME`
+    /// — which outranks them in `codesmith_home()` — held unset, so `f` sees
+    /// the `$HOME/.codesmith` fallback and never an exported override.
+    /// Callers must hold `lock_test_env()` for the whole call.
     pub(crate) fn with_home_env<T>(home: &Path, f: impl FnOnce() -> T) -> T {
-        let prev_home = std::env::var_os("HOME");
-        let prev_userprofile = std::env::var_os("USERPROFILE");
-        unsafe {
-            std::env::set_var("HOME", home);
-            std::env::set_var("USERPROFILE", home);
-        }
-        let result = f();
-        unsafe {
-            match prev_home {
-                Some(value) => std::env::set_var("HOME", value),
-                None => std::env::remove_var("HOME"),
-            }
-            match prev_userprofile {
-                Some(value) => std::env::set_var("USERPROFILE", value),
-                None => std::env::remove_var("USERPROFILE"),
-            }
-        }
-        result
+        let _home = EnvVarGuard::set("HOME", home);
+        let _userprofile = EnvVarGuard::set("USERPROFILE", home);
+        let _codesmith_home = EnvVarGuard::remove("CODESMITH_HOME");
+        f()
     }
 
     fn parse_cli(args: &[&str]) -> Cli {
         Cli::try_parse_from(args).expect("CLI args should parse")
+    }
+
+    /// `--auto` automates approvals; only `--yolo` buys the sandbox bypass.
+    #[test]
+    fn headless_posture_separates_auto_approve_from_trust() {
+        use crate::app_state::AppMode;
+        assert_eq!(headless_posture(true, false), (true, false));
+        assert_eq!(headless_posture(false, true), (true, true));
+        assert_eq!(headless_posture(false, false), (false, false));
+        assert_eq!(headless_mode(false), AppMode::Agent);
+        assert_eq!(headless_mode(true), AppMode::Yolo);
+    }
+
+    /// Found in the review: when the engine task dies, its event channel
+    /// closes and the event loop simply ends — no status, no error — and
+    /// both plain checks passed, so exec exited 0 on truncated output.
+    #[test]
+    fn exec_outcome_refuses_a_run_that_never_reported_a_turn_result() {
+        let missing = exec_outcome(None, None).expect_err("no TurnComplete is not a success");
+        assert!(
+            missing.to_string().contains("without a turn result"),
+            "{missing:#}"
+        );
+        // An error envelope without a status is still "no result".
+        let orphan = exec_outcome(None, Some("boom")).expect_err("no status, only an error");
+        assert!(
+            orphan.to_string().contains("without a turn result"),
+            "{orphan:#}"
+        );
+
+        assert!(exec_outcome(Some("completed"), None).is_ok());
+        assert!(exec_outcome(Some("completed"), Some("  ")).is_ok());
+        let errored = exec_outcome(Some("completed"), Some("boom")).expect_err("an error envelope");
+        assert!(
+            errored.to_string().contains("exec turn failed: boom"),
+            "{errored:#}"
+        );
+        let failed = exec_outcome(Some("failed"), None).expect_err("a failed status");
+        assert!(
+            failed.to_string().contains("ended with status failed"),
+            "{failed:#}"
+        );
+        let interrupted =
+            exec_outcome(Some("interrupted"), None).expect_err("an interrupted status");
+        assert!(
+            interrupted
+                .to_string()
+                .contains("ended with status interrupted"),
+            "{interrupted:#}"
+        );
     }
 
     fn exec_args(args: &[&str]) -> ExecArgs {
@@ -8828,6 +9634,9 @@ mod dispatch_helper_tests {
             append_system_prompt: Some(vec!["/cfg/one.md".to_string()]),
             ..Config::default()
         };
+        let tmp = TempDir::new().unwrap();
+        let file = tmp.path().join("f.md");
+        std::fs::write(&file, "# role\n").unwrap();
         let args = exec_args(&[
             "codesmith",
             "exec",
@@ -8838,10 +9647,10 @@ mod dispatch_helper_tests {
             "--append-system-prompt",
             "also",
             "--append-system-prompt-file",
-            "/f.md",
+            file.to_str().unwrap(),
             "p",
         ]);
-        let sources = resolve_exec_append_system_prompts(&config, &args);
+        let sources = resolve_exec_append_system_prompts(&config, &args).expect("resolves");
         assert_eq!(sources.len(), 4);
         assert!(
             matches!(&sources[0], PromptAppendSource::File(p) if *p == Path::new("/cfg/one.md"))
@@ -8854,99 +9663,187 @@ mod dispatch_helper_tests {
             matches!(&sources[2], PromptAppendSource::Inline { name, content }
                 if name == "cli:inline:3" && content == "also")
         );
-        assert!(matches!(&sources[3], PromptAppendSource::File(p) if *p == Path::new("/f.md")));
+        assert!(matches!(&sources[3], PromptAppendSource::File(p) if *p == file));
+
+        // A CLI-provided path is read eagerly, like `--system-prompt-file`:
+        // the engine only logs an unreadable append file and runs on
+        // without it, so a typo used to end the run with the role absent
+        // and exit 0.
+        let args = exec_args(&[
+            "codesmith",
+            "exec",
+            "--append-system-prompt-file",
+            "/no/such/role.md",
+            "p",
+        ]);
+        let err = resolve_exec_append_system_prompts(&Config::default(), &args)
+            .expect_err("a missing file is a hard error");
+        assert!(err.to_string().contains("failed to read"), "{err:#}");
 
         // No config, no flags → nothing to append.
         let args = exec_args(&["codesmith", "exec", "p"]);
-        assert!(resolve_exec_append_system_prompts(&Config::default(), &args).is_empty());
+        assert!(
+            resolve_exec_append_system_prompts(&Config::default(), &args)
+                .unwrap()
+                .is_empty()
+        );
     }
 
     #[test]
     fn emit_exec_stream_event_serializes_every_variant() {
-        let events = [
-            ExecStreamEvent::Content {
-                content: "hi".to_string(),
-            },
-            ExecStreamEvent::ToolUse {
-                name: "read_file".to_string(),
-                id: "t1".to_string(),
-                input: serde_json::json!({"path": "x"}),
-            },
-            ExecStreamEvent::ToolResult {
-                id: "t1".to_string(),
-                output: "ok".to_string(),
-                status: "success".to_string(),
-            },
-            ExecStreamEvent::SessionCapture {
-                content: "capture".to_string(),
-            },
-            ExecStreamEvent::Metadata {
-                meta: ExecStreamMeta {
-                    model: "m".to_string(),
-                    input_tokens: 1,
-                    output_tokens: 2,
-                    session_id: "s".to_string(),
-                    status: Some("done".to_string()),
+        // Each variant with the wire tag a harness reads off its line.
+        for (event, tag) in [
+            (
+                ExecStreamEvent::Content {
+                    content: "hi".to_string(),
                 },
-            },
-            ExecStreamEvent::Done,
-            ExecStreamEvent::Error {
-                error: "boom".to_string(),
-            },
-        ];
-        for event in &events {
-            emit_exec_stream_event(event).expect("stream event must serialize");
+                "content",
+            ),
+            (
+                ExecStreamEvent::ToolUse {
+                    name: "read_file".to_string(),
+                    id: "t1".to_string(),
+                    input: serde_json::json!({"path": "x"}),
+                },
+                "tool_use",
+            ),
+            (
+                ExecStreamEvent::ToolResult {
+                    id: "t1".to_string(),
+                    output: "ok".to_string(),
+                    status: "success".to_string(),
+                },
+                "tool_result",
+            ),
+            (
+                ExecStreamEvent::SessionCapture {
+                    content: "capture".to_string(),
+                },
+                "session_capture",
+            ),
+            (
+                ExecStreamEvent::Metadata {
+                    meta: ExecStreamMeta {
+                        model: "m".to_string(),
+                        input_tokens: 1,
+                        output_tokens: 2,
+                        session_id: "s".to_string(),
+                        status: Some("done".to_string()),
+                    },
+                },
+                "metadata",
+            ),
+            (ExecStreamEvent::Done, "done"),
+            (
+                ExecStreamEvent::Error {
+                    error: "boom".to_string(),
+                },
+                "error",
+            ),
+        ] {
+            // The line `emit_exec_stream_event` prints: one JSON object,
+            // no newline of its own.
+            let line = exec_stream_event_json(&event).expect("stream event must serialize");
+            assert!(!line.contains('\n'), "{tag} must be one line: {line}");
+            let value: serde_json::Value = serde_json::from_str(&line).expect("the line is JSON");
+            assert_eq!(value["type"], tag, "the wire tag of the line: {line}");
         }
+    }
+
+    /// The JSON `execpolicy check` prints for `command` against `rules`,
+    /// built from the seams its `run` is made of. `run` prints it and returns
+    /// only `Ok`, so the decision cannot be read off the command itself.
+    fn execpolicy_check_json(
+        rules: &[PathBuf],
+        command: &[String],
+        pretty: bool,
+    ) -> serde_json::Value {
+        use codesmith_agent_runtime::execpolicy::execpolicycheck::{
+            format_matches_json, load_policies,
+        };
+
+        let policy = load_policies(rules).expect("the rule file parses");
+        let matched_rules = policy.matches_for_command(command, None);
+        let json = format_matches_json(&matched_rules, pretty).expect("the matches serialize");
+        serde_json::from_str(&json).expect("the output is JSON")
     }
 
     #[test]
     fn features_preset_and_execpolicy_commands_run_table() {
-        // `codesmith features list`
+        // `codesmith features list`: what it prints is the renderer's table
+        // for the config's features.
+        let config = Config::default();
         run_features_command(
-            &Config::default(),
+            &config,
             FeaturesCli {
                 command: FeaturesSubcommand::List,
             },
         )
         .expect("features list must run");
+        let table = render_feature_table(&config.features());
+        assert!(
+            table.lines().any(|line| line.starts_with("shell_tool\t")),
+            "the table lists the feature flags:\n{table}"
+        );
 
-        // `codesmith preset show`
+        // `codesmith preset show`: what it prints is one line per row of the
+        // built-in tier matrix.
         run_preset_command(
-            &Config::default(),
+            &config,
             PresetCli {
                 command: PresetSubcommand::Show,
             },
         )
         .expect("preset show must run");
+        let matrix = codesmith_config::presets::builtin_tier_matrix();
+        assert!(
+            matrix.iter().any(|(key, _)| *key == "[sandbox].enabled"),
+            "the tier table has a row per governed switch: {:?}",
+            matrix.iter().map(|(key, _)| key).collect::<Vec<_>>()
+        );
 
-        // `codesmith execpolicy check` with a matching rule and with a
-        // rule file that matches nothing.
+        // `codesmith execpolicy check`: a rule that matches `ls -l` decides,
+        // an empty rule file matches nothing.
         let tmp = TempDir::new().unwrap();
         let rules = tmp.path().join("rules.policy");
         std::fs::write(&rules, r#"prefix_rule(pattern=["ls"], decision="allow")"#).unwrap();
+        let ls = ["ls".to_string(), "-l".to_string()];
         run_execpolicy_command(ExecpolicyCommand {
             command: ExecpolicySubcommand::Check(
                 codesmith_agent_runtime::execpolicy::ExecPolicyCheckCommand {
-                    rules: vec![rules],
+                    rules: vec![rules.clone()],
                     pretty: true,
-                    command: vec!["ls".to_string(), "-l".to_string()],
+                    command: ls.to_vec(),
                 },
             ),
         })
         .expect("execpolicy check with a match must run");
+        let matched = execpolicy_check_json(&[rules], &ls, true);
+        assert_eq!(matched["decision"], "allow", "{matched}");
+        assert!(
+            !matched["matchedRules"].as_array().unwrap().is_empty(),
+            "the `ls` rule matches `ls -l`: {matched}"
+        );
 
         let empty_rules = tmp.path().join("empty.policy");
         std::fs::write(&empty_rules, "").unwrap();
+        let anything = ["anything".to_string()];
         run_execpolicy_command(ExecpolicyCommand {
             command: ExecpolicySubcommand::Check(
                 codesmith_agent_runtime::execpolicy::ExecPolicyCheckCommand {
-                    rules: vec![empty_rules],
+                    rules: vec![empty_rules.clone()],
                     pretty: false,
-                    command: vec!["anything".to_string()],
+                    command: anything.to_vec(),
                 },
             ),
         })
         .expect("execpolicy check without matches must run");
+        let unmatched = execpolicy_check_json(&[empty_rules], &anything, false);
+        assert!(unmatched["decision"].is_null(), "{unmatched}");
+        assert!(
+            unmatched["matchedRules"].as_array().unwrap().is_empty(),
+            "{unmatched}"
+        );
     }
 
     #[test]
@@ -9276,6 +10173,14 @@ mod setup_session_tests {
                 "tools only with --tools/--all"
             );
 
+            // A user edit in each user-editable file: a later run without
+            // --force must keep it, and --force must replace it.
+            let edited_mcp = "{\n  \"servers\": {}\n}\n";
+            let skill_path = home.join("skills").join("getting-started").join("SKILL.md");
+            let edited_skill = "user-written skill";
+            std::fs::write(home.join("mcp.json"), edited_mcp).unwrap();
+            std::fs::write(&skill_path, edited_skill).unwrap();
+
             // Explicit tools + plugins.
             run_setup(
                 &config,
@@ -9297,9 +10202,20 @@ mod setup_session_tests {
                     .is_file()
             );
 
-            // Re-run without force keeps existing files.
+            // Re-run without force keeps existing files — the user's edits
+            // survive it.
             run_setup(&config, &workspace, SetupArgs::default())
                 .expect("second default setup must succeed");
+            assert_eq!(
+                std::fs::read_to_string(home.join("mcp.json")).unwrap(),
+                edited_mcp,
+                "setup without --force must keep an edited mcp.json"
+            );
+            assert_eq!(
+                std::fs::read_to_string(&skill_path).unwrap(),
+                edited_skill,
+                "setup without --force must keep an edited SKILL.md"
+            );
 
             // --all --force overwrites everything without error.
             run_setup(
@@ -9312,6 +10228,16 @@ mod setup_session_tests {
                 },
             )
             .expect("forced full setup must succeed");
+            assert_eq!(
+                std::fs::read_to_string(home.join("mcp.json")).unwrap(),
+                mcp_template_json().unwrap(),
+                "--force must replace the edited mcp.json with the template"
+            );
+            assert_eq!(
+                std::fs::read_to_string(&skill_path).unwrap(),
+                skills_template("getting-started"),
+                "--force must replace the edited SKILL.md with the template"
+            );
 
             // --local writes the skills dir into the workspace instead.
             run_setup(
@@ -9476,6 +10402,15 @@ mod setup_session_tests {
             )
             .expect("persist update");
             assert_eq!(again, id);
+            // Found in the review: the stored count was REPLACED by the
+            // resumed turn's own usage, so `codesmith metrics`, `/cost` and
+            // `/status` under-reported every session that went through an
+            // exec resume.
+            let stored = FileSessionStore::default_location()
+                .unwrap()
+                .load_session(&id)
+                .expect("load");
+            assert_eq!(stored.metadata.total_tokens, 14, "the count is cumulative");
 
             // Explicit new id is honored (create-with-id branch), and a
             // second persist with that id updates it.
