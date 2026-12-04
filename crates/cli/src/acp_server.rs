@@ -348,6 +348,15 @@ fn permission_options() -> Value {
     ])
 }
 
+/// Sandbox elevation is one retry with an elevated policy; there is nothing
+/// to remember for later calls.
+fn permission_options_once() -> Value {
+    json!([
+        { "optionId": "allow_once", "name": "Retry with elevated sandbox", "kind": "allow_once" },
+        { "optionId": "reject_once", "name": "Keep it denied", "kind": "reject_once" },
+    ])
+}
+
 /// Map the client's response to a decision. Fail closed: anything but an
 /// explicit allow is a denial (an error object, a cancellation, a timeout,
 /// or an unknown optionId).
@@ -380,6 +389,7 @@ async fn ask_permission_within<W>(
     writer: &SharedWriter<W>,
     session_id: &str,
     tool_call: Value,
+    options: Value,
     timeout: std::time::Duration,
 ) -> Permission
 where
@@ -399,7 +409,7 @@ where
                 "params": {
                     "sessionId": session_id,
                     "toolCall": tool_call,
-                    "options": permission_options(),
+                    "options": options,
                 }
             }),
         )
@@ -427,7 +437,15 @@ async fn ask_permission<W>(
 where
     W: AsyncWrite + Unpin,
 {
-    ask_permission_within(shared, writer, session_id, tool_call, PERMISSION_TIMEOUT).await
+    ask_permission_within(
+        shared,
+        writer,
+        session_id,
+        tool_call,
+        permission_options(),
+        PERMISSION_TIMEOUT,
+    )
+    .await
 }
 
 /// Ask the client's form elicitation for a `request_user_input` call.
@@ -1481,13 +1499,93 @@ async fn pump_events<W>(
                     }
                 }
             }
-            // Path access, sandbox elevation, and ask-user have no protocol
-            // channel of their own yet: refused, never waved through.
-            Event::PathAccessRequired { id, .. } => {
-                let _ = engine.deny_tool_call(id).await;
+            // Path access and sandbox elevation are approval questions with a
+            // concrete tool call: ask the client instead of refusing outright.
+            Event::PathAccessRequired {
+                id,
+                tool_name,
+                path,
+            } => {
+                let session_state = {
+                    let sessions = lock_sessions(&shared.sessions);
+                    sessions
+                        .get(&session_id)
+                        .map(|session| (session.workspace.clone(), session.mode))
+                };
+                let Some((workspace, _mode)) = session_state else {
+                    let _ = engine.deny_tool_call(id).await;
+                    continue;
+                };
+                let path_text = path.display().to_string();
+                let tool_call = json!({
+                    "toolCallId": id.clone(),
+                    "title": format!("{tool_name}: access {path_text}"),
+                    "kind": tool_kind(&tool_name),
+                    "status": "pending",
+                    "locations": [{ "path": path_text.clone() }],
+                    "rawInput": { "path": path_text },
+                });
+                let decision = ask_permission(&shared, &writer, &session_id, tool_call).await;
+                match decision {
+                    Permission::AllowAlways => {
+                        // Persist first: a failed write must not look like
+                        // "remembered" (the REPL's rule).
+                        let trust_workspace = workspace;
+                        let trust_path = path;
+                        let _ = tokio::task::spawn_blocking(move || {
+                            crate::workspace_trust::add(&trust_workspace, &trust_path)
+                        })
+                        .await;
+                        let _ = engine.approve_tool_call(id).await;
+                    }
+                    Permission::Allow => {
+                        let _ = engine.approve_tool_call(id).await;
+                    }
+                    Permission::Deny => {
+                        let _ = engine.deny_tool_call(id).await;
+                    }
+                }
             }
-            Event::ElevationRequired { tool_id, .. } => {
-                let _ = engine.deny_tool_call(tool_id).await;
+            Event::ElevationRequired {
+                tool_id,
+                tool_name,
+                command,
+                denial_reason,
+                ..
+            } => {
+                let session_state = {
+                    let sessions = lock_sessions(&shared.sessions);
+                    sessions
+                        .get(&session_id)
+                        .map(|session| (session.workspace.clone(), session.mode))
+                };
+                let Some((workspace, mode)) = session_state else {
+                    let _ = engine.deny_tool_call(tool_id).await;
+                    continue;
+                };
+                let tool_call = json!({
+                    "toolCallId": tool_id.clone(),
+                    "title": format!("{tool_name}: {denial_reason}"),
+                    "kind": "execute",
+                    "status": "pending",
+                    "rawInput": { "command": command },
+                });
+                let decision = ask_permission_within(
+                    &shared,
+                    &writer,
+                    &session_id,
+                    tool_call,
+                    permission_options_once(),
+                    PERMISSION_TIMEOUT,
+                )
+                .await;
+                if decision == Permission::Deny {
+                    let _ = engine.deny_tool_call(tool_id).await;
+                } else {
+                    let policy =
+                        crate::core::engine::tool_setup::sandbox_policy_for_mode(mode, &workspace);
+                    let _ = engine.retry_tool_with_policy(tool_id, policy).await;
+                }
             }
             Event::UserInputRequired { id, request } => {
                 if !shared.elicitation_form.load(Ordering::SeqCst) {
@@ -3460,6 +3558,7 @@ mod tests {
                     &writer,
                     "sess-1",
                     tool_call,
+                    permission_options(),
                     std::time::Duration::from_secs(5),
                 )
                 .await
@@ -3498,6 +3597,7 @@ mod tests {
             &sink(),
             "sess-1",
             tool_call,
+            permission_options(),
             std::time::Duration::from_millis(10),
         )
         .await;
@@ -3998,27 +4098,52 @@ mod tests {
         );
     }
 
-    /// Path access, sandbox elevation, and ask-user gates have no protocol
-    /// channel: the pump must refuse them (fail closed), never wave them
-    /// through on a stuck writer.
+    /// Read the next `session/request_permission` the pump wrote.
+    async fn next_permission_request(writer: &SharedWriter<Vec<u8>>) -> Value {
+        for _ in 0..400 {
+            let lines = take_lines(writer).await;
+            if let Some(line) = lines
+                .into_iter()
+                .find(|line| line["method"] == "session/request_permission")
+            {
+                return line;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        panic!("the pump never asked the client for permission");
+    }
+
+    fn reject(request: &Value) -> Value {
+        json!({
+            "jsonrpc": "2.0",
+            "id": request["id"].clone(),
+            "result": {"outcome": {"outcome": "selected", "optionId": "reject_once"}},
+        })
+    }
+
+    /// Path access and sandbox elevation are asked as permission requests;
+    /// a rejection keeps the call denied. An ask-user gate without form
+    /// elicitation is cancelled, never asked into a client that cannot
+    /// render a form.
     #[tokio::test]
-    async fn pump_refuses_gates_that_have_no_protocol_channel() {
+    async fn pump_asks_for_path_and_elevation_and_fails_closed() {
         let (tmp, _store) = temp_store();
         let mut server = server_over(FileSessionStore::new(tmp.path().join("s")).unwrap());
         open_session(&mut server, "acp-gates", tmp.path());
-        let mock = crate::core::engine::mock_engine_handle();
+        let mut mock = crate::core::engine::mock_engine_handle();
         {
             let mut sessions = lock_sessions(&server.shared.sessions);
             sessions.get_mut("acp-gates").expect("session").engine = Some(mock.handle.clone());
         }
         let shared = server.shared.clone();
-
+        let writer = sink();
         let pump = tokio::spawn(pump_events(
             mock.handle.clone(),
             shared.clone(),
             "acp-gates".to_string(),
-            sink(),
+            writer.clone(),
         ));
+
         mock.tx_event
             .send(Event::PathAccessRequired {
                 id: "p1".to_string(),
@@ -4027,6 +4152,14 @@ mod tests {
             })
             .await
             .expect("event");
+        let request = next_permission_request(&writer).await;
+        assert_eq!(request["params"]["toolCall"]["kind"], "read");
+        assert_eq!(
+            request["params"]["toolCall"]["locations"][0]["path"],
+            "/etc/hosts"
+        );
+        assert!(route_client_response(&shared, &reject(&request)));
+
         mock.tx_event
             .send(Event::ElevationRequired {
                 tool_id: "e1".to_string(),
@@ -4038,6 +4171,15 @@ mod tests {
             })
             .await
             .expect("event");
+        let request = next_permission_request(&writer).await;
+        assert_eq!(request["params"]["toolCall"]["kind"], "execute");
+        assert_eq!(
+            request["params"]["options"].as_array().unwrap().len(),
+            2,
+            "elevation offers a one-shot retry only"
+        );
+        assert!(route_client_response(&shared, &reject(&request)));
+
         mock.tx_event
             .send(Event::UserInputRequired {
                 id: "u1".to_string(),
@@ -4052,11 +4194,16 @@ mod tests {
             })
             .await
             .expect("event");
-        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        let leftover = take_lines(&writer).await;
+        assert!(
+            !leftover
+                .iter()
+                .any(|line| line["method"] == "elicitation/create"),
+            "no elicitation without the client capability"
+        );
         pump.abort();
 
-        // Both tool gates were denied through the engine's approval channel.
-        let mut mock = mock;
         let mut denials = 0;
         while let Ok(Some(event)) = tokio::time::timeout(
             std::time::Duration::from_millis(50),
@@ -4069,6 +4216,72 @@ mod tests {
             }
         }
         assert_eq!(denials, 2, "path access and elevation must both be denied");
+    }
+
+    /// Allowing a path call approves it; allowing an elevated retry sends the
+    /// engine the mode's sandbox policy.
+    #[tokio::test]
+    async fn pump_allows_path_access_and_retries_elevated_tools() {
+        let (tmp, _store) = temp_store();
+        let mut server = server_over(FileSessionStore::new(tmp.path().join("s")).unwrap());
+        open_session(&mut server, "acp-allow", tmp.path());
+        let mut mock = crate::core::engine::mock_engine_handle();
+        {
+            let mut sessions = lock_sessions(&server.shared.sessions);
+            sessions.get_mut("acp-allow").expect("session").engine = Some(mock.handle.clone());
+        }
+        let shared = server.shared.clone();
+        let writer = sink();
+        let pump = tokio::spawn(pump_events(
+            mock.handle.clone(),
+            shared.clone(),
+            "acp-allow".to_string(),
+            writer.clone(),
+        ));
+
+        mock.tx_event
+            .send(Event::PathAccessRequired {
+                id: "p1".to_string(),
+                tool_name: "read_file".to_string(),
+                path: PathBuf::from("/etc/hosts"),
+            })
+            .await
+            .expect("event");
+        let request = next_permission_request(&writer).await;
+        let allow = json!({
+            "jsonrpc": "2.0",
+            "id": request["id"].clone(),
+            "result": {"outcome": {"outcome": "selected", "optionId": "allow_once"}},
+        });
+        assert!(route_client_response(&shared, &allow));
+        assert!(matches!(
+            mock.recv_approval_event().await,
+            Some(crate::core::engine::MockApprovalEvent::Approved { .. })
+        ));
+
+        mock.tx_event
+            .send(Event::ElevationRequired {
+                tool_id: "e1".to_string(),
+                tool_name: "exec_shell".to_string(),
+                command: Some("cargo build".to_string()),
+                denial_reason: "sandbox denied write".to_string(),
+                blocked_network: false,
+                blocked_write: true,
+            })
+            .await
+            .expect("event");
+        let request = next_permission_request(&writer).await;
+        let allow = json!({
+            "jsonrpc": "2.0",
+            "id": request["id"].clone(),
+            "result": {"outcome": {"outcome": "selected", "optionId": "allow_once"}},
+        });
+        assert!(route_client_response(&shared, &allow));
+        assert!(matches!(
+            mock.recv_approval_event().await,
+            Some(crate::core::engine::MockApprovalEvent::RetryWithPolicy { .. })
+        ));
+        pump.abort();
     }
 
     /// A session "always" grant answers the approval without asking the
