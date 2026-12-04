@@ -670,29 +670,30 @@ impl AcpServer {
         let mcp_servers = mcp_servers_param(&params);
         let mcp_config_path = write_session_mcp_config(&self.config, &mcp_servers).await?;
         let model = self.model.clone();
-        let mut sessions = lock_sessions(&self.shared.sessions);
-        evict_oldest_if_full(&mut sessions);
-        sessions.insert(
-            session_id.clone(),
-            AcpSession {
-                created_at: Instant::now(),
-                generation: 0,
-                workspace,
-                history: Arc::new(Vec::new()),
-                system_prompt: None,
-                model: model.clone(),
-                mcp_config_path,
-                mode: AppMode::Agent,
-                engine: None,
-                pump_task: None,
-                pending_prompt: None,
-                prompt_turn_live: false,
-                compact_prompt_live: false,
-                prompt_generation: 0,
-                approved_keys: HashSet::new(),
-            },
-        );
-        drop(sessions);
+        {
+            let mut sessions = lock_sessions(&self.shared.sessions);
+            evict_oldest_if_full(&mut sessions);
+            sessions.insert(
+                session_id.clone(),
+                AcpSession {
+                    created_at: Instant::now(),
+                    generation: 0,
+                    workspace,
+                    history: Arc::new(Vec::new()),
+                    system_prompt: None,
+                    model: model.clone(),
+                    mcp_config_path,
+                    mode: AppMode::Agent,
+                    engine: None,
+                    pump_task: None,
+                    pending_prompt: None,
+                    prompt_turn_live: false,
+                    compact_prompt_live: false,
+                    prompt_generation: 0,
+                    approved_keys: HashSet::new(),
+                },
+            );
+        }
         {
             let mut writer = writer.lock().await;
             write_session_update(&mut *writer, &session_id, available_commands())
@@ -3067,8 +3068,10 @@ mod tests {
         let (tmp, store) = temp_store();
         let user_mcp = tmp.path().join("mcp.json");
         std::fs::write(&user_mcp, r#"{"mcpServers":{"user":{"command":"user"}}}"#).unwrap();
-        let mut config = Config::default();
-        config.mcp_config_path = Some(user_mcp.display().to_string());
+        let config = Config {
+            mcp_config_path: Some(user_mcp.display().to_string()),
+            ..Config::default()
+        };
         let mut server = server_over_config(config, store);
 
         let result = response(
