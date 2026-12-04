@@ -78,9 +78,7 @@ use std::time::Instant;
 use anyhow::{Context as _, Result};
 use codesmith_agent_runtime::mcp::{McpConfig, McpServerConfig};
 use codesmith_agent_runtime::mode::ApprovalMode;
-use codesmith_agent_runtime::user_input::{
-    UserInputAnswer, UserInputRequest, UserInputResponse,
-};
+use codesmith_agent_runtime::user_input::{UserInputAnswer, UserInputRequest, UserInputResponse};
 use codesmith_session::store::{
     FileSessionStore, SessionMetadata, create_saved_session_with_id_and_mode, update_session,
     workspace_scope_matches,
@@ -541,10 +539,7 @@ fn elicitation_schema(request: &UserInputRequest) -> Value {
 /// Map an `elicitation/create` response onto `request_user_input`'s answer
 /// shape. Only an explicit `accept` with one offered option per question
 /// counts; the label is also the value (as in the REPL).
-fn elicitation_response(
-    response: &Value,
-    request: &UserInputRequest,
-) -> Option<UserInputResponse> {
+fn elicitation_response(response: &Value, request: &UserInputRequest) -> Option<UserInputResponse> {
     if response.get("error").is_some() {
         return None;
     }
@@ -626,15 +621,11 @@ impl AcpServer {
                 let result = self.resume_session(params, writer).await?;
                 Ok(AcpDispatch::Response(result))
             }
-            "session/set_model" => Ok(AcpDispatch::Response(
-                self.set_session_model(params).await?,
-            )),
+            "session/set_model" => Ok(AcpDispatch::Response(self.set_session_model(params).await?)),
             "session/set_mode" => Ok(AcpDispatch::Response(
                 self.set_session_mode(params, writer).await?,
             )),
-            "session/delete" => Ok(AcpDispatch::Response(
-                self.delete_session(params).await?,
-            )),
+            "session/delete" => Ok(AcpDispatch::Response(self.delete_session(params).await?)),
             "session/fork" => Ok(AcpDispatch::Response(self.fork_session(params).await?)),
             "session/prompt" => {
                 self.spawn_prompt(id, params, writer)?;
@@ -874,10 +865,7 @@ impl AcpServer {
     /// `session/set_model` — switch this conversation's model. Applies from
     /// the next turn (each prompt carries the selection); a live engine also
     /// gets `Op::SetModel` so its compaction window follows immediately.
-    async fn set_session_model(
-        &mut self,
-        params: Value,
-    ) -> std::result::Result<Value, AcpError> {
+    async fn set_session_model(&mut self, params: Value) -> std::result::Result<Value, AcpError> {
         let session_id = required_session_id(&params)?.to_string();
         let model = params
             .get("modelId")
@@ -969,10 +957,7 @@ impl AcpServer {
     /// `session/delete` — release the live session (if any) and remove its
     /// saved record. Idempotent: a probe's cleanup deletes a session that
     /// never wrote one.
-    async fn delete_session(
-        &mut self,
-        params: Value,
-    ) -> std::result::Result<Value, AcpError> {
+    async fn delete_session(&mut self, params: Value) -> std::result::Result<Value, AcpError> {
         let session_id = required_session_id(&params)?.to_string();
         self.close_session(&session_id);
         let store = self.store.clone();
@@ -996,10 +981,7 @@ impl AcpServer {
     /// `session/fork` — open a new live session on the source's transcript.
     /// Nothing is written until the fork completes a turn, so a fork that is
     /// never prompted leaves the source untouched.
-    async fn fork_session(
-        &mut self,
-        params: Value,
-    ) -> std::result::Result<Value, AcpError> {
+    async fn fork_session(&mut self, params: Value) -> std::result::Result<Value, AcpError> {
         let source_id = required_session_id(&params)?.to_string();
         let mcp_servers = mcp_servers_param(&params);
         let live = {
@@ -2180,22 +2162,12 @@ fn name_value_map(
         }
         Value::Array(items) => {
             for (index, item) in items.iter().enumerate() {
-                let name = item
-                    .get("name")
-                    .and_then(Value::as_str)
-                    .ok_or_else(|| {
-                        AcpError::invalid_params(format!(
-                            "MCP {field}[{index}].name is required"
-                        ))
-                    })?;
-                let value = item
-                    .get("value")
-                    .and_then(Value::as_str)
-                    .ok_or_else(|| {
-                        AcpError::invalid_params(format!(
-                            "MCP {field}[{index}].value must be a string"
-                        ))
-                    })?;
+                let name = item.get("name").and_then(Value::as_str).ok_or_else(|| {
+                    AcpError::invalid_params(format!("MCP {field}[{index}].name is required"))
+                })?;
+                let value = item.get("value").and_then(Value::as_str).ok_or_else(|| {
+                    AcpError::invalid_params(format!("MCP {field}[{index}].value must be a string"))
+                })?;
                 out.insert(name.to_string(), value.to_string());
             }
         }
@@ -2350,10 +2322,8 @@ async fn write_session_mcp_config(
     // session's MCP surface.
     merged.servers.extend(client_servers);
     let body = serde_json::to_vec_pretty(&merged).map_err(AcpError::internal)?;
-    let path = std::env::temp_dir().join(format!(
-        "codesmith-acp-mcp-{}.json",
-        uuid::Uuid::new_v4()
-    ));
+    let path =
+        std::env::temp_dir().join(format!("codesmith-acp-mcp-{}.json", uuid::Uuid::new_v4()));
     let write_path = path.clone();
     tokio::task::spawn_blocking(move || -> std::io::Result<()> {
         use std::io::Write as _;
@@ -2544,14 +2514,10 @@ fn extract_prompt_images(
             .and_then(Value::as_str)
             .or_else(|| block.get("mediaType").and_then(Value::as_str))
             .ok_or_else(|| {
-                AcpError::invalid_params(format!(
-                    "prompt block {index}: image needs mimeType"
-                ))
+                AcpError::invalid_params(format!("prompt block {index}: image needs mimeType"))
             })?;
         let data = block.get("data").and_then(Value::as_str).ok_or_else(|| {
-            AcpError::invalid_params(format!(
-                "prompt block {index}: image needs base64 data"
-            ))
+            AcpError::invalid_params(format!("prompt block {index}: image needs base64 data"))
         })?;
         let bytes = base64::engine::general_purpose::STANDARD
             .decode(data)
@@ -3063,15 +3029,24 @@ mod tests {
         let configs = acp_mcp_config(&servers).unwrap();
         assert_eq!(configs.len(), 4, "acp-tunneled servers are skipped");
         assert_eq!(configs["stdio-v1"].command.as_deref(), Some("node"));
-        assert_eq!(configs["stdio-v1"].env.get("A").map(String::as_str), Some("1"));
+        assert_eq!(
+            configs["stdio-v1"].env.get("A").map(String::as_str),
+            Some("1")
+        );
         assert_eq!(configs["stdio-v2"].command.as_deref(), Some("npx"));
-        assert_eq!(configs["stdio-v2"].env.get("B").map(String::as_str), Some("2"));
+        assert_eq!(
+            configs["stdio-v2"].env.get("B").map(String::as_str),
+            Some("2")
+        );
         assert_eq!(
             configs["web"].url.as_deref(),
             Some("https://example.test/mcp")
         );
         assert_eq!(
-            configs["web"].headers.get("Authorization").map(String::as_str),
+            configs["web"]
+                .headers
+                .get("Authorization")
+                .map(String::as_str),
             Some("Bearer t")
         );
         assert_eq!(configs["legacy"].transport.as_deref(), Some("sse"));
@@ -3123,8 +3098,7 @@ mod tests {
                 .clone()
                 .expect("client servers write a session config")
         };
-        let merged: Value =
-            serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        let merged: Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
         assert_eq!(merged["servers"]["user"]["command"], "user");
         assert_eq!(merged["servers"]["client"]["command"], "client");
         std::fs::remove_file(path).unwrap();
@@ -3325,9 +3299,7 @@ mod tests {
         let lines = written_lines(&writer).await;
         let update = lines
             .iter()
-            .find(|line| {
-                line["params"]["update"]["sessionUpdate"] == "available_commands_update"
-            })
+            .find(|line| line["params"]["update"]["sessionUpdate"] == "available_commands_update")
             .expect("the command catalog is advertised");
         let commands = update["params"]["update"]["availableCommands"]
             .as_array()
@@ -3419,7 +3391,8 @@ mod tests {
         let lines = written_lines(&writer).await;
         assert!(lines.iter().any(|line| {
             line["params"]["update"]["sessionUpdate"] == "agent_message_chunk"
-                && line["params"]["update"]["content"]["text"] == "Compaction complete: 4 → 2 messages"
+                && line["params"]["update"]["content"]["text"]
+                    == "Compaction complete: 4 → 2 messages"
         }));
         pump.abort();
     }
@@ -3488,9 +3461,9 @@ mod tests {
             "text, tool calls, and tool results replay in order"
         );
         assert!(
-            updates.iter().any(|u| {
-                u["params"]["update"]["sessionUpdate"] == "available_commands_update"
-            }),
+            updates
+                .iter()
+                .any(|u| { u["params"]["update"]["sessionUpdate"] == "available_commands_update" }),
             "a resumed session advertises the command catalog too"
         );
         assert_eq!(replay[1]["params"]["update"]["content"]["text"], "a1");
@@ -3846,10 +3819,7 @@ mod tests {
         let schema = elicitation_schema(&pick_one_request());
         assert_eq!(schema["type"], "object");
         assert_eq!(schema["properties"]["q1"]["title"], "Pick one");
-        assert_eq!(
-            schema["properties"]["q1"]["enum"],
-            json!(["Yes", "No"])
-        );
+        assert_eq!(schema["properties"]["q1"]["enum"], json!(["Yes", "No"]));
         assert_eq!(schema["required"], json!(["q1"]));
     }
 
@@ -4199,8 +4169,14 @@ mod tests {
     #[test]
     fn initialize_version_is_capped_at_the_server_version() {
         assert_eq!(initialize_result(None, false)["protocolVersion"], json!(1));
-        assert_eq!(initialize_result(Some(5), false)["protocolVersion"], json!(1));
-        assert_eq!(initialize_result(Some(1), false)["protocolVersion"], json!(1));
+        assert_eq!(
+            initialize_result(Some(5), false)["protocolVersion"],
+            json!(1)
+        );
+        assert_eq!(
+            initialize_result(Some(1), false)["protocolVersion"],
+            json!(1)
+        );
     }
 
     #[test]
