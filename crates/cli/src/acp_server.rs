@@ -61,12 +61,16 @@
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 use anyhow::{Context as _, Result};
 use codesmith_agent_runtime::mcp::{McpConfig, McpServerConfig};
 use codesmith_agent_runtime::mode::ApprovalMode;
+use codesmith_agent_runtime::user_input::{
+    UserInputAnswer, UserInputRequest, UserInputResponse,
+};
 use codesmith_session::store::{
     FileSessionStore, SessionMetadata, create_saved_session_with_id_and_mode, update_session,
     workspace_scope_matches,
@@ -296,9 +300,13 @@ fn lock_waiters(
 #[derive(Clone, Default)]
 struct AcpShared {
     sessions: Arc<Mutex<HashMap<String, AcpSession>>>,
-    /// Server-initiated requests (`session/request_permission`) awaiting the
-    /// client's response, keyed by the JSON-RPC id the client echoes.
-    permission_waiters: Arc<Mutex<HashMap<String, oneshot::Sender<Value>>>>,
+    /// Server-initiated requests (`session/request_permission`,
+    /// `elicitation/create`) awaiting the client's response, keyed by the
+    /// JSON-RPC id the client echoes.
+    request_waiters: Arc<Mutex<HashMap<String, oneshot::Sender<Value>>>>,
+    /// The client advertised ACP form elicitation. Without it
+    /// `request_user_input` is cancelled rather than asked into the void.
+    elicitation_form: Arc<AtomicBool>,
 }
 
 /// How long the client has to answer `session/request_permission` before
@@ -324,7 +332,7 @@ fn route_client_response(shared: &AcpShared, message: &Value) -> bool {
         Value::String(key) => key.clone(),
         other => other.to_string(),
     };
-    let waiter = lock_waiters(&shared.permission_waiters).remove(&key);
+    let waiter = lock_waiters(&shared.request_waiters).remove(&key);
     match waiter {
         Some(waiter) => waiter.send(message.clone()).is_ok(),
         None => false,
@@ -379,7 +387,7 @@ where
 {
     let request_id = uuid::Uuid::new_v4().to_string();
     let (tx, rx) = oneshot::channel();
-    lock_waiters(&shared.permission_waiters).insert(request_id.clone(), tx);
+    lock_waiters(&shared.request_waiters).insert(request_id.clone(), tx);
     let sent = {
         let mut writer = writer.lock().await;
         write_json_line(
@@ -398,11 +406,11 @@ where
         .await
     };
     if sent.is_err() {
-        lock_waiters(&shared.permission_waiters).remove(&request_id);
+        lock_waiters(&shared.request_waiters).remove(&request_id);
         return Permission::Deny;
     }
     let answer = tokio::time::timeout(timeout, rx).await;
-    lock_waiters(&shared.permission_waiters).remove(&request_id);
+    lock_waiters(&shared.request_waiters).remove(&request_id);
     match answer {
         Ok(Ok(response)) => permission_from_response(&response),
         // A dropped waiter or the deadline: refused, never waved through.
@@ -420,6 +428,116 @@ where
     W: AsyncWrite + Unpin,
 {
     ask_permission_within(shared, writer, session_id, tool_call, PERMISSION_TIMEOUT).await
+}
+
+/// Ask the client's form elicitation for a `request_user_input` call.
+/// `None` means the client declined, cancelled, timed out, or answered
+/// something that does not match the offered options — every one is a
+/// cancellation, never a guessed answer.
+async fn ask_user_input<W>(
+    shared: &AcpShared,
+    writer: &SharedWriter<W>,
+    session_id: &str,
+    tool_call_id: &str,
+    request: &UserInputRequest,
+) -> Option<UserInputResponse>
+where
+    W: AsyncWrite + Unpin,
+{
+    let waiter_id = uuid::Uuid::new_v4().to_string();
+    let rpc_id = waiter_id.clone();
+    let (tx, rx) = oneshot::channel();
+    lock_waiters(&shared.request_waiters).insert(waiter_id.clone(), tx);
+    let sent = {
+        let mut writer = writer.lock().await;
+        write_json_line(
+            &mut *writer,
+            json!({
+                "jsonrpc": "2.0",
+                "id": rpc_id,
+                "method": "elicitation/create",
+                "params": {
+                    "sessionId": session_id,
+                    "toolCallId": tool_call_id,
+                    "message": "The assistant needs your input",
+                    "mode": "form",
+                    "requestedSchema": elicitation_schema(request),
+                }
+            }),
+        )
+        .await
+    };
+    if sent.is_err() {
+        lock_waiters(&shared.request_waiters).remove(&waiter_id);
+        return None;
+    }
+    let answer = tokio::time::timeout(PERMISSION_TIMEOUT, rx).await;
+    lock_waiters(&shared.request_waiters).remove(&waiter_id);
+    match answer {
+        Ok(Ok(response)) => elicitation_response(&response, request),
+        _ => None,
+    }
+}
+
+/// One `string` enum property per question; CodeSmith's options are labels
+/// only, and every question is required (the REPL's prompt requires one
+/// choice per question too).
+fn elicitation_schema(request: &UserInputRequest) -> Value {
+    let mut properties = serde_json::Map::new();
+    let mut required = Vec::new();
+    for question in &request.questions {
+        let labels: Vec<&str> = question
+            .options
+            .iter()
+            .map(|option| option.label.as_str())
+            .collect();
+        properties.insert(
+            question.id.clone(),
+            json!({
+                "type": "string",
+                "title": &question.header,
+                "description": &question.question,
+                "enum": labels,
+            }),
+        );
+        required.push(question.id.clone());
+    }
+    json!({
+        "type": "object",
+        "properties": properties,
+        "required": required,
+    })
+}
+
+/// Map an `elicitation/create` response onto `request_user_input`'s answer
+/// shape. Only an explicit `accept` with one offered option per question
+/// counts; the label is also the value (as in the REPL).
+fn elicitation_response(
+    response: &Value,
+    request: &UserInputRequest,
+) -> Option<UserInputResponse> {
+    if response.get("error").is_some() {
+        return None;
+    }
+    let result = response.get("result")?;
+    if result.get("action").and_then(Value::as_str)? != "accept" {
+        return None;
+    }
+    let content = result.get("content")?.as_object()?;
+    let mut answers = Vec::new();
+    for question in &request.questions {
+        let selected = content.get(&question.id)?.as_str()?;
+        let option = question
+            .options
+            .iter()
+            .find(|option| option.label == selected)?;
+        answers.push(UserInputAnswer {
+            id: question.id.clone(),
+            label: option.label.clone(),
+            value: option.label.clone(),
+        });
+    }
+    Some(UserInputResponse { answers })
 }
 
 #[derive(Debug)]
@@ -458,9 +576,18 @@ impl AcpServer {
         W: AsyncWrite + Unpin + Send + 'static,
     {
         match method {
-            "initialize" => Ok(AcpDispatch::Response(initialize_result(
-                params.get("protocolVersion").and_then(Value::as_u64),
-            ))),
+            "initialize" => {
+                // Form elicitation is the only channel for
+                // `request_user_input`; without the client capability the
+                // tool result stays the same cancellation exec reports.
+                let form = params
+                    .pointer("/clientCapabilities/elicitation/form")
+                    .is_some_and(|value| !value.is_null());
+                self.shared.elicitation_form.store(form, Ordering::SeqCst);
+                Ok(AcpDispatch::Response(initialize_result(
+                    params.get("protocolVersion").and_then(Value::as_u64),
+                )))
+            }
             "session/new" => Ok(AcpDispatch::Response(
                 self.new_session(params, writer.clone()).await?,
             )),
@@ -1362,8 +1489,28 @@ async fn pump_events<W>(
             Event::ElevationRequired { tool_id, .. } => {
                 let _ = engine.deny_tool_call(tool_id).await;
             }
-            Event::UserInputRequired { id, .. } => {
-                let _ = engine.cancel_user_input(id).await;
+            Event::UserInputRequired { id, request } => {
+                if !shared.elicitation_form.load(Ordering::SeqCst) {
+                    // The client cannot show a form; keep exec's answer.
+                    let _ = engine.cancel_user_input(id).await;
+                } else {
+                    // Ask off the pump: the pump must keep draining events
+                    // (cancel, tool completion) while the user answers.
+                    let shared = shared.clone();
+                    let writer = writer.clone();
+                    let engine = engine.clone();
+                    let session_id = session_id.clone();
+                    tokio::spawn(async move {
+                        match ask_user_input(&shared, &writer, &session_id, &id, &request).await {
+                            Some(response) => {
+                                let _ = engine.submit_user_input(id, response).await;
+                            }
+                            None => {
+                                let _ = engine.cancel_user_input(id).await;
+                            }
+                        }
+                    });
+                }
             }
             Event::SessionUpdated {
                 messages,
@@ -3121,6 +3268,134 @@ mod tests {
             .collect()
     }
 
+    fn pick_one_request() -> UserInputRequest {
+        use codesmith_agent_runtime::user_input::{UserInputOption, UserInputQuestion};
+        UserInputRequest {
+            questions: vec![UserInputQuestion {
+                header: "Pick one".to_string(),
+                id: "q1".to_string(),
+                question: "Which option?".to_string(),
+                options: vec![
+                    UserInputOption {
+                        label: "Yes".to_string(),
+                        description: "take it".to_string(),
+                    },
+                    UserInputOption {
+                        label: "No".to_string(),
+                        description: "leave it".to_string(),
+                    },
+                ],
+            }],
+        }
+    }
+
+    #[test]
+    fn elicitation_schema_asks_each_question_as_a_required_enum() {
+        let schema = elicitation_schema(&pick_one_request());
+        assert_eq!(schema["type"], "object");
+        assert_eq!(schema["properties"]["q1"]["title"], "Pick one");
+        assert_eq!(
+            schema["properties"]["q1"]["enum"],
+            json!(["Yes", "No"])
+        );
+        assert_eq!(schema["required"], json!(["q1"]));
+    }
+
+    #[test]
+    fn elicitation_response_requires_an_offered_option() {
+        let request = pick_one_request();
+        let accepted = json!({
+            "result": { "action": "accept", "content": { "q1": "Yes" } }
+        });
+        let answer = elicitation_response(&accepted, &request).expect("accepted answer");
+        assert_eq!(answer.answers.len(), 1);
+        assert_eq!(answer.answers[0].label, "Yes");
+
+        for refused in [
+            json!({"result": {"action": "decline"}}),
+            json!({"result": {"action": "cancel"}}),
+            json!({"result": {"action": "accept", "content": {}}}),
+            json!({"result": {"action": "accept", "content": {"q1": "Maybe"}}}),
+            json!({"error": {"code": -1, "message": "dismissed"}}),
+        ] {
+            assert!(
+                elicitation_response(&refused, &request).is_none(),
+                "{refused}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn initialize_records_form_elicitation_support() {
+        let (_tmp, store) = temp_store();
+        let mut server = server_over(store);
+        server
+            .handle_request(
+                "initialize",
+                json!({
+                    "protocolVersion": 1,
+                    "clientCapabilities": { "elicitation": { "form": {} } },
+                }),
+                Some(json!(1)),
+                sink(),
+            )
+            .await
+            .unwrap();
+        assert!(server.shared.elicitation_form.load(Ordering::SeqCst));
+
+        // A client without the capability (or a later bare initialize)
+        // turns it off again.
+        server
+            .handle_request(
+                "initialize",
+                json!({ "protocolVersion": 1, "clientCapabilities": {} }),
+                Some(json!(2)),
+                sink(),
+            )
+            .await
+            .unwrap();
+        assert!(!server.shared.elicitation_form.load(Ordering::SeqCst));
+    }
+
+    #[tokio::test]
+    async fn ask_user_input_round_trips_an_accepted_form() {
+        let shared = AcpShared::default();
+        let writer = sink();
+        let request = pick_one_request();
+        let task = {
+            let shared = shared.clone();
+            let writer = writer.clone();
+            tokio::spawn(async move {
+                ask_user_input(&shared, &writer, "sess", "call-1", &request).await
+            })
+        };
+
+        let line = tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            loop {
+                let lines = written_lines(&writer).await;
+                if let Some(line) = lines.first() {
+                    return line.clone();
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("the elicitation request is written");
+        assert_eq!(line["method"], "elicitation/create");
+        assert_eq!(line["params"]["sessionId"], "sess");
+        assert_eq!(line["params"]["mode"], "form");
+
+        let response = json!({
+            "jsonrpc": "2.0",
+            "id": line["id"].clone(),
+            "result": { "action": "accept", "content": { "q1": "No" } },
+        });
+        assert!(route_client_response(&shared, &response));
+
+        let answer = task.await.unwrap().expect("an accepted answer");
+        assert_eq!(answer.answers[0].label, "No");
+    }
+
     #[test]
     fn permission_responses_map_fail_closed() {
         let allow =
@@ -3147,7 +3422,7 @@ mod tests {
     fn a_client_response_reaches_its_waiter() {
         let shared = AcpShared::default();
         let (tx, mut rx) = oneshot::channel();
-        lock_waiters(&shared.permission_waiters).insert("perm-7".to_string(), tx);
+        lock_waiters(&shared.request_waiters).insert("perm-7".to_string(), tx);
 
         let response = json!({"jsonrpc": "2.0", "id": "perm-7", "result": {"outcome": {}}});
         assert!(route_client_response(&shared, &response));
