@@ -855,7 +855,7 @@ pub struct Config {
     pub sandbox_mode: Option<String>,
     pub yolo: Option<bool>,
     /// Active configuration preset tier (`simple` | `middle` | `all` |
-    /// `experiment`, plus `plan` and user/project preset files). Preset
+    /// `experiment`, plus user/project preset files). Preset
     /// values are *baselines* applied fill-if-unset after profile and
     /// project merging: explicit keys elsewhere in this file always win,
     /// and any explicit value that differs from the selected tier turns

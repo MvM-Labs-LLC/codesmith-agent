@@ -1742,19 +1742,22 @@ mod posture_sync_tests {
         assert_eq!(posture.approval_mode, ApprovalMode::Auto);
     }
 
-    /// `/preset plan` from tier `simple`: the mode switch inside the preset
-    /// applier and the command's own statement are separate queued tasks and
-    /// the engine adopts whichever lands last, so they have to agree — the
-    /// op `set_mode` sends already carries the preset's tool lists, not the
-    /// tier before.
+    /// A preset that carries a mode, switched to from tier `simple`: the
+    /// mode switch inside the preset applier and the command's own
+    /// statement are separate queued tasks and the engine adopts whichever
+    /// lands last, so they have to agree — the op `set_mode` sends already
+    /// carries the preset's tool lists, not the tier before.
     #[tokio::test]
     async fn a_preset_switch_states_its_mode_with_its_tool_lists() {
         let _lock = codesmith_agent_runtime::test_support::lock_test_env();
         let tmp = tempfile::TempDir::new().unwrap();
-        let _home = codesmith_agent_runtime::test_support::EnvVarGuard::set(
-            "CODESMITH_HOME",
-            tmp.path().join("home"),
-        );
+        let home = tmp.path().join("home");
+        // No built-in preset carries a mode (plan is a mode, not a preset);
+        // a user-layer one is what does.
+        let presets = home.join("presets");
+        std::fs::create_dir_all(&presets).unwrap();
+        std::fs::write(presets.join("design-first.toml"), "app_mode = \"plan\"\n").unwrap();
+        let _home = codesmith_agent_runtime::test_support::EnvVarGuard::set("CODESMITH_HOME", home);
         let (mut state, mut mock) = state_on_mock_engine();
         state.apply_preset_at_startup("simple");
         assert!(
@@ -1762,7 +1765,7 @@ mod posture_sync_tests {
             "the minimal tier narrows the tools"
         );
 
-        state.apply_preset_at_startup("plan");
+        state.apply_preset_at_startup("design-first");
         let posture = stated_posture(&mut mock)
             .await
             .expect("the preset's mode switch reached the engine");

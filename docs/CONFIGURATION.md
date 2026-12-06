@@ -27,9 +27,9 @@ preset = "experiment"  # everything on, including preview flags and invasive sea
   key in config.toml > the last `/preset` choice persisted in
   settings.toml > `middle`.
 - See the governed-switch matrix with `codesmith preset show`, and the
-  full tier documentation (including the `plan` workflow preset and custom
-  preset files) in [PRESETS.md](PRESETS.md). The pre-rename spellings
-  (`mode` key, `--mode`, `/mode`, `minimal`/`balanced`/`maximal`) still
+  full tier documentation (including custom preset files) in
+  [PRESETS.md](PRESETS.md). The pre-rename spellings
+  (`mode` key, `--mode`, `minimal`/`balanced`/`maximal`) still
   work as deprecated aliases.
 
 ## Where It Looks
@@ -1010,7 +1010,7 @@ and the capacity controller remains disabled unless configured.
   tool call for the session. Equivalent to `--yolo` on the CLI or
   `CODESMITH_YOLO=1` in the environment.
 - `preset` (string, optional): configuration preset tier activated at
-  startup (`simple`, `middle`, `all`, `experiment`, `plan`, or a custom
+  startup (`simple`, `middle`, `all`, `experiment`, or a custom
   preset from `~/.codesmith/presets/*.toml`). Defaults to `middle` when
   unset. Preset values are baselines — explicit keys always win; deviations
   report the effective preset as `diy`. The `--preset` CLI flag (or

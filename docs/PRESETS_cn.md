@@ -24,7 +24,7 @@ config.toml 中留空的键才会被档位填充，因此 `preset = "simple"` �
 codesmith --preset simple    # Pi 式极简：9 个工具，无索引/LSP/记忆
 codesmith --preset all       # 稳定功能全开
 /preset list                 # 查看当前工作区可见的所有预设
-/preset plan                 # 会话中热切换（现场旋钮即时生效，其余给出重启提示）
+/preset experiment           # 会话中热切换（现场旋钮即时生效，其余给出重启提示）
 codesmith preset show         # 档位矩阵 + 你的生效预设
 ```
 
@@ -36,7 +36,8 @@ codesmith preset show         # 档位矩阵 + 你的生效预设
 | `middle`（默认） | 继承 | 继承；声明延迟的长尾靠 `tool_search` | 继承 | 10 | 高价值低消耗组合开启（索引、LSP、快照、记忆、强脑自动路由）；实验性机制关闭 |
 | `all` | 继承 | 全量 − 声明延迟长尾（`tool_search`） | notebook（记忆开、KOD 关） | 20 | middle + LSP 警告 + 沙箱运行时；预览旗标仍关闭 |
 | `experiment` | 继承 | 全量 − 声明延迟长尾（`tool_search`） | elephant + Knowledge On Demand | 20 | 全部开启（视觉、agent teams、coordinator、上下文管理器、容量控制器、strict tool mode） |
-| `plan` | 继承 | 只读 + 计划工具；声明延迟的长尾靠 `tool_search` | notebook（仅显式保存） | 继承 | 继承 |
+
+Plan 是应用模式而非预设：用 `/plan` 或 `/mode plan` 进入（见[应用模式](#应用模式)），`/preset plan` 不是可选项。
 
 治理开关矩阵（`codesmith preset show` 会打印带生效值的版本）：
 
@@ -135,8 +136,7 @@ REPL 中最近一次选择的预设（持久化在 settings.toml）> 出厂默�
 `/preset <name>` 像其他预设一样应用它。
 
 **弃用名称。** 改名前的写法仍有效并映射（带警告）：`minimal` → `simple`、
-`balanced` → `middle`、`maximal` → `all`；`--mode` 与 `/mode` 是
-`--preset` / `/preset` 的别名。
+`balanced` → `middle`、`maximal` → `all`；`--mode` 是 `--preset` 的别名。
 
 ## 应用模式
 
@@ -286,7 +286,7 @@ MCP 工具以 `mcp__<server>__<tool>` 的形式暴露（双下划线；旧的单
 - `-c, --continue`：恢复该工作区最近的会话
 - `--max-subagents <N>`：限制为 `1..=20`
 - `--profile <NAME>`：选择配置 profile
-- `--preset <NAME>`：选择配置预设（simple | middle | all | experiment | plan | 自定义名）；见上文[配置预设](#配置预设preset-name)一节。改名前的 `--mode` 写法仍有效。
+- `--preset <NAME>`：选择配置预设（simple | middle | all | experiment | 自定义名）；见上文[配置预设](#配置预设preset-name)一节。改名前的 `--mode` 写法仍有效。
 - `--config <PATH>`：配置文件路径
 - `-v, --verbose`：详细日志；`--verbose` 同时把本次运行的文件日志（`~/.codesmith/logs/codesmith.log`）提到 `debug` 级
 

@@ -100,7 +100,7 @@ codesmith --preset all       # 稳定特性全开，20 个子代理
 codesmith preset show        # 档位矩阵 + 你当前生效的预设
 ```
 
-内置四档渐进预设——`simple` / `middle`（*出厂默认*）/ `all` / `experiment`——外加 `plan` 工作流预设。你自己的预设放在 `~/.codesmith/presets/`，项目级预设放在 `.codesmith/presets/`——把项目级的提交进仓库，这就是分享方式。记忆也和其他旋钮一样可调：`goldfish`（无跨会话记忆）/ `notebook`（只保留你显式保存的）/ `elephant`（自动记忆，带预算与衰减）。完整 schema 与语义：[docs/PRESETS_cn.md](docs/PRESETS_cn.md)。
+内置四档渐进预设——`simple` / `middle`（*出厂默认*）/ `all` / `experiment`。你自己的预设放在 `~/.codesmith/presets/`，项目级预设放在 `.codesmith/presets/`——把项目级的提交进仓库，这就是分享方式。记忆也和其他旋钮一样可调：`goldfish`（无跨会话记忆）/ `notebook`（只保留你显式保存的）/ `elephant`（自动记忆，带预算与衰减）。完整 schema 与语义：[docs/PRESETS_cn.md](docs/PRESETS_cn.md)。
 
 ## 文档
 

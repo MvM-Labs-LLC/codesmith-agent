@@ -97,7 +97,7 @@ codesmith --preset all       # everything stable on, 20 sub-agents
 codesmith preset show        # the tier matrix + your effective preset
 ```
 
-Four progressive tiers ship built-in — `simple` / `middle` *(factory default)* / `all` / `experiment` — plus the `plan` workflow preset. Yours live in `~/.codesmith/presets/` and per-project `.codesmith/presets/` — commit the project ones, that's the sharing story. Memory is a dial like everything else: `goldfish` (no cross-session memory) / `notebook` (only what you explicitly save) / `elephant` (auto memory with budget + decay). Full schema and semantics: [docs/PRESETS.md](docs/PRESETS.md).
+Four progressive tiers ship built-in — `simple` / `middle` *(factory default)* / `all` / `experiment`. Yours live in `~/.codesmith/presets/` and per-project `.codesmith/presets/` — commit the project ones, that's the sharing story. Memory is a dial like everything else: `goldfish` (no cross-session memory) / `notebook` (only what you explicitly save) / `elephant` (auto memory with budget + decay). Full schema and semantics: [docs/PRESETS.md](docs/PRESETS.md).
 
 ## Documentation
 

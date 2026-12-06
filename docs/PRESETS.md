@@ -29,7 +29,7 @@ select it) so the label never lies about what is running.
 codesmith --preset simple    # Pi-style minimal: 9 tools, no index/LSP/memory
 codesmith --preset all       # everything stable on
 /preset list                 # see every preset visible to this workspace
-/preset plan                 # switch mid-session (live dials; restart notes for the rest)
+/preset experiment           # switch mid-session (live dials; restart notes for the rest)
 codesmith preset show         # tier matrix + your effective preset
 ```
 
@@ -41,7 +41,9 @@ Built-in tiers, progressive from lightest to heaviest:
 | `middle` *(default)* | inherits | inherits; declared-deferred tail via `tool_search` | inherits | 10 | high-value low-cost set on (index, LSP, snapshots, memory, strong-brain auto router); experimental seams off |
 | `all` | inherits | full surface − declared-deferred tail (`tool_search`) | notebook (memory on, KOD off) | 20 | middle + LSP warnings + sandbox runtime; preview flags still off |
 | `experiment` | inherits | full surface − declared-deferred tail (`tool_search`) | elephant + Knowledge On Demand | 20 | everything on (vision, agent teams, coordinator, context manager, capacity controller, strict tool mode) |
-| `plan` | inherits | read-only + plan tooling; declared-deferred tail via `tool_search` | notebook (explicit only) | inherits | inherits |
+
+Plan is an app mode, not a preset: reach it with `/plan` or `/mode plan`
+(see [App Modes](#app-modes)); `/preset plan` is not a selection.
 
 Governed switch matrix (`codesmith preset show` prints this with your
 effective values):
@@ -146,7 +148,7 @@ then applies it like any other preset.
 
 **Deprecated names.** The pre-rename spellings still work and map with a
 warning: `minimal` → `simple`, `balanced` → `middle`, `maximal` → `all`;
-`--mode` and `/mode` are aliases of `--preset` / `/preset`.
+`--mode` is an alias of `--preset`.
 
 ## App Modes
 
@@ -289,7 +291,7 @@ Run `codesmith --help` for the canonical list. Common flags:
 - `-c, --continue`: resume the most recent session in this workspace
 - `--max-subagents <N>`: clamp to `1..=20`
 - `--profile <NAME>`: select config profile
-- `--preset <NAME>`: select a configuration preset (simple | middle | all | experiment | plan | custom); see [Configuration Presets](#configuration-presets-preset-name). The pre-rename `--mode` spelling still works.
+- `--preset <NAME>`: select a configuration preset (simple | middle | all | experiment | custom); see [Configuration Presets](#configuration-presets-preset-name). The pre-rename `--mode` spelling still works.
 - `--config <PATH>`: config file path
 - `-v, --verbose`: verbose logging; `--verbose` also raises this run's file log (`~/.codesmith/logs/codesmith.log`) to `debug`
 

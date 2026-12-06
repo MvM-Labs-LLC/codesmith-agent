@@ -15,13 +15,14 @@
 //! `all`, `experiment` — are built into the binary. When the user's
 //! explicit config deviates from the selected tier on any governed key,
 //! the *effective* preset is reported as `diy` (a derived state; it
-//! cannot be selected). `plan` remains a built-in workflow preset.
+//! cannot be selected). `plan` is not a preset: it is an app mode, reached
+//! with `/plan` or `/mode plan`, or through a custom preset's `app_mode`.
 //!
 //! Resolution order for preset *definitions* (later layers win on name
 //! collisions):
 //!
 //! 1. built-in presets compiled into the binary (`simple`, `middle`,
-//!    `all`, `experiment`, `plan`)
+//!    `all`, `experiment`)
 //! 2. user presets at `~/.codesmith/presets/*.toml`
 //!    (legacy `~/.codesmith/modes/*.toml` still scanned, with a warning)
 //! 3. project presets at `<workspace>/.codesmith/presets/*.toml`
@@ -44,7 +45,6 @@ pub const BUILTIN_SIMPLE_TOML: &str = include_str!("presets/simple.toml");
 pub const BUILTIN_MIDDLE_TOML: &str = include_str!("presets/middle.toml");
 pub const BUILTIN_ALL_TOML: &str = include_str!("presets/all.toml");
 pub const BUILTIN_EXPERIMENT_TOML: &str = include_str!("presets/experiment.toml");
-pub const BUILTIN_PLAN_TOML: &str = include_str!("presets/plan.toml");
 
 /// Directory scanned for user/project preset files (relative to the
 /// codesmith home and the workspace root respectively).
@@ -53,8 +53,7 @@ pub const PRESETS_DIR_NAME: &str = "presets";
 pub const LEGACY_MODES_DIR_NAME: &str = "modes";
 
 /// The four progressive tiers, in order. Used by the matrix renderer and
-/// the monotonicity tests; `plan` is intentionally excluded (it is a
-/// workflow preset, not a tier).
+/// the monotonicity tests.
 pub const TIER_NAMES: &[&str] = &["simple", "middle", "all", "experiment"];
 
 /// Old mode names accepted as deprecated aliases of the tier names.
@@ -445,7 +444,6 @@ impl PresetCatalog {
         catalog.insert_builtin(BUILTIN_MIDDLE_TOML, "middle");
         catalog.insert_builtin(BUILTIN_ALL_TOML, "all");
         catalog.insert_builtin(BUILTIN_EXPERIMENT_TOML, "experiment");
-        catalog.insert_builtin(BUILTIN_PLAN_TOML, "plan");
 
         if let Some(dir) = legacy_user_dir {
             catalog.insert_dir(dir, PresetSource::User, Some("user"));
@@ -679,9 +677,14 @@ mod tests {
     fn builtin_presets_parse_and_validate() {
         let catalog = PresetCatalog::load_from(None, None);
         assert!(catalog.warnings.is_empty(), "{:?}", catalog.warnings);
-        for name in ["simple", "middle", "all", "experiment", "plan"] {
+        for name in ["simple", "middle", "all", "experiment"] {
             assert!(catalog.get(name).is_some(), "missing built-in {name}");
         }
+        // Plan is an app mode (`/plan`, `/mode plan`), not a preset.
+        assert!(
+            catalog.get_ci("plan").is_none(),
+            "plan must not ship as a built-in preset"
+        );
     }
 
     #[test]
@@ -708,7 +711,7 @@ mod tests {
         assert_eq!(middle.auto_cost_saving, Some(false));
         assert_eq!(middle.lsp_include_warnings, Some(false));
         // The router posture is catalog-wide, not middle-specific: every
-        // tier that carries the dial pins it off; only `plan` omits it.
+        // tier pins the dial off.
         for id in ["simple", "all", "experiment"] {
             assert_eq!(
                 catalog.get(id).unwrap().definition.auto_cost_saving,
@@ -716,10 +719,6 @@ mod tests {
                 "preset {id} must keep the quality-first router default"
             );
         }
-        assert_eq!(
-            catalog.get("plan").unwrap().definition.auto_cost_saving,
-            None
-        );
 
         let all = &catalog.get("all").unwrap().definition;
         // Notebook (not elephant): KOD arrives only with experiment.
@@ -750,10 +749,6 @@ mod tests {
                 "preset {id} must ship progressive disclosure on"
             );
         }
-
-        let plan = &catalog.get("plan").unwrap().definition;
-        assert_eq!(plan.app_mode.as_deref(), Some("plan"));
-        assert_eq!(plan.tools_progressive_disclosure, Some(true));
     }
 
     #[test]

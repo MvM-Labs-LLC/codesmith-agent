@@ -26,9 +26,9 @@ preset = "experiment"  # 全部开启，含预览特性与侵入式机制
 - 选择优先级：`--preset`（或 `CODESMITH_PRESET`）> config.toml 的
   `preset` 键 > settings.toml 中持久化的上次 `/preset` 选择 > `middle`。
 - 用 `codesmith preset show` 查看治理开关矩阵；完整档位文档
-  （含 `plan` 工作流预设与自定义预设文件）见
+  （含自定义预设文件）见
   [PRESETS_cn.md](PRESETS_cn.md)。改名前的写法（`mode` 键、`--mode`、
-  `/mode`、`minimal`/`balanced`/`maximal`）仍作为弃用别名有效。
+  `minimal`/`balanced`/`maximal`）仍作为弃用别名有效。
 
 ## 配置查找位置
 
@@ -909,7 +909,7 @@ DeepSeek V4 前缀缓存使得 token 标签很重要。这些数量是分开维�
 - `yolo`（布尔，可选，默认 `false`）：YOLO 模式——为会话自动批准全部
   工具调用。等价于 CLI 的 `--yolo` 或环境变量 `CODESMITH_YOLO=1`。
 - `preset`（字符串，可选）：启动时激活的配置预设档位（`simple`、
-  `middle`、`all`、`experiment`、`plan`，或
+  `middle`、`all`、`experiment`，或
   `~/.codesmith/presets/*.toml` 中的自定义预设）。未设置时默认
   `middle`。预设值是基线——显式键永远优先；偏离会使生效档位显示为
   `diy`。CLI 的 `--preset`（或 `CODESMITH_PRESET`）优先于该键。一个

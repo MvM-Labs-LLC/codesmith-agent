@@ -85,7 +85,7 @@ pub(crate) struct Cli {
     #[arg(long)]
     pub(crate) profile: Option<String>,
 
-    /// Configuration preset tier (simple | middle | all | experiment | plan
+    /// Configuration preset tier (simple | middle | all | experiment
     /// | <custom>). Preset values are baselines: explicit config.toml keys
     /// always win, and deviations report the effective preset as `diy`.
     /// Presets are defined in ~/.codesmith/presets/ or

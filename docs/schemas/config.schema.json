@@ -203,7 +203,7 @@
       ]
     },
     "preset": {
-      "description": "Active configuration preset tier (`simple` | `middle` | `all` |\n`experiment`, plus `plan` and user/project preset files). Preset\nvalues are *baselines* applied fill-if-unset after profile and\nproject merging: explicit keys elsewhere in this file always win,\nand any explicit value that differs from the selected tier turns\nthe effective preset into `diy` (a derived state — see\n[`Config::effective_preset`]). Overridden by `--preset` on the CLI.",
+      "description": "Active configuration preset tier (`simple` | `middle` | `all` |\n`experiment`, plus user/project preset files). Preset\nvalues are *baselines* applied fill-if-unset after profile and\nproject merging: explicit keys elsewhere in this file always win,\nand any explicit value that differs from the selected tier turns\nthe effective preset into `diy` (a derived state — see\n[`Config::effective_preset`]). Overridden by `--preset` on the CLI.",
       "type": [
         "string",
         "null"
@@ -3169,7 +3169,7 @@
           ]
         },
         "preset": {
-          "description": "Active configuration preset tier (`simple` | `middle` | `all` |\n`experiment`, plus `plan` and user/project preset files). Preset\nvalues are *baselines* applied fill-if-unset after profile and\nproject merging: explicit keys elsewhere in this file always win,\nand any explicit value that differs from the selected tier turns\nthe effective preset into `diy` (a derived state — see\n[`Config::effective_preset`]). Overridden by `--preset` on the CLI.",
+          "description": "Active configuration preset tier (`simple` | `middle` | `all` |\n`experiment`, plus user/project preset files). Preset\nvalues are *baselines* applied fill-if-unset after profile and\nproject merging: explicit keys elsewhere in this file always win,\nand any explicit value that differs from the selected tier turns\nthe effective preset into `diy` (a derived state — see\n[`Config::effective_preset`]). Overridden by `--preset` on the CLI.",
           "type": [
             "string",
             "null"

@@ -205,7 +205,7 @@ max_subagents = 10
 # surface minus a preset's `tools.include`/`exclude` mask; a tool is withheld
 # only when its own definition declares deferral. Progressive disclosure —
 # withholding that declared-deferred tail and offering it through `tool_search`
-# — is a preset dial: the factory tiers set it on for middle/all/experiment/plan
+# — is a preset dial: the factory tiers set it on for middle/all/experiment
 # and off for simple. Uncomment to override the tier. `always_load` wins over
 # both, so a name here is resident either way.
 # [tools]
