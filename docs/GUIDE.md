@@ -384,7 +384,9 @@ directories or global config.
 
 When a command needs network, writes outside the workspace, or a risky shell
 operation, expect an approval prompt unless you have configured more permissive
-behavior. Every approval prompt refuses with a reason: type `[r] <feedback>` — or
+behavior. A `task_gate_run` command that only reads (`git diff … | grep …`, `ls`)
+does not ask, unless an execpolicy rule says it should. Every approval prompt
+refuses with a reason: type `[r] <feedback>` — or
 just type your sentence — and it refuses that one call and sends your text to the
 running turn, so the model hears what to change instead of guessing why you said
 no. Only the four keys (`y`/`a`/`o`/`e`) answer the question itself. An empty

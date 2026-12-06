@@ -120,6 +120,8 @@ reload/reconnect。配置编辑会立即写入，但编辑后对模型可见的 
 大型日志和命令输出应作为产物保存，并在转录中保留紧凑摘要。对于活跃的
 持久任务，`task_gate_run` 会自动完成这一工作。
 
+`task_gate_run` 的审批跟着命令走：只读命令（`git diff … | grep …`、`ls`、`cat`）不弹提示直接运行，其余命令照旧询问。这里的“只读”刻意收得很窄——`cargo test` 会执行项目代码，`sed`/`awk`/`sort`/`rg`/`fd`/`find` 能通过参数触发写入或执行——这些都仍然询问。`execpolicy.toml` 中判定为 `ask` 或 `deny` 的规则同样保留提示。`exec_shell` 不变，照旧询问。
+
 ### GitHub 上下文与受保护的写入
 
 | 工具 | 定位 |

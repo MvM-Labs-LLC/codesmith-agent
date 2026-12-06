@@ -129,6 +129,8 @@ the model, such as `mcp__<server>__<tool>`.
 
 Large logs and command outputs should be artifacts with compact summaries in the transcript. `task_gate_run` handles this automatically for active durable tasks.
 
+Approval for `task_gate_run` follows the command: one that only reads (`git diff … | grep …`, `ls`, `cat`) runs without a prompt; everything else asks, as before. Read-only is deliberately narrow — `cargo test` runs project code, and `sed`/`awk`/`sort`/`rg`/`fd`/`find` reach a write or an execution through an argument — so those still ask. A rule in `execpolicy.toml` that answers `ask` or `deny` keeps the prompt too. `exec_shell` is unchanged and asks as before.
+
 ### GitHub context and guarded writes
 
 | Tool | Niche |

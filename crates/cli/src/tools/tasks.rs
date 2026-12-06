@@ -21,8 +21,10 @@ use crate::tools::spec::{
     ApprovalRequirement, ToolCapability, ToolContext, ToolError, ToolResult, ToolSpec,
     optional_bool, optional_str, optional_u64, required_str,
 };
-use codesmith_agent_runtime::command_safety::{SafetyLevel, analyze_command};
+use codesmith_agent_runtime::command_safety::{SafetyLevel, analyze_command, is_read_only_command};
 use codesmith_agent_runtime::dependencies::ExternalTool;
+use codesmith_agent_runtime::execpolicy::{ExecPolicyDecision, load_default_policy};
+use codesmith_agent_runtime::features::Feature;
 
 const MAX_SUMMARY_CHARS: usize = 900;
 const DEFAULT_GATE_TIMEOUT_MS: u64 = 120_000;
@@ -475,6 +477,39 @@ impl ToolSpec for TaskGateRunTool {
 
     fn approval_requirement(&self) -> ApprovalRequirement {
         ApprovalRequirement::Required
+    }
+
+    /// A command that only reads is not the gate: it changes nothing the
+    /// user would be approving, so it runs unasked (a `git diff | grep` for a
+    /// line the model was about to quote used to stop the turn for an
+    /// answer). Everything else keeps the gate — a verification command
+    /// executes whatever the workspace says it does, and the run also writes
+    /// the gate's log artifact and durable-task record.
+    ///
+    /// Known limitations: an execpolicy rule is honored only as far as this
+    /// tool ever honored it — `ask` and `deny` both keep the question in
+    /// front of the user; a `deny` has never blocked the run outright, the
+    /// user's answer did. The policy load runs inline here, by trait.
+    fn approval_requirement_for_input(
+        &self,
+        input: &Value,
+        context: &ToolContext,
+    ) -> ApprovalRequirement {
+        let Some(command) = optional_str(input, "command") else {
+            return ApprovalRequirement::Required;
+        };
+        if !is_read_only_command(command) {
+            return ApprovalRequirement::Required;
+        }
+        // The classification does not outrank a rule that names this
+        // command, the way `exec_shell`'s sandbox auto-allow does not.
+        if context.features.enabled(Feature::ExecPolicy)
+            && let Ok(Some(policy)) = load_default_policy()
+            && !matches!(policy.evaluate(command), ExecPolicyDecision::Allow)
+        {
+            return ApprovalRequirement::Required;
+        }
+        ApprovalRequirement::Auto
     }
 
     async fn execute(&self, input: Value, context: &ToolContext) -> Result<ToolResult, ToolError> {
@@ -1590,6 +1625,93 @@ mod tests {
             ),
             ApprovalRequirement::Required
         ));
+    }
+
+    /// A context with the `ExecPolicy` feature off. With it on, the gate
+    /// resolves `CODESMITH_HOME` on every call, with no lock — the shell
+    /// tools' `policy_off`.
+    fn policy_off(context: ToolContext) -> ToolContext {
+        let mut features = codesmith_agent_runtime::features::Features::with_defaults();
+        features.disable(Feature::ExecPolicy);
+        context.with_features(features)
+    }
+
+    /// The gate asks for commands that do more than read. A read-only one —
+    /// the lookup a model runs to quote a line — used to stop the turn too.
+    #[test]
+    fn task_gate_run_asks_only_for_commands_that_do_more_than_read() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let context = policy_off(ToolContext::new(tmp.path().to_path_buf()));
+        let requirement = |command: &str| {
+            TaskGateRunTool.approval_requirement_for_input(
+                &json!({ "gate": "custom", "command": command }),
+                &context,
+            )
+        };
+
+        assert_eq!(
+            requirement("git diff HEAD -- a.ts | grep '^+' | grep -v '+++'"),
+            ApprovalRequirement::Auto
+        );
+        assert_eq!(requirement("ls -la"), ApprovalRequirement::Auto);
+
+        // A verification command executes whatever the workspace says it
+        // does: that is the gate itself, and it still asks.
+        for command in [
+            "cargo test",
+            "cargo clippy",
+            "npm test",
+            "sed -ni 's/a/b/p' f",
+            "git branch -D main",
+        ] {
+            assert_eq!(
+                requirement(command),
+                ApprovalRequirement::Required,
+                "{command}"
+            );
+        }
+        // No command, or one that is not a string: nothing to classify.
+        for input in [
+            json!({ "gate": "check" }),
+            json!({ "gate": "check", "command": 7 }),
+        ] {
+            assert_eq!(
+                TaskGateRunTool.approval_requirement_for_input(&input, &context),
+                ApprovalRequirement::Required,
+                "{input}"
+            );
+        }
+    }
+
+    /// An execpolicy rule that names the command keeps the question: the
+    /// read-only classification grants only what no rule has refused.
+    #[test]
+    fn task_gate_run_read_only_still_asks_when_execpolicy_does() {
+        use codesmith_agent_runtime::test_support::{ScopedCodeSmithHome, lock_test_env};
+
+        let _guard = lock_test_env();
+        let home = ScopedCodeSmithHome::new();
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let input = json!({ "gate": "custom", "command": "git status --short" });
+        let requirement = || {
+            TaskGateRunTool
+                .approval_requirement_for_input(&input, &ToolContext::new(tmp.path().to_path_buf()))
+        };
+        let policy = home.path().join("execpolicy.toml");
+
+        // No policy file: the classification stands on its own.
+        assert_eq!(requirement(), ApprovalRequirement::Auto);
+
+        // No allow rule: every command evaluates to AskUser.
+        std::fs::write(&policy, "[rules.default]\nallow = []\ndeny = []\n").expect("write policy");
+        assert_eq!(requirement(), ApprovalRequirement::Required);
+
+        std::fs::write(
+            &policy,
+            "[rules.default]\nallow = [\"git status\"]\ndeny = []\n",
+        )
+        .expect("write policy");
+        assert_eq!(requirement(), ApprovalRequirement::Auto);
     }
 
     #[tokio::test]

@@ -147,7 +147,7 @@ REPL 中最近一次选择的预设（持久化在 settings.toml）> 出厂默�
 可分享的文件；`/preset off` 去掉预设层、保留当前旋钮）。
 
 - **Plan**：设计优先的提示模式。只读调查工具保持可用；shell 与补丁执行保持关闭。当你想边思考边表达、产出一份交给真人（未来的自己或评审者）的计划时使用它。
-- **Agent**：多步工具使用。Shell 执行（`exec_shell`、`task_shell_start`、`task_shell_wait`）要求配置中 `allow_shell = true`；每次调用都由审批提示把关。文件写入无需提示即可进行。
+- **Agent**：多步工具使用。Shell 执行（`exec_shell`、`task_shell_start`、`task_shell_wait`）要求配置中 `allow_shell = true`；每次调用都由审批提示把关。文件写入无需提示即可进行。唯一的例外是 `task_gate_run` 里只读的命令（`git diff`、`ls`、`cat`）：不弹提示直接运行（见 `TOOL_SURFACE_cn.md`）。
 - **YOLO**：启用 shell + 信任模式并自动批准所有工具。仅在受信任的仓库中使用。
 - **Coordinator**（实验性）：Router/Worker 姿态——会话负责路由与综合，后台 worker 负责执行；每个 worker 自动获得带状态看板的 ticket（见 `docs/SUBAGENTS_cn.md`）。进入该模式需 `coordinator_mode` feature（`experiment` 预设开启该 flag 并把模式加进 Shift+Tab 环，但会话仍从 Agent 启动——用 `/mode coordinator` 进入）。
 

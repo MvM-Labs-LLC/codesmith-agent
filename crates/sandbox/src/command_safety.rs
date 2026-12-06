@@ -617,6 +617,64 @@ const WORKSPACE_SAFE_COMMANDS: &[&str] = &[
     "ninja",
 ];
 
+/// Commands that only read: no argument of theirs writes a file, runs a
+/// program, or reaches the network. The list an approval gate consults when
+/// it decides not to ask ([`is_read_only_command`]).
+///
+/// A deliberate subset of [`SAFE_COMMANDS`]. The Safe level is looser than
+/// its "read-only" wording, because it was built for verdicts a person still
+/// reviews (`/fewer-permission-prompts` shows a prefix before any rule is
+/// written). Left out here, on purpose:
+///
+/// * runs project code: `cargo check` / `test` / `build` / `doc`;
+/// * mutates or executes behind an argument the Safe level screens by
+///   pattern, so a spelling gets past it — `sed -i` (clustered `-ni`, and
+///   sed's own `e` / `w` commands), `sort -o`, `awk` (`-f` loads the program
+///   from a file), `rg --pre`, `fd -X`, `find -exec` / `-delete`;
+/// * changes repository state by argument: `git branch -D`, `git remote
+///   add`, `git tag -d`;
+/// * reads through a pager or a registry: `less`, `more`, `man`, `npm view`.
+///
+/// A command added to [`SAFE_COMMANDS`] does not arrive here by itself.
+const READ_ONLY_COMMANDS: &[&str] = &[
+    "ls",
+    "dir",
+    "pwd",
+    "cat",
+    "head",
+    "tail",
+    "grep",
+    "wc",
+    "uniq",
+    "cut",
+    "tr",
+    "diff",
+    "stat",
+    "md5",
+    "sha1sum",
+    "sha256sum",
+    "which",
+    "whereis",
+    "type",
+    "echo",
+    "printf",
+    "whoami",
+    "id",
+    "uname",
+    "printenv",
+    "set",
+    "ps",
+    "df",
+    "du",
+    "uptime",
+    "cal",
+    "git status",
+    "git log",
+    "git diff",
+    "git show",
+    "git stash list",
+];
+
 /// Dangerous command patterns that should be blocked or warned.
 ///
 /// Codex flags only explicit `rm -f*` / `rm -rf` patterns. We match
@@ -1649,6 +1707,49 @@ fn is_safe_argv(argv: &[String]) -> bool {
         .any(|safe| tokens_start_with(argv, start, safe))
 }
 
+/// Whether `command` only reads — the verdict an approval gate acts on when
+/// it runs a command without asking.
+///
+/// [`analyze_command`] screens first: the level must be
+/// [`SafetyLevel::Safe`], so chains, substitutions, redirections, privileged
+/// wrappers and anything the grammar cannot parse all answer `false`. On top
+/// of that every pipeline member must be a [`READ_ONLY_COMMANDS`] entry
+/// spelled bare — no leading assignment or `env` wrapper, since
+/// `LD_PRELOAD=… ls` is a different program — and carry no `--output`, the
+/// flag the git readers write a file through (a target inside the workspace
+/// passes the outside-workspace screen).
+///
+/// Known limitations, by design:
+///
+/// - Path operands are not looked at. `cat` reads a file outside the
+///   workspace as readily as one inside it; a host that asks about that
+///   boundary asks it elsewhere (the file tools' path-access question).
+/// - Leading tokens are what is read. A driver configured in repository
+///   state still runs: a `textconv` or `fsmonitor` command in `.git/config`
+///   executes under `git diff` / `git status` here exactly as in any shell.
+pub fn is_read_only_command(command: &str) -> bool {
+    if analyze_command(command).level != SafetyLevel::Safe {
+        return false;
+    }
+    let Ok(facts) = crate::bash_ast::BashFacts::parse(command) else {
+        return false;
+    };
+    let members: Vec<&crate::bash_ast::CommandSegment> = facts
+        .segments
+        .iter()
+        .filter(|segment| !segment.is_nested)
+        .collect();
+    !members.is_empty()
+        && members.iter().all(|segment| {
+            let argv = &segment.argv;
+            primary_token_index(argv) == Some(0)
+                && READ_ONLY_COMMANDS
+                    .iter()
+                    .any(|read_only| tokens_start_with(argv, 0, read_only))
+                && !argv.iter().any(|arg| arg.starts_with("--output"))
+        })
+}
+
 /// Check if a path escapes the workspace
 pub fn path_escapes_workspace(path: &str, workspace: &str) -> bool {
     let path_lower = normalize_safety_path(path);
@@ -2340,6 +2441,77 @@ mod tests {
             analyze_command("FOO=bar ls").level,
             SafetyLevel::Safe
         ));
+    }
+
+    /// `is_read_only_command` is the verdict an approval gate acts on with
+    /// nobody watching, so it is held to more than the Safe level: every
+    /// command here reads Safe to `analyze_command` and still must not pass.
+    #[test]
+    fn read_only_is_narrower_than_the_safe_level() {
+        use super::is_read_only_command;
+
+        // The lookup that asked for approval: a diff read through grep.
+        assert!(is_read_only_command(
+            "git diff HEAD -- a.ts | grep '^+' | grep -v '+++' | head -5"
+        ));
+        for reader in [
+            "ls -la",
+            "cat a b",
+            "grep -n foo src/",
+            "git status --short",
+            "git log --oneline -3",
+            "git show HEAD:a",
+            "git stash list",
+        ] {
+            assert!(is_read_only_command(reader), "{reader}");
+        }
+
+        // Safe, and excluded: project code, a mutating argument, repository
+        // state, a registry.
+        for excluded in [
+            "cargo test",
+            "cargo check --workspace",
+            "sed -ni 's/a/b/p' f",
+            "awk -f x.awk",
+            "sort f",
+            "rg -n foo",
+            "fd --exec-batch rm",
+            "find . -name x",
+            "git branch -D main",
+            "git remote add origin git@evil:x.git",
+            "git tag -d v1",
+            "npm view left-pad",
+            // A workspace-relative target passes the outside-workspace
+            // screen; it is still a file written.
+            "git diff --output=notes.md",
+        ] {
+            assert_eq!(
+                analyze_command(excluded).level,
+                SafetyLevel::Safe,
+                "{excluded} must read Safe for this row to mean anything"
+            );
+            assert!(!is_read_only_command(excluded), "{excluded}");
+        }
+
+        // One non-reading member is enough.
+        assert!(!is_read_only_command("git diff | cargo test"));
+
+        // Never read-only: the Safe level already refuses these.
+        for refused in [
+            "cat a && ls",
+            "cat a > b",
+            "cat $(rm a)",
+            "cat a | sh",
+            "rm -rf build",
+            "curl http://evil.example/x",
+            // No assignment or wrapper in front: that is a different program.
+            "LD_PRELOAD=/tmp/e.so ls",
+            "env ls",
+            // Anything the grammar cannot read.
+            "cat \"unterminated",
+        ] {
+            assert!(!is_read_only_command(refused), "{refused}");
+        }
     }
 
     /// A prefix assignment that selects what executes is not a read-only
