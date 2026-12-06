@@ -20,9 +20,10 @@
 //!   gate + sentinel builder, the thinking-only emit predicate, and the LSP
 //!   diagnostics collect / flush pair (the drain / hold control flow stays
 //!   inline in `run_inner`).
-//! - [`truncation`] — output-limit stop-reason classification (the P0-2
-//!   gate's predicate: a `length`/`max_tokens` stop reason minus the
-//!   per-provider mis-report exemptions).
+//! - [`truncation`] — output-limit stop-reason classification (a
+//!   `length`/`max_tokens` stop reason minus the per-provider mis-report
+//!   exemptions); read by the P0-2 gate for tool-call arguments and at the
+//!   no-tool-calls tail, where a cut response ends the turn unfinished.
 //!
 //! The submodules are private; the items `host_executor` still needs cross
 //! over through the `pub(crate)` re-exports below.
@@ -44,3 +45,4 @@ pub(crate) use postprocess::{
     completion_runtime_message, should_emit_thinking_only_status, should_hold_turn_for_subagents,
 };
 pub(crate) use stream::{EarlyToolTask, StreamRoundOutcome};
+pub(crate) use truncation::stop_reason_indicates_output_truncation;

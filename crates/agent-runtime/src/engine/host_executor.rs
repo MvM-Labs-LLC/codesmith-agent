@@ -249,7 +249,10 @@
 //!    status at the clean no-tool-calls tail via
 //!    `should_emit_thinking_only_status`, the decision deferred past the steer
 //!    flush / sub-agent drain resume branches so a resume never shows a
-//!    spurious "turn ended" notice — slice 39 §E).
+//!    spurious "turn ended" notice — slice 39 §E) + ✅ **output-limit tail
+//!    notice** (a response the provider cut at its output cap that carries no
+//!    tool call ends the turn on an unfinished message, so the tail says so;
+//!    it neither resumes the turn nor cuts the stream before the cap).
 //! 3. **per-tool** — ✅ **loop-guard `record_attempt`** (block the 3rd identical
 //!    call) + **`record_outcome`** (warn at 3 / halt at 8 consecutive failures) +
 //!    ✅ **approval** (emit `ApprovalRequired` + block on the decision channel
@@ -620,6 +623,7 @@ use super::turn::seams::steer_preview;
 use super::turn::{
     EarlyToolTask, StreamRoundOutcome, approval_intent_summary, completion_runtime_message,
     should_emit_thinking_only_status, should_hold_turn_for_subagents,
+    stop_reason_indicates_output_truncation,
 };
 use super::{CapacityDecision, GuardrailAction, ReplayOutcome, SteerInput, TargetedRefreshOutcome};
 use crate::compaction::circuit_breaker::CompactionCircuitBreaker;
@@ -4648,8 +4652,14 @@ impl HostAgentExecutor {
                 // `flush_pending_steers` → empty; no sub-agent hold → we didn't
                 // `continue`/`return`); the one live check is cancellation (the
                 // cancel status already covers it). Mirrors the retired
-                // the retired turn handler.
+                // the retired turn handler. An output-limit cut gets its own
+                // status below instead — the more specific of the two.
+                let output_truncated = stop_reason_indicates_output_truncation(
+                    stop_reason.as_deref(),
+                    Some(self.client.provider_name()),
+                );
                 if thinking_only
+                    && !output_truncated
                     && should_emit_thinking_only_status(
                         true,
                         true,
@@ -4661,6 +4671,23 @@ impl HostAgentExecutor {
                     self.emit_status(
                         "Model returned reasoning but no answer or tool call; \
                          turn ended without output. Send a follow-up to retry."
+                            .to_string(),
+                    )
+                    .await;
+                }
+                // Output-limit tail: the provider stopped on its output cap
+                // before this response carried a tool call, so the turn ends
+                // on a message the model never finished — a final answer cut
+                // mid-sentence, or a repetition loop that never reached the
+                // tool call it announced. The P0-2 gate covers only tool-call
+                // arguments cut by that cap; without this notice the turn is
+                // indistinguishable from a completed one. Known limitation: it
+                // reports the cut and ends the turn — it does not resume it,
+                // and the stream still runs to the provider cap first.
+                if output_truncated && !self.is_cancelled() {
+                    self.emit_status(
+                        "Model output was cut off by the output token limit before it made a \
+                         tool call; the turn ended mid-response. Send a follow-up to continue."
                             .to_string(),
                     )
                     .await;
@@ -11435,6 +11462,130 @@ mod tests {
         assert!(
             !has_thinking_status,
             "text-only turn must not emit a thinking-only status: {events:?}"
+        );
+        // A clean `end_turn` is not an output-limit cut either.
+        assert!(
+            !events.iter().any(|e| matches!(e,
+                Event::Status { message } if message.contains("output token limit"))),
+            "a completed text-only turn must not report an output-limit cut: {events:?}"
+        );
+    }
+
+    /// A response the provider cut at its output cap with no tool call is a
+    /// message the model never finished — seen live as a repetition loop that
+    /// ran to `max_tokens` and ended the turn looking complete, the announced
+    /// tool call never made. The tail must say what happened.
+    #[tokio::test]
+    async fn output_truncated_text_only_turn_emits_status() {
+        let tools = Arc::new(ToolSet::new());
+        let mut sess = fresh_session();
+        let mut history = SessionChatHistory::new(&mut sess);
+        let (tx, mut rx) = mpsc::channel(256);
+        let callback: Arc<dyn Callback> = Arc::new(CallbackBridge::new(
+            Some(tx.clone()),
+            None,
+            HookContext::new(),
+        ));
+
+        // Text runs to the cap mid-sentence; the stop reason says so.
+        let mut call = text_block(0, "now update the six assertions. now update the six a");
+        call.extend(finish("max_tokens"));
+        let mock = Arc::new(MockLlm::new(vec![call]));
+
+        let executor = HostAgentExecutor::new(
+            mock,
+            tools,
+            callback,
+            AgentExecutorConfig::default(),
+            Some(tx),
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+        );
+
+        let reason = executor
+            .run(&mut history, "go".to_string())
+            .await
+            .expect("run");
+        assert_eq!(reason, StopReason::NoToolCalls);
+        // What the user saw is still the record: [user, assistant].
+        assert_eq!(history.len(), 2);
+
+        let events = drain(&mut rx);
+        let cut_status = events.iter().find_map(|e| match e {
+            Event::Status { message } if message.contains("output token limit") => {
+                Some(message.clone())
+            }
+            _ => None,
+        });
+        assert!(
+            cut_status.is_some(),
+            "expected an output-limit status, got: {events:?}"
+        );
+        assert!(cut_status.unwrap().contains("Send a follow-up to continue"));
+    }
+
+    /// The cut notice is the more specific one: a thinking-only response that
+    /// hit the cap gets it alone, not a second "reasoning but no answer".
+    #[tokio::test]
+    async fn output_truncated_thinking_only_turn_emits_only_the_cut_status() {
+        let tools = Arc::new(ToolSet::new());
+        let mut sess = fresh_session();
+        let mut history = SessionChatHistory::new(&mut sess);
+        let (tx, mut rx) = mpsc::channel(256);
+        let callback: Arc<dyn Callback> = Arc::new(CallbackBridge::new(
+            Some(tx.clone()),
+            None,
+            HookContext::new(),
+        ));
+
+        let mut call = thinking_block(0, "pondering the request");
+        call.extend(finish("max_tokens"));
+        let mock = Arc::new(MockLlm::new(vec![call]));
+
+        let executor = HostAgentExecutor::new(
+            mock,
+            tools,
+            callback,
+            AgentExecutorConfig::default(),
+            Some(tx),
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+        );
+
+        let reason = executor
+            .run(&mut history, "go".to_string())
+            .await
+            .expect("run");
+        assert_eq!(reason, StopReason::NoToolCalls);
+        assert_eq!(
+            history.len(),
+            1,
+            "thinking-only assistant must not be persisted: {:?}",
+            sess.messages
+        );
+
+        let events = drain(&mut rx);
+        assert!(
+            events.iter().any(|e| matches!(e,
+                Event::Status { message } if message.contains("output token limit"))),
+            "expected an output-limit status, got: {events:?}"
+        );
+        assert!(
+            !events.iter().any(|e| matches!(e,
+                Event::Status { message } if message.contains("reasoning but no answer"))),
+            "the cut notice replaces the thinking-only one: {events:?}"
         );
     }
 

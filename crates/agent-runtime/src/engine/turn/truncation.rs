@@ -23,6 +23,11 @@
 //!   reason only. A stream that died mid-flight without any stop reason is
 //!   a different failure (termination proof, P0-3) and must not be treated
 //!   as output-limit truncation here.
+//!
+//! A second reader sits at the no-tool-calls tail of
+//! `HostAgentExecutor::run_inner`: a response this predicate classes as cut
+//! that carries no tool call ends the turn on a message the model never
+//! finished, so the tail emits a status instead of a silent completion.
 
 /// Stop-reason values (normalized to lowercase) that mean "the provider hit
 /// its output token limit and stopped emitting". `length` is the OpenAI /
