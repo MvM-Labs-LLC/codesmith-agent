@@ -353,9 +353,14 @@ mark forked sessions with their parent id.
 Resuming is interruption-safe: a session saved with a turn interrupted
 mid-tool (Ctrl-C, crash between a tool call and its result) loads with a
 `TOOL_OUTCOME_UNKNOWN` terminator closing each unanswered call, so the
-resumed transcript still satisfies provider tool-call pairing. Unknown
-content-block types written by a newer CodeSmith build are ignored at load
-instead of failing the whole session.
+resumed transcript still satisfies provider tool-call pairing. The crash
+checkpoint advances with the transcript during the turn — every completed
+tool result rewrites `~/.codesmith/sessions/checkpoints/latest.json` — so a
+killed turn recovers to the last completed tool call, losing only the
+in-flight call and the unfinished streamed output; this also covers the
+first turn, before any session file exists yet. Unknown content-block types
+written by a newer CodeSmith build are ignored at load instead of failing
+the whole session.
 
 Inside the REPL, `/undo` drops the last exchange from the transcript and
 `/retry` drops it and re-sends the same user message. `revert_turn` is a

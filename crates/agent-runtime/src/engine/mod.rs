@@ -1208,6 +1208,13 @@ impl Engine {
     /// A failed write is logged and surfaced once per engine; the turn goes
     /// on — the snapshot still saves, and the next flush retries with the
     /// entries that follow (the failed batch is not re-sent).
+    ///
+    /// Known limitation: flushes happen at op boundaries and before
+    /// `TurnComplete` only, so a kill mid-turn loses the pending journal
+    /// tail — the in-flight turn's requests are not reconstructable from the
+    /// journal alone. Mid-turn crash recovery rides the REPL's crash
+    /// checkpoint instead (cli `render.rs`), which advances on every
+    /// transcript append.
     async fn flush_journal(&mut self) {
         let Some(journal) = self.config.session_journal.clone() else {
             return;

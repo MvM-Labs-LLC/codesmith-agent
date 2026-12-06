@@ -1179,6 +1179,17 @@ pub async fn pump_turn(state: &mut ReplState) -> anyhow::Result<PumpExit> {
                 if state.auto_model && model != "auto" {
                     state.last_effective_model = Some(model.clone());
                 }
+                // Crash-recovery checkpoint at the tool-call boundary: the
+                // engine emits this event on every transcript append (user
+                // message, assistant turn, every tool-result batch), so
+                // saving here advances the recovery point to the last
+                // completed tool call instead of the turn start. Outside a
+                // turn nothing saves: the boundary persist already cleared
+                // the checkpoint, and a post-turn op must not resurrect it —
+                // launch recovery would read that as an interrupted turn.
+                if state.turn_started_at.is_some() {
+                    save_crash_recovery_checkpoint(state).await;
+                }
             }
             Event::Error { envelope, .. } => {
                 view.clear_live();
@@ -1674,6 +1685,16 @@ async fn persist_session_turn_boundary(state: &mut ReplState) {
 /// Snapshot the session as it stands at turn start, so a crash mid-turn is
 /// recoverable on the next launch (`load_checkpoint` path). Best-effort and
 /// silent: a checkpoint miss must never interrupt a running turn.
+///
+/// Also called on every mid-turn `SessionUpdated`, so the recovery point is
+/// the last completed transcript append (the last finished tool call), not
+/// the turn start. Known limitations: output streamed after the last append
+/// and the call still in flight are not persisted; there is no throttling —
+/// every append is a whole-session write (temp + fsync + rename), which
+/// sessions of the ~100 KB class make acceptable, revisit only if real
+/// sessions grow. The session journal (`<id>.journal.jsonl`) is a different
+/// record: it flushes at op/turn boundaries only, so for a mid-turn kill the
+/// checkpoint, not the journal, is the recovery path.
 async fn save_crash_recovery_checkpoint(state: &ReplState) {
     let Some(session) = saved_session_from_state(state) else {
         return;
@@ -2627,6 +2648,199 @@ mod tests {
                 rejournaled.load().entries,
                 vec!["typed during the crash".to_string()],
                 "harvested text is re-journaled under the live session id"
+            );
+        })
+        .await;
+    }
+
+    /// Root cause of the empty-checkpoint first turn: at `TurnStarted` the
+    /// engine has not appended the user message yet, so `api_messages` is
+    /// empty and `saved_session_from_state` returns `None` — the turn-start
+    /// snapshot writes no file, and only the mid-turn `SessionUpdated` saves
+    /// (below) cover a first-turn kill. Pins that contract: an empty
+    /// transcript must not produce a checkpoint file.
+    #[tokio::test]
+    async fn turn_start_checkpoint_stays_absent_while_api_messages_are_empty() {
+        let _lock = codesmith_agent_runtime::test_support::lock_test_env();
+        let tmp = tempfile::TempDir::new().unwrap();
+        let home = tmp.path().join("home");
+        std::fs::create_dir_all(&home).unwrap();
+        with_home_async(&home, async {
+            let manager =
+                codesmith_session::store::FileSessionStore::default_location().expect("manager");
+            let state = test_repl_state();
+            assert!(state.api_messages.is_empty());
+            save_crash_recovery_checkpoint(&state).await;
+            let path = manager
+                .sessions_dir()
+                .join("checkpoints")
+                .join("latest.json");
+            assert!(
+                !path.exists(),
+                "an empty transcript has nothing to checkpoint"
+            );
+        })
+        .await;
+    }
+
+    /// The kill mid-turn: pump a real first turn up to a finished tool call
+    /// (`call_1` answered, `call_2` still in flight) and close the event
+    /// channel instead of sending `TurnComplete`. The checkpoint must hold
+    /// everything through the last completed tool call, and the existing
+    /// load path (`load_checkpoint` → `repair_interrupted_tool_calls`) must
+    /// close the dangling `call_2` with a `TOOL_OUTCOME_UNKNOWN` terminator.
+    /// Without the mid-turn `SessionUpdated` save this fails: the only save
+    /// fired at `TurnStarted`, while `api_messages` was still empty.
+    #[tokio::test]
+    async fn mid_turn_session_update_advances_the_checkpoint_to_the_last_finished_tool_call() {
+        let _lock = codesmith_agent_runtime::test_support::lock_test_env();
+        let tmp = tempfile::TempDir::new().unwrap();
+        let home = tmp.path().join("home");
+        std::fs::create_dir_all(&home).unwrap();
+        with_home_async(&home, async {
+            let mock = crate::core::engine::mock_engine_handle();
+            let mut state = test_repl_state();
+            state.engine = Some(mock.handle.clone());
+
+            let messages = Arc::new(vec![
+                crate::models::Message {
+                    role: "user".to_string(),
+                    content: vec![crate::models::ContentBlock::Text {
+                        text: "run the tools".to_string(),
+                        cache_control: None,
+                    }],
+                },
+                crate::models::Message {
+                    role: "assistant".to_string(),
+                    content: vec![crate::models::ContentBlock::ToolUse {
+                        id: "call_1".to_string(),
+                        name: "read_file".to_string(),
+                        input: serde_json::json!({ "path": "a.rs" }),
+                        caller: None,
+                    }],
+                },
+                crate::models::Message {
+                    role: "user".to_string(),
+                    content: vec![crate::models::ContentBlock::ToolResult {
+                        tool_use_id: "call_1".to_string(),
+                        content: "result one".to_string(),
+                        is_error: Some(false),
+                        content_blocks: None,
+                    }],
+                },
+                crate::models::Message {
+                    role: "assistant".to_string(),
+                    content: vec![crate::models::ContentBlock::ToolUse {
+                        id: "call_2".to_string(),
+                        name: "exec_shell".to_string(),
+                        input: serde_json::json!({ "command": "sleep 9999" }),
+                        caller: None,
+                    }],
+                },
+            ]);
+
+            mock.tx_event
+                .send(Event::TurnStarted {
+                    turn_id: "turn-1".to_string(),
+                    synthesized: false,
+                })
+                .await
+                .expect("event channel");
+            mock.tx_event
+                .send(Event::SessionUpdated {
+                    session_id: "sess-mid-turn".to_string(),
+                    messages,
+                    system_prompt: None,
+                    model: "test-model".to_string(),
+                    workspace: std::env::temp_dir(),
+                })
+                .await
+                .expect("event channel");
+            // The kill: no `TurnComplete`, the channel just goes away.
+            drop(mock.tx_event);
+            let exit = pump_turn(&mut state).await.expect("pump");
+            assert_eq!(exit, PumpExit::EngineGone);
+
+            let manager =
+                codesmith_session::store::FileSessionStore::default_location().expect("manager");
+            let path = manager.sessions_dir().join("checkpoints").join("latest.json");
+            assert!(path.exists(), "the mid-turn append must leave a checkpoint");
+            let raw = std::fs::read_to_string(&path).unwrap();
+            assert!(
+                raw.contains("result one"),
+                "the completed tool call's result must be in the checkpoint"
+            );
+            assert!(
+                raw.contains("call_2"),
+                "the in-flight call's tool_use stays in the record for repair"
+            );
+            let loaded = manager
+                .load_checkpoint()
+                .expect("read")
+                .expect("checkpoint present");
+            let repaired = loaded.messages.iter().any(|message| {
+                message.content.iter().any(|block| matches!(
+                    block,
+                    crate::models::ContentBlock::ToolResult { tool_use_id, content, .. }
+                        if tool_use_id == "call_2" && content.contains("TOOL_OUTCOME_UNKNOWN")
+                ))
+            });
+            assert!(
+                repaired,
+                "load_checkpoint must close the dangling call_2 with a TOOL_OUTCOME_UNKNOWN terminator"
+            );
+            // The checkpoint adopted the engine's session id, so the journal
+            // written under that id stays paired with the recovered record.
+            assert_eq!(loaded.metadata.id, "sess-mid-turn");
+        })
+        .await;
+    }
+
+    /// The gate: a `SessionUpdated` outside a turn (a post-turn op such as
+    /// `/undo`) must not resurrect `latest.json` — the boundary persist
+    /// cleared it, and a resurrected checkpoint would make launch recovery
+    /// read a finished session as an interrupted turn.
+    #[tokio::test]
+    async fn session_update_outside_a_turn_does_not_resurrect_the_checkpoint() {
+        let _lock = codesmith_agent_runtime::test_support::lock_test_env();
+        let tmp = tempfile::TempDir::new().unwrap();
+        let home = tmp.path().join("home");
+        std::fs::create_dir_all(&home).unwrap();
+        with_home_async(&home, async {
+            let mock = crate::core::engine::mock_engine_handle();
+            let mut state = test_repl_state();
+            state.engine = Some(mock.handle.clone());
+            assert!(state.turn_started_at.is_none());
+
+            mock.tx_event
+                .send(Event::SessionUpdated {
+                    session_id: "sess-idle".to_string(),
+                    messages: Arc::new(vec![crate::models::Message {
+                        role: "user".to_string(),
+                        content: vec![crate::models::ContentBlock::Text {
+                            text: "outside any turn".to_string(),
+                            cache_control: None,
+                        }],
+                    }]),
+                    system_prompt: None,
+                    model: "test-model".to_string(),
+                    workspace: std::env::temp_dir(),
+                })
+                .await
+                .expect("event channel");
+            drop(mock.tx_event);
+            let exit = pump_turn(&mut state).await.expect("pump");
+            assert_eq!(exit, PumpExit::EngineGone);
+
+            let manager =
+                codesmith_session::store::FileSessionStore::default_location().expect("manager");
+            let path = manager
+                .sessions_dir()
+                .join("checkpoints")
+                .join("latest.json");
+            assert!(
+                !path.exists(),
+                "an out-of-turn transcript change must not create a checkpoint"
             );
         })
         .await;
