@@ -16,6 +16,7 @@ codesmith setup --status                          # read-only setup status
 codesmith setup --tools --plugins                 # scaffold tool/plugin dirs
 codesmith models                                  # list live API models
 codesmith sessions                                # list saved sessions
+codesmith dashboard                               # 运行中会话的实时表格（每 5s 刷新；Ctrl+C 退出）
 codesmith --skip-onboarding                        # bypass first-run onboarding questions
 codesmith --continue                               # continue the most recent session in this workspace
 codesmith resume --last                           # resume the most recent session in this workspace
@@ -312,6 +313,33 @@ ACP 提示词经引擎带完整工具目录运行——模型可自由读取项�
 [ACP_cn.md](ACP_cn.md)。
 
 更多细节见 [PRESETS.md — Branching and Rollback](PRESETS.md#branching-and-rollback)。
+
+## 仪表盘：运行中的会话
+
+`codesmith dashboard` 以表格实时展示本机此刻正在运行的会话——交互式 REPL、
+`exec` 和 `serve --acp`——每 5 秒原地重绘一次，直到按 Ctrl+C：
+
+```text
+Running sessions: 2 · refresh 5s · Ctrl+C to quit
+SESSION          DIRECTORY         TASK              ELAPSED  CTX              MODEL
+-- ◉ aaaaaaaa    ..Rust/CodeSmith  fix dashboard...  1m22s    45% (90k/200k)   glm-5.4[1m]
+ \-- ◉ 9f8e7d6c  ..Rust/CodeSmith  explore rende...  40s      -                deepseek-v4
+-- ● bbbbbbbb    ..TypeScript/app  review PR #12     -        61% (122k/200k)  deepseek-v4-pro
+```
+
+每个会话一行：短 id（与 `codesmith sessions` 的输出一致，也是
+`codesmith resume <SESSION_ID>` 接受的 id）、所在目录（超过 16 个字符时把前面变成
+`..`）、首条提示词作为任务概览、当前轮次已运行时长（空闲显示 `-`；`◉` 工作中，
+`●` 空闲）、上下文占用和模型。正在运行的子会话紧跟其后，以 ` \-- ` 开头。新开的
+REPL 在首条提示词持久化之前还没有会话 id，这一格先显示 `-`。
+
+会话出现在表里，是因为驱动它的进程在维护一份心跳：
+`~/.codesmith/sessions/live/<id>.json`，每次变化都会重写，且至少每 5 秒一次，
+正常退出时删除。超过 15 秒没人重写的记录（崩溃、`kill -9`）视为已结束。
+stdout 被重定向时，命令打印一份快照后退出，不再重绘。
+
+不覆盖：`serve --http` 线程和 `app-server` 线程；孙会话与其父级平铺（子会话记录
+里没有深度）；子会话的上下文占用；终端比表格窄时行会折行。
 
 ## Docker
 

@@ -21,6 +21,7 @@ mod config;
 mod coordinator;
 mod core;
 mod cycle_manager;
+mod dashboard;
 mod desktop;
 mod doctor_llm;
 mod eval;
@@ -2347,6 +2348,7 @@ mod tests {
             "doctor",
             "models",
             "sessions",
+            "dashboard",
             "resume",
             "setup",
             "login",

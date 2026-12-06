@@ -105,6 +105,10 @@ pub async fn run_repl(
     // Named preset layer (mirrors the retired run_tui startup dial).
     state.apply_preset_at_startup(config.preset.as_deref().unwrap_or("middle"));
 
+    // This session's row in `codesmith dashboard`: the turn pump and every
+    // prompt refresh keep it current from here on.
+    state.live = crate::dashboard::registry::LiveSession::start(render::live_snapshot(&state));
+
     // Durable task manager + automation scheduler (same wiring run_tui
     // performed; nothing here is UI-specific).
     let task_manager = crate::task_manager::TaskManager::start(
@@ -459,6 +463,9 @@ pub async fn run_repl(
             print_task_list(&state).await;
         }
         refresh_statusline(&mut state).await;
+        // At the prompt the state can move without a turn (`/model`,
+        // `/resume`): republish what changed since the last pump event.
+        render::publish_live(&state);
         // `/config editor_mode` changes the keymap rustyline was built with
         // and the editor has no runtime setter, so the prompt is rebuilt
         // here. History is re-read from its file, which every submitted line
@@ -738,6 +745,11 @@ pub async fn run_repl(
     // handle.
     if let Some(engine) = state.engine.as_ref() {
         let _ = engine.send(Op::Shutdown).await;
+    }
+    // Take the dashboard row down now rather than letting its heartbeat
+    // expire: the runtime goes away with the process.
+    if let Some(live) = state.live.take() {
+        live.close().await;
     }
     // The automation scheduler only exits on its token — cancel it (and
     // give it a moment to leave) so it cannot keep waking every 15s and

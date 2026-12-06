@@ -212,6 +212,10 @@ The command prints the completion script to stdout; redirect it to a path your s
         #[arg(short, long)]
         search: Option<String>,
     },
+    /// Show running sessions in a live table: session, directory, task,
+    /// elapsed, context, model, with sub-agents nested (refreshes every 5s;
+    /// Ctrl+C to quit)
+    Dashboard,
     /// Create default AGENTS.md in current directory
     Init,
     /// Start the desktop dev stack from this checkout: vite on :1420
@@ -1125,6 +1129,7 @@ pub(crate) async fn real_main() -> Result<()> {
                 Ok(())
             }
             Commands::Sessions { limit, search } => list_sessions(limit, search),
+            Commands::Dashboard => crate::dashboard::run().await,
             Commands::Init => init_project(),
             Commands::Login { api_key } => {
                 let mut store = codesmith_config::ConfigStore::load(cli.config.clone())?;
@@ -6389,6 +6394,50 @@ pub(crate) fn emit_exec_stream_event(event: &ExecStreamEvent) -> Result<()> {
     Ok(())
 }
 
+/// The transcript as an `exec` run last saw it: what [`exec_snapshot`] reads.
+struct ExecTranscript<'a> {
+    session_id: Option<&'a str>,
+    messages: &'a [Message],
+    system_prompt: Option<&'a SystemPrompt>,
+    model: &'a str,
+    workspace: &'a Path,
+}
+
+/// An `exec` run as `codesmith dashboard` shows it.
+fn exec_snapshot<'a>(
+    transcript: ExecTranscript<'a>,
+    config: &Config,
+    started_at: chrono::DateTime<chrono::Utc>,
+    agents: &'a [crate::tools::subagent::SubAgentResult],
+) -> crate::dashboard::registry::LiveSnapshot<'a> {
+    crate::dashboard::registry::LiveSnapshot {
+        session_id: transcript.session_id,
+        workspace: transcript.workspace,
+        messages: transcript.messages,
+        system_prompt: transcript.system_prompt,
+        model: transcript.model.to_string(),
+        turn_started_at: Some(started_at),
+        context_window: config.effective_context_window(transcript.model),
+        last_prompt_tokens: None,
+        agents,
+    }
+}
+
+/// Mirror an `exec` run into its dashboard row, sub-agents included.
+async fn publish_exec_live(
+    live: &Option<crate::dashboard::registry::LiveSession>,
+    engine: &crate::core::engine::EngineHandle,
+    config: &Config,
+    started_at: chrono::DateTime<chrono::Utc>,
+    transcript: ExecTranscript<'_>,
+) {
+    let Some(live) = live else {
+        return;
+    };
+    let agents = engine.subagent_api.list().await;
+    live.publish(exec_snapshot(transcript, config, started_at, &agents));
+}
+
 pub(crate) fn persist_exec_session(
     messages: &[Message],
     model: &str,
@@ -6589,6 +6638,22 @@ pub(crate) async fn run_exec_agent(
     let mut latest_model = effective_model;
     let mut latest_workspace = workspace.clone();
 
+    // This run's row in `codesmith dashboard`: one turn for the whole run,
+    // so the row is working from the first event until the process exits.
+    let exec_started_at = chrono::Utc::now();
+    let live = crate::dashboard::registry::LiveSession::start(exec_snapshot(
+        ExecTranscript {
+            session_id: latest_session_id.as_deref(),
+            messages: &latest_messages,
+            system_prompt: latest_system_prompt.as_ref(),
+            model: &latest_model,
+            workspace: &latest_workspace,
+        },
+        config,
+        exec_started_at,
+        &[],
+    ));
+
     let mut stdout = io::stdout();
     let mut ends_with_newline = false;
     loop {
@@ -6600,6 +6665,28 @@ pub(crate) async fn run_exec_agent(
         let Some(event) = event else {
             break;
         };
+        // A sub-agent starting or finishing moves the dashboard row's nested
+        // children. Done here because the arms below split those events by
+        // output format.
+        if matches!(
+            event,
+            Event::AgentSpawned { .. } | Event::AgentComplete { .. }
+        ) {
+            publish_exec_live(
+                &live,
+                &engine_handle,
+                config,
+                exec_started_at,
+                ExecTranscript {
+                    session_id: latest_session_id.as_deref(),
+                    messages: &latest_messages,
+                    system_prompt: latest_system_prompt.as_ref(),
+                    model: &latest_model,
+                    workspace: &latest_workspace,
+                },
+            )
+            .await;
+        }
 
         match event {
             Event::MessageDelta { content, .. } => {
@@ -6855,9 +6942,29 @@ pub(crate) async fn run_exec_agent(
                 latest_system_prompt = system_prompt;
                 latest_model = model;
                 latest_workspace = workspace;
+                publish_exec_live(
+                    &live,
+                    &engine_handle,
+                    config,
+                    exec_started_at,
+                    ExecTranscript {
+                        session_id: latest_session_id.as_deref(),
+                        messages: &latest_messages,
+                        system_prompt: latest_system_prompt.as_ref(),
+                        model: &latest_model,
+                        workspace: &latest_workspace,
+                    },
+                )
+                .await;
             }
             _ => {}
         }
+    }
+
+    // Take the dashboard row down before the process goes, rather than
+    // letting its heartbeat expire.
+    if let Some(live) = live {
+        live.close().await;
     }
 
     if json_output {

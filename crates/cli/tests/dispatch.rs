@@ -128,3 +128,47 @@ fn docker_subcommand_prints_the_container_quick_start() {
         String::from_utf8_lossy(&out.stderr)
     );
 }
+
+#[test]
+fn dashboard_prints_live_sessions_when_piped_and_skips_stale_ones() {
+    let home = scratch_home();
+    let live = home.path().join("sessions").join("live");
+    std::fs::create_dir_all(&live).expect("create the live directory");
+    let now = chrono::Utc::now();
+    let write = |name: &str, title: &str, updated_ago: i64| {
+        let record = serde_json::json!({
+            "session_id": name,
+            "workspace": "/opt/project",
+            "title": title,
+            "model": "model-a",
+            "started_at": (now - chrono::Duration::seconds(600)).to_rfc3339(),
+            "turn_started_at": null,
+            "context": null,
+            "children": [],
+            "updated_at": (now - chrono::Duration::seconds(updated_ago)).to_rfc3339(),
+        });
+        std::fs::write(live.join(format!("{name}.json")), record.to_string())
+            .expect("write the live record");
+    };
+    write("aaaaaaaa-0000-0000-0000-000000000001", "fresh session", 0);
+    write("bbbbbbbb-0000-0000-0000-000000000002", "stale session", 60);
+
+    // Piped stdout: one snapshot, then the command exits on its own — the
+    // timeout catches a regression that made it loop without a terminal.
+    let mut cmd = codesmith(home.path());
+    cmd.arg("dashboard");
+    let (status, stdout, stderr) = run_with_timeout(cmd, Duration::from_secs(20));
+    assert_eq!(status.code(), Some(0), "stderr:\n{stderr}");
+    assert!(
+        stdout.contains("aaaaaaaa") && stdout.contains("fresh session"),
+        "the live session is a row:\n{stdout}"
+    );
+    assert!(
+        !stdout.contains("bbbbbbbb") && !stdout.contains("stale session"),
+        "a record nobody refreshed is not a row:\n{stdout}"
+    );
+    assert!(
+        !stdout.contains('\x1b'),
+        "redirected output carries no escape sequences:\n{stdout:?}"
+    );
+}

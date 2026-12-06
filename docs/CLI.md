@@ -17,6 +17,7 @@ codesmith setup --status                          # read-only setup status
 codesmith setup --tools --plugins                 # scaffold tool/plugin dirs
 codesmith models                                  # list live API models
 codesmith sessions                                # list saved sessions
+codesmith dashboard                               # live table of running sessions (5s refresh; Ctrl+C to quit)
 codesmith --skip-onboarding                        # bypass first-run onboarding questions
 codesmith --continue                               # continue the most recent session in this workspace
 codesmith resume --last                           # resume the most recent session in this workspace
@@ -388,6 +389,37 @@ elevation, and `request_user_input` are asked over the protocol too. See
 [ACP.md](ACP.md) for the full surface, permissions, and limitations.
 
 More detail: [PRESETS.md — Branching and Rollback](PRESETS.md#branching-and-rollback).
+
+## Dashboard: running sessions
+
+`codesmith dashboard` is a live table of the sessions this machine is running
+right now — the interactive REPL, `exec`, and `serve --acp` — redrawn in place
+every 5 seconds until Ctrl+C:
+
+```text
+Running sessions: 2 · refresh 5s · Ctrl+C to quit
+SESSION          DIRECTORY         TASK              ELAPSED  CTX              MODEL
+-- ◉ aaaaaaaa    ..Rust/CodeSmith  fix dashboard...  1m22s    45% (90k/200k)   glm-5.4[1m]
+ \-- ◉ 9f8e7d6c  ..Rust/CodeSmith  explore rende...  40s      -                deepseek-v4
+-- ● bbbbbbbb    ..TypeScript/app  review PR #12     -        61% (122k/200k)  deepseek-v4-pro
+```
+
+Each session is one row: the short id `codesmith sessions` prints (what
+`codesmith resume <SESSION_ID>` takes), its directory (over 16 characters the
+front becomes `..`), the first prompt as the task, how long the current turn
+has run (`-` while idle; `◉` working, `●` idle), context occupancy, and the
+model. Its running sub-agents follow as ` \-- ` rows. A fresh REPL has no
+session id until its first prompt is persisted, so the id shows `-` until then.
+
+A session is on the table because the process driving it keeps a heartbeat:
+`~/.codesmith/sessions/live/<id>.json`, rewritten on every change and at least
+every 5 seconds, removed on a clean exit. A record nobody has rewritten for 15
+seconds (a crash, `kill -9`) is treated as gone. With stdout redirected the
+command prints one snapshot and exits instead of redrawing.
+
+Not covered: `serve --http` threads and `app-server` threads; a grandchild
+lists beside its parent (the sub-agent record keeps no depth); a sub-agent's
+context occupancy; a terminal narrower than the table wraps the rows.
 
 ## Docker
 

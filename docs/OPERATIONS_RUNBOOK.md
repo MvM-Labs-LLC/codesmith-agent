@@ -12,6 +12,7 @@ This runbook covers practical debugging and incident response for the local CLI 
    - `tail -n 100 ~/.codesmith/logs/codesmith.log`
    - Verbose console lines are a separate channel: `CODESMITH_LOG_LEVEL=debug cargo run -p codesmith-cli` (or pass `--verbose`; `info`/`trace` also enable them)
 3. Capture current state:
+   - `codesmith dashboard` — every running session's state, turn elapsed, and context occupancy in one table (Ctrl+C to leave)
    - `ls ~/.codesmith/sessions`
    - `ls ~/.codesmith/sessions/checkpoints`
    - `ls ~/.codesmith/tasks`

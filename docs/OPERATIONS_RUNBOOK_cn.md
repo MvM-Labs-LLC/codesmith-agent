@@ -12,6 +12,7 @@
    - `tail -n 100 ~/.codesmith/logs/codesmith.log`
    - 详细控制台输出是独立的通道：`CODESMITH_LOG_LEVEL=debug cargo run -p codesmith-cli`（或传 `--verbose`；`info`/`trace` 同样生效）
 3. 捕获当前状态：
+   - `codesmith dashboard` —— 一张表看清每个运行中会话的状态、轮次已运行时长和上下文占用（Ctrl+C 退出）
    - `ls ~/.codesmith/sessions`
    - `ls ~/.codesmith/sessions/checkpoints`
    - `ls ~/.codesmith/tasks`

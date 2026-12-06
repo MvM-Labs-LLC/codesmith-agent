@@ -233,6 +233,10 @@ pub struct ReplState {
     pub plan_implementation_pending: bool,
     pub telemetry_sink: Option<std::sync::Arc<dyn TelemetrySink>>,
     pub current_session_id: Option<String>,
+    /// This session's row in `codesmith dashboard`: the heartbeat handle
+    /// `render::publish_live` keeps current. `None` until `run_repl` starts
+    /// it, and throughout the tests.
+    pub live: Option<crate::dashboard::registry::LiveSession>,
     pub approval_grants: ApprovalGrants,
     /// **Grouping** keys approved for this session (`shell:<prefix>`,
     /// `patch:<hash>`, `net:<host>`, `tool:<name>`), inserted by `[a]` — so
@@ -474,6 +478,7 @@ impl ReplState {
             plan_implementation_pending: false,
             telemetry_sink: None,
             current_session_id: None,
+            live: None,
             approval_grants: approvals_toml_path()
                 .map(|path| ApprovalGrants::load(&path))
                 .unwrap_or_default(),

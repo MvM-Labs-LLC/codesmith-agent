@@ -41,6 +41,7 @@ use std::collections::{HashMap, HashSet};
 use std::io::{IsTerminal, Write};
 use std::time::{Duration, Instant};
 
+use chrono::Utc;
 use colored::Colorize;
 use unicode_width::UnicodeWidthChar;
 
@@ -49,6 +50,7 @@ use super::state::ReplState;
 use crate::app_state::AppMode;
 use crate::core::engine::SteerInput;
 use crate::core::events::{Event, TurnOutcomeStatus};
+use crate::dashboard::registry::LiveSnapshot;
 use crate::hooks::HookEvent;
 use codesmith_agent_runtime::error_taxonomy::ErrorEnvelope;
 use codesmith_agent_runtime::mode::ApprovalMode;
@@ -297,12 +299,16 @@ impl TurnView {
     }
 }
 
-/// Terminal width in columns; 80 when it cannot be read (non-TTY).
-fn terminal_columns() -> usize {
-    crossterm::terminal::size()
-        .map(|(columns, _)| usize::from(columns))
-        .unwrap_or(80)
-        .max(1)
+/// Terminal width in columns; 80 when it cannot be read (non-TTY, or a pty
+/// that reports no window size at all).
+pub(crate) fn terminal_columns() -> usize {
+    match crossterm::terminal::size() {
+        // A zero-column pty never had its size set. Counting wraps against
+        // one column makes every frame hundreds of rows tall, and the erase
+        // pass then walks the cursor up that far.
+        Ok((columns @ 1.., _)) => usize::from(columns),
+        _ => 80,
+    }
 }
 
 /// Display cells `text` occupies, with ANSI escape sequences (the status
@@ -333,7 +339,7 @@ fn visual_width(text: &str) -> usize {
 
 /// Rows `text` occupies when written from column 0 at `columns` wide:
 /// explicit newlines start a row, and each line wraps by display width.
-fn wrapped_rows(text: &str, columns: usize) -> usize {
+pub(crate) fn wrapped_rows(text: &str, columns: usize) -> usize {
     text.split('\n')
         .map(|line| visual_width(line).div_ceil(columns).max(1))
         .sum()
@@ -383,7 +389,10 @@ fn live_layout(frame: &str, composer: &str, cursor: usize, columns: usize) -> Li
 /// The escape sequence that erases a region of `rows` whose caret sits on
 /// `caret_row`: straighten onto the bottom row first (an edit can park the
 /// caret on an earlier composer row), then erase row by row upward.
-fn clear_sequence(rows: usize, caret_row: Option<usize>) -> String {
+///
+/// `codesmith dashboard` reuses it for its own in-place region (the caret
+/// is always on the region's bottom row there, so it passes `None`).
+pub(crate) fn clear_sequence(rows: usize, caret_row: Option<usize>) -> String {
     if rows == 0 {
         return String::new();
     }
@@ -895,6 +904,7 @@ pub async fn pump_turn(state: &mut ReplState) -> anyhow::Result<PumpExit> {
                 state.is_loading = true;
                 state.turn_started_at = Some(Instant::now());
                 state.tool_log_turn += 1;
+                publish_live(state);
                 save_crash_recovery_checkpoint(state).await;
             }
             Event::MessageStarted { .. } => {
@@ -1190,6 +1200,8 @@ pub async fn pump_turn(state: &mut ReplState) -> anyhow::Result<PumpExit> {
                 if state.turn_started_at.is_some() {
                     save_crash_recovery_checkpoint(state).await;
                 }
+                // Each append moves the context estimate the dashboard shows.
+                publish_live(state);
             }
             Event::Error { envelope, .. } => {
                 view.clear_live();
@@ -1247,6 +1259,9 @@ pub async fn pump_turn(state: &mut ReplState) -> anyhow::Result<PumpExit> {
                 state.is_loading = false;
                 state.turn_started_at = None;
                 persist_session_turn_boundary(state).await;
+                // After the boundary persist, so the row carries the session
+                // id it just adopted.
+                publish_live(state);
                 emit_turn_end_hooks(
                     state,
                     status,
@@ -1512,6 +1527,35 @@ fn is_backgroundable_tool(name: &str) -> bool {
 /// — only the request path changed.
 async fn refresh_subagent_cache(state: &mut ReplState, engine: &crate::core::engine::EngineHandle) {
     state.subagent_cache = engine.subagent_api.list().await;
+    publish_live(state);
+}
+
+/// Fold the REPL's live facts into this session's `codesmith dashboard` row.
+/// Nothing to do without a heartbeat handle (the tests).
+pub(super) fn publish_live(state: &ReplState) {
+    let Some(live) = state.live.as_ref() else {
+        return;
+    };
+    live.publish(live_snapshot(state));
+}
+
+/// The REPL as the dashboard shows it.
+pub(super) fn live_snapshot(state: &ReplState) -> LiveSnapshot<'_> {
+    LiveSnapshot {
+        session_id: state.current_session_id.as_deref(),
+        workspace: &state.workspace,
+        messages: &state.api_messages,
+        system_prompt: state.system_prompt.as_ref(),
+        model: state.model_display_label(),
+        // `turn_started_at` is an `Instant`; the record needs wall-clock time
+        // because the dashboard reads it from another process.
+        turn_started_at: state
+            .turn_started_at
+            .map(|started| Utc::now() - started.elapsed()),
+        context_window: state.context_window(),
+        last_prompt_tokens: state.session.last_prompt_tokens,
+        agents: &state.subagent_cache,
+    }
 }
 
 /// Redraw the live region after a composer edit, using the status line the
@@ -2792,6 +2836,88 @@ mod tests {
             // The checkpoint adopted the engine's session id, so the journal
             // written under that id stays paired with the recovered record.
             assert_eq!(loaded.metadata.id, "sess-mid-turn");
+        })
+        .await;
+    }
+
+    /// The pump is what keeps a session's `codesmith dashboard` row current:
+    /// the turn's start and the transcript append reach the record right
+    /// away, through the writer task, without waiting for the heartbeat.
+    #[tokio::test]
+    async fn pump_turn_publishes_the_turn_into_the_dashboard_record() {
+        let _lock = codesmith_agent_runtime::test_support::lock_test_env();
+        let tmp = tempfile::TempDir::new().unwrap();
+        let home = tmp.path().join("home");
+        std::fs::create_dir_all(&home).unwrap();
+        with_home_async(&home, async {
+            let sessions = tmp.path().join("sessions");
+            let mut state = test_repl_state();
+            state.live = Some(crate::dashboard::registry::LiveSession::start_in(
+                sessions.clone(),
+                live_snapshot(&state),
+            ));
+            let mock = crate::core::engine::mock_engine_handle();
+            state.engine = Some(mock.handle.clone());
+
+            mock.tx_event
+                .send(Event::TurnStarted {
+                    turn_id: "turn-1".to_string(),
+                    synthesized: false,
+                })
+                .await
+                .expect("event channel");
+            mock.tx_event
+                .send(Event::SessionUpdated {
+                    session_id: "sess-dash".to_string(),
+                    messages: Arc::new(vec![crate::models::Message {
+                        role: "user".to_string(),
+                        content: vec![crate::models::ContentBlock::Text {
+                            text: "fix the dashboard".to_string(),
+                            cache_control: None,
+                        }],
+                    }]),
+                    system_prompt: None,
+                    model: "test-model".to_string(),
+                    workspace: std::env::temp_dir(),
+                })
+                .await
+                .expect("event channel");
+            drop(mock.tx_event);
+            assert_eq!(
+                pump_turn(&mut state).await.expect("pump"),
+                PumpExit::EngineGone
+            );
+
+            // The writer task does the file work: give it a deadline. The
+            // row is read back the way the dashboard reads it.
+            let deadline = Instant::now() + Duration::from_secs(5);
+            let record = loop {
+                let mut records =
+                    crate::dashboard::registry::list_live(&sessions, Utc::now()).await;
+                if records.len() == 1
+                    && records[0].turn_started_at.is_some()
+                    && records[0].title.as_deref() == Some("fix the dashboard")
+                {
+                    break records.swap_remove(0);
+                }
+                assert!(
+                    Instant::now() < deadline,
+                    "the turn never reached the record"
+                );
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            };
+            assert_eq!(
+                record.session_id.as_deref(),
+                Some("sess-dash"),
+                "the engine's id is the row's id"
+            );
+            state.live.take().expect("the handle").close().await;
+            assert!(
+                crate::dashboard::registry::list_live(&sessions, Utc::now())
+                    .await
+                    .is_empty(),
+                "close takes the row down"
+            );
         })
         .await;
     }

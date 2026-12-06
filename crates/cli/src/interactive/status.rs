@@ -120,7 +120,9 @@ pub fn format_token_count_compact(tokens: i64) -> String {
 /// Compact elapsed time for the live line: `45s`, `1m22s`, `1h22m`, `1d01h`.
 /// The top unit switches at 60s / 60min / 24h; the remainder is the next
 /// unit down, truncated. `/status` and session ages print their own shapes.
-fn format_elapsed_compact(secs: u64) -> String {
+///
+/// `codesmith dashboard` shows a session's turn elapsed in the same shape.
+pub(crate) fn format_elapsed_compact(secs: u64) -> String {
     const HOUR: u64 = 60 * 60;
     const DAY: u64 = 24 * HOUR;
     if secs < 60 {

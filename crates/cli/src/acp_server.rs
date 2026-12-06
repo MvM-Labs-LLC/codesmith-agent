@@ -289,6 +289,20 @@ struct AcpSession {
     prompt_generation: u64,
     /// Approval grouping keys the client allowed "for this session".
     approved_keys: HashSet<String>,
+    /// The session's row in `codesmith dashboard`, with what its pump needs
+    /// between events. `None` until the first prompt builds the engine.
+    live: Option<AcpLive>,
+}
+
+/// An ACP session's `codesmith dashboard` row: the heartbeat handle plus the
+/// facts no pump event carries.
+struct AcpLive {
+    session: crate::dashboard::registry::LiveSession,
+    /// Wall-clock start of the turn in flight; `None` while idle.
+    turn_started_at: Option<chrono::DateTime<chrono::Utc>>,
+    /// The context window of the session's current model, resolved where the
+    /// config is in reach (`ensure_engine`, `session/set_model`).
+    context_window: Option<u32>,
 }
 
 /// Lock the session map, tolerating a poisoned lock: the map is only ever
@@ -698,6 +712,7 @@ impl AcpServer {
                     cancel_requested: false,
                     prompt_generation: 0,
                     approved_keys: HashSet::new(),
+                    live: None,
                 },
             );
         }
@@ -867,6 +882,7 @@ impl AcpServer {
                 cancel_requested: false,
                 prompt_generation: 0,
                 approved_keys: HashSet::new(),
+                live: None,
             },
         );
         Ok(json!({
@@ -893,9 +909,15 @@ impl AcpServer {
                 return Err(AcpError::invalid_params("unknown sessionId"));
             };
             session.model.clone_from(&model);
+            // The window follows the model: the dashboard's context
+            // percentage is taken against it.
+            if let Some(live) = session.live.as_mut() {
+                live.context_window = self.config.effective_context_window(&model);
+            }
             session.engine.clone()
         };
         if let Some(engine) = engine {
+            publish_acp_live(&engine, &self.shared, &session_id).await;
             engine
                 .send(Op::SetModel {
                     model: model.clone(),
@@ -1066,6 +1088,7 @@ impl AcpServer {
                     cancel_requested: false,
                     prompt_generation: 0,
                     approved_keys: HashSet::new(),
+                    live: None,
                 },
             );
         }
@@ -1488,6 +1511,25 @@ where
     if let Some(engine) = existing {
         return Ok(engine);
     }
+    // The session is about to run: give it its `codesmith dashboard` row. A
+    // session replaced while its engine was built drops it again below.
+    let live =
+        crate::dashboard::registry::LiveSession::start(crate::dashboard::registry::LiveSnapshot {
+            session_id: Some(session_id),
+            workspace: &workspace,
+            messages: &history,
+            system_prompt: system_prompt.as_ref(),
+            model: model.to_string(),
+            turn_started_at: None,
+            context_window: config.effective_context_window(model),
+            last_prompt_tokens: None,
+            agents: &[],
+        })
+        .map(|session| AcpLive {
+            session,
+            turn_started_at: None,
+            context_window: config.effective_context_window(model),
+        });
     let mut engine_config = headless_engine_config(
         config,
         settings,
@@ -1545,6 +1587,7 @@ where
         Some(session) if session.generation == generation => {
             session.engine = Some(engine.clone());
             session.pump_task = Some(pump.abort_handle());
+            session.live = live;
         }
         // Closed or REPLACED while the engine was being built (e.g. a
         // concurrent `session/resume` for the same id removed and re-inserted
@@ -1587,6 +1630,31 @@ where
         }
     }
     ok
+}
+
+/// Mirror an ACP session into its `codesmith dashboard` row: the transcript,
+/// the context estimate, and the sub-agents running right now.
+async fn publish_acp_live(engine: &EngineHandle, shared: &AcpShared, session_id: &str) {
+    let agents = engine.subagent_api.list().await;
+    let sessions = lock_sessions(&shared.sessions);
+    let Some(session) = sessions.get(session_id) else {
+        return;
+    };
+    let Some(live) = session.live.as_ref() else {
+        return;
+    };
+    live.session
+        .publish(crate::dashboard::registry::LiveSnapshot {
+            session_id: Some(session_id),
+            workspace: &session.workspace,
+            messages: &session.history,
+            system_prompt: session.system_prompt.as_ref(),
+            model: session.model.clone(),
+            turn_started_at: live.turn_started_at,
+            context_window: live.context_window,
+            last_prompt_tokens: None,
+            agents: &agents,
+        });
 }
 
 /// Stream engine events to the client as `session/update` notifications
@@ -1864,22 +1932,33 @@ async fn pump_events<W>(
                 system_prompt,
                 ..
             } => {
-                let mut sessions = lock_sessions(&shared.sessions);
-                if let Some(session) = sessions.get_mut(&session_id) {
-                    session.history = messages;
-                    session.system_prompt = system_prompt;
-                }
-            }
-            Event::TurnStarted { synthesized, .. } => {
-                let mut sessions = lock_sessions(&shared.sessions);
-                if let Some(session) = sessions.get_mut(&session_id) {
-                    session.prompt_turn_live = !synthesized && session.pending_prompt.is_some();
-                    if !synthesized {
-                        // The turn started: a latch set from here on belongs
-                        // to a later prompt, not to this one.
-                        session.cancel_requested = false;
+                {
+                    let mut sessions = lock_sessions(&shared.sessions);
+                    if let Some(session) = sessions.get_mut(&session_id) {
+                        session.history = messages;
+                        session.system_prompt = system_prompt;
                     }
                 }
+                // Each append moves the context estimate the dashboard shows.
+                publish_acp_live(&engine, &shared, &session_id).await;
+            }
+            Event::TurnStarted { synthesized, .. } => {
+                {
+                    let mut sessions = lock_sessions(&shared.sessions);
+                    if let Some(session) = sessions.get_mut(&session_id) {
+                        session.prompt_turn_live = !synthesized && session.pending_prompt.is_some();
+                        if !synthesized {
+                            // The turn started: a latch set from here on belongs
+                            // to a later prompt, not to this one.
+                            session.cancel_requested = false;
+                        }
+                        // A synthesized turn (idle wake, goal round) is work too.
+                        if let Some(live) = session.live.as_mut() {
+                            live.turn_started_at = Some(chrono::Utc::now());
+                        }
+                    }
+                }
+                publish_acp_live(&engine, &shared, &session_id).await;
             }
             Event::TurnComplete {
                 status,
@@ -1892,18 +1971,24 @@ async fn pump_events<W>(
                     error,
                     tokens: u64::from(usage.input_tokens) + u64::from(usage.output_tokens),
                 };
-                let mut sessions = lock_sessions(&shared.sessions);
-                if let Some(session) = sessions.get_mut(&session_id) {
-                    // Only the prompt's own turn resolves it (see
-                    // `AcpSession::prompt_turn_live`); any other turn's
-                    // completion leaves the slot for the next one.
-                    if session.prompt_turn_live
-                        && let Some(pending) = session.pending_prompt.take()
-                    {
-                        let _ = pending.send(outcome);
+                {
+                    let mut sessions = lock_sessions(&shared.sessions);
+                    if let Some(session) = sessions.get_mut(&session_id) {
+                        // Only the prompt's own turn resolves it (see
+                        // `AcpSession::prompt_turn_live`); any other turn's
+                        // completion leaves the slot for the next one.
+                        if session.prompt_turn_live
+                            && let Some(pending) = session.pending_prompt.take()
+                        {
+                            let _ = pending.send(outcome);
+                        }
+                        session.prompt_turn_live = false;
+                        if let Some(live) = session.live.as_mut() {
+                            live.turn_started_at = None;
+                        }
                     }
-                    session.prompt_turn_live = false;
                 }
+                publish_acp_live(&engine, &shared, &session_id).await;
             }
             Event::CompactionCompleted {
                 auto: false,
@@ -1987,6 +2072,10 @@ async fn pump_events<W>(
                     });
                 }
             }
+            // A sub-agent started or finished: the row's nested children move.
+            Event::AgentSpawned { .. } | Event::AgentComplete { .. } => {
+                publish_acp_live(&engine, &shared, &session_id).await;
+            }
             _ => {}
         }
     }
@@ -2034,7 +2123,9 @@ fn stop_reason(status: &TurnOutcomeStatus) -> &'static str {
     }
 }
 
-/// Abort the pump and shut the engine down.
+/// Abort the pump and shut the engine down. The session's `codesmith
+/// dashboard` row goes with it: dropping the heartbeat handle cancels its
+/// writer, which removes the record.
 fn release(session: AcpSession) {
     if let Some(pump) = session.pump_task {
         pump.abort();
@@ -2817,6 +2908,7 @@ mod tests {
                 cancel_requested: false,
                 prompt_generation: 0,
                 approved_keys: HashSet::new(),
+                live: None,
             },
         );
     }
@@ -5052,6 +5144,7 @@ mod tests {
             cancel_requested: false,
             prompt_generation: 0,
             approved_keys: HashSet::new(),
+            live: None,
         }
     }
 

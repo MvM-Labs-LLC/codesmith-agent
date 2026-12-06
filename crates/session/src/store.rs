@@ -1251,6 +1251,24 @@ pub fn create_saved_session_with_mode(
     )
 }
 
+/// Title for a transcript: the first user message's prompt, or `New Session`
+/// when no user text is there to name it.
+pub fn derive_title(messages: &[Message]) -> String {
+    messages
+        .iter()
+        .find(|m| m.role == "user")
+        .and_then(|m| {
+            m.content.iter().find_map(|block| match block {
+                ContentBlock::Text { text, .. } => {
+                    let prompt = extract_user_prompt(text);
+                    (!prompt.is_empty()).then(|| truncate_title(prompt, 50))
+                }
+                _ => None,
+            })
+        })
+        .unwrap_or_else(|| "New Session".to_string())
+}
+
 /// Create a new `SavedSession` using a caller-owned session id.
 pub fn create_saved_session_with_id_and_mode(
     id: String,
@@ -1262,25 +1280,7 @@ pub fn create_saved_session_with_id_and_mode(
     mode: Option<&str>,
 ) -> SavedSession {
     let now = Utc::now();
-
-    // Generate title from first user message
-    let title = messages
-        .iter()
-        .find(|m| m.role == "user")
-        .and_then(|m| {
-            m.content.iter().find_map(|block| match block {
-                ContentBlock::Text { text, .. } => {
-                    let prompt = extract_user_prompt(text);
-                    if prompt.is_empty() {
-                        None
-                    } else {
-                        Some(truncate_title(prompt, 50))
-                    }
-                }
-                _ => None,
-            })
-        })
-        .unwrap_or_else(|| "New Session".to_string());
+    let title = derive_title(messages);
 
     SavedSession {
         schema_version: CURRENT_SESSION_SCHEMA_VERSION,
