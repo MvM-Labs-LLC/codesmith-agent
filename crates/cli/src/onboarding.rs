@@ -31,7 +31,7 @@ use codesmith_config::{
 use codesmith_secrets::Secrets;
 
 use crate::main_root::Cli;
-use crate::{PROVIDER_LIST, provider_env_value, provider_slot, write_provider_api_key_to_keyring};
+use crate::{provider_env_value, provider_slot, write_provider_api_key_to_keyring};
 
 /// Language options for the first question. Carried over from the retired
 /// TUI wizard's `LANGUAGE_OPTIONS`: `auto` defers to `LC_ALL` / `LANG` and is
@@ -170,7 +170,7 @@ fn pick_language() -> Result<&'static str> {
 
 fn pick_provider() -> Result<ProviderKind> {
     println!("Provider:");
-    for (idx, provider) in PROVIDER_LIST.iter().enumerate() {
+    for (idx, provider) in ProviderKind::ALL.iter().enumerate() {
         let suffix = if provider_is_self_hosted(*provider) {
             "  (no API key needed)"
         } else {
@@ -187,11 +187,11 @@ fn pick_provider() -> Result<ProviderKind> {
         if let Some(provider) = parsed
             .ok()
             .and_then(|idx| idx.checked_sub(1))
-            .and_then(|idx| PROVIDER_LIST.get(idx))
+            .and_then(|idx| ProviderKind::ALL.get(idx))
         {
             return Ok(*provider);
         }
-        println!("Enter a number between 1 and {}.", PROVIDER_LIST.len());
+        println!("Enter a number between 1 and {}.", ProviderKind::ALL.len());
     }
 }
 

@@ -112,11 +112,14 @@ pub enum ProviderKind {
 }
 
 impl ProviderKind {
-    /// Every builtin provider, in the onboarding / `auth list` order.
+    /// Every builtin provider, in the onboarding / `auth list` order — the
+    /// one order both read. The first-run picker numbers its choices by this
+    /// index, so a reorder happens here and nowhere else.
     pub const ALL: [ProviderKind; 16] = [
         ProviderKind::Deepseek,
-        ProviderKind::NvidiaNim,
         ProviderKind::Openai,
+        ProviderKind::Anthropic,
+        ProviderKind::NvidiaNim,
         ProviderKind::Atlascloud,
         ProviderKind::WanjieArk,
         ProviderKind::Volcengine,
@@ -129,7 +132,6 @@ impl ProviderKind {
         ProviderKind::Sglang,
         ProviderKind::Vllm,
         ProviderKind::Ollama,
-        ProviderKind::Anthropic,
     ];
 
     /// Human-friendly label for configuration surfaces (provider pickers,
@@ -5954,8 +5956,9 @@ backend = "openai-compat"
     fn provider_kind_display_name_covers_every_builtin() {
         let expected: [(ProviderKind, &str); 16] = [
             (ProviderKind::Deepseek, "DeepSeek"),
-            (ProviderKind::NvidiaNim, "NVIDIA NIM"),
             (ProviderKind::Openai, "OpenAI-compatible"),
+            (ProviderKind::Anthropic, "Anthropic"),
+            (ProviderKind::NvidiaNim, "NVIDIA NIM"),
             (ProviderKind::Atlascloud, "AtlasCloud"),
             (ProviderKind::WanjieArk, "Wanjie Ark"),
             (ProviderKind::Volcengine, "Volcengine Ark"),
@@ -5968,7 +5971,6 @@ backend = "openai-compat"
             (ProviderKind::Sglang, "SGLang"),
             (ProviderKind::Vllm, "vLLM"),
             (ProviderKind::Ollama, "Ollama"),
-            (ProviderKind::Anthropic, "Anthropic"),
         ];
         for (provider, name) in expected {
             assert_eq!(provider.display_name(), name);

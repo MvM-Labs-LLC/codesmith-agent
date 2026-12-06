@@ -483,7 +483,7 @@ pub(crate) fn run_logout_command(store: &mut ConfigStore) -> Result<()> {
 fn run_logout_command_with_secrets(store: &mut ConfigStore, secrets: &Secrets) -> Result<()> {
     store.config.api_key = None;
     let mut keyring_failure = None;
-    for provider in PROVIDER_LIST {
+    for provider in ProviderKind::ALL {
         clear_provider_api_key_from_config(store, provider);
         // The keyring entry must go for every provider whose config slot is
         // cleared: `auth set --provider openrouter` wrote its key to the
@@ -549,26 +549,6 @@ fn provider_slot(provider: ProviderKind) -> &'static str {
     }
 }
 
-/// Provider order used by the `auth list` and `auth status` outputs.
-const PROVIDER_LIST: [ProviderKind; 16] = [
-    ProviderKind::Deepseek,
-    ProviderKind::NvidiaNim,
-    ProviderKind::Openai,
-    ProviderKind::Atlascloud,
-    ProviderKind::WanjieArk,
-    ProviderKind::Volcengine,
-    ProviderKind::Openrouter,
-    ProviderKind::XiaomiMimo,
-    ProviderKind::Novita,
-    ProviderKind::Fireworks,
-    ProviderKind::Siliconflow,
-    ProviderKind::Moonshot,
-    ProviderKind::Sglang,
-    ProviderKind::Vllm,
-    ProviderKind::Ollama,
-    ProviderKind::Anthropic,
-];
-
 #[cfg(test)]
 fn no_keyring_secrets() -> Secrets {
     Secrets::new(std::sync::Arc::new(
@@ -628,7 +608,7 @@ fn run_auth_migrate(store: &mut ConfigStore, secrets: &Secrets, dry_run: bool) -
     let mut warnings: Vec<String> = Vec::new();
     let mut kept: Vec<&'static str> = Vec::new();
 
-    for provider in PROVIDER_LIST {
+    for provider in ProviderKind::ALL {
         let slot = provider_slot(provider);
         let from_provider_block = store
             .config
@@ -1034,7 +1014,7 @@ fn run_auth_command_with_secrets(
         AuthCommand::List => {
             println!("provider     config store env  active");
             let active_provider = store.config.provider;
-            for provider in PROVIDER_LIST {
+            for provider in ProviderKind::ALL {
                 let slot = provider_slot(provider);
                 let file = provider_config_set(store, provider);
                 let keyring = (provider == active_provider && !file)
@@ -2672,7 +2652,7 @@ mod tests {
     #[test]
     fn the_env_table_agrees_with_the_runtime_resolver() {
         let _guard = codesmith_agent_runtime::test_support::lock_test_env();
-        for provider in PROVIDER_LIST {
+        for provider in ProviderKind::ALL {
             let vars = provider_env_vars(provider);
             let _removed: Vec<_> = vars
                 .iter()
