@@ -117,6 +117,23 @@ pub fn format_token_count_compact(tokens: i64) -> String {
     }
 }
 
+/// Compact elapsed time for the live line: `45s`, `1m22s`, `1h22m`, `1d01h`.
+/// The top unit switches at 60s / 60min / 24h; the remainder is the next
+/// unit down, truncated. `/status` and session ages print their own shapes.
+fn format_elapsed_compact(secs: u64) -> String {
+    const HOUR: u64 = 60 * 60;
+    const DAY: u64 = 24 * HOUR;
+    if secs < 60 {
+        format!("{secs}s")
+    } else if secs < HOUR {
+        format!("{}m{:02}s", secs / 60, secs % 60)
+    } else if secs < DAY {
+        format!("{}h{:02}m", secs / HOUR, (secs % HOUR) / 60)
+    } else {
+        format!("{}d{:02}h", secs / DAY, (secs % DAY) / HOUR)
+    }
+}
+
 /// Which color class the context percent falls into.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ContextLevel {
@@ -319,7 +336,7 @@ pub fn live_line(state: &ReplState, current_tool: Option<&str>) -> String {
     if let Some(tool) = current_tool {
         parts.push(tool.to_string());
     }
-    parts.push(format!("{elapsed}s").dimmed().to_string());
+    parts.push(format_elapsed_compact(elapsed).dimmed().to_string());
     let icons = &state.settings.status_icons;
     parts.push(mode_segment(state.mode, &icons.mode));
     parts.push(agents_segment(state.running_agent_count(), &icons.agents));
@@ -407,6 +424,19 @@ mod tests {
         assert_eq!(format_token_count_compact(512), "512");
         assert_eq!(format_token_count_compact(72_000), "72k");
         assert_eq!(format_token_count_compact(1_200_000), "1.2M");
+    }
+
+    #[test]
+    fn elapsed_compact_switches_unit_at_each_threshold() {
+        assert_eq!(format_elapsed_compact(59), "59s");
+        assert_eq!(format_elapsed_compact(60), "1m00s");
+        assert_eq!(format_elapsed_compact(82), "1m22s");
+        assert_eq!(format_elapsed_compact(3_599), "59m59s");
+        assert_eq!(format_elapsed_compact(3_600), "1h00m");
+        assert_eq!(format_elapsed_compact(4_937), "1h22m");
+        assert_eq!(format_elapsed_compact(86_399), "23h59m");
+        assert_eq!(format_elapsed_compact(86_400), "1d00h");
+        assert_eq!(format_elapsed_compact(90_000), "1d01h");
     }
 
     #[test]

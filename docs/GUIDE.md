@@ -184,8 +184,9 @@ a line, the engine runs a turn, and output streams to the terminal.
   when you set one — the useful case is an alias gateway whose real backend is
   a different model — and otherwise the model id. The `🧭` denominator likewise
   honours the provider's `context_window` override before falling back to the
-  static model table. The in-turn live line carries the mode, sub-agent count,
-  and context percent too.
+  static model table. The in-turn live line carries the elapsed turn time
+  (`45s`, then `1m22s` / `1h22m` / `1d01h` past 60 seconds / 60 minutes /
+  24 hours), the mode, sub-agent count, and context percent too.
 - Prompt: where you type prompts and slash commands (`/help` lists them).
 - Transcript: the conversation, tool calls, command output summaries, and
   model responses, streamed as they happen.

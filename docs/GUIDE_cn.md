@@ -159,8 +159,9 @@ files yet. Return the likely cause, evidence, and a proposed patch plan.
   `high` / `max`，或 `auto`）和版本。设置了 `[providers.<id>] display_model`
   时模型标签打印该名称（别名网关背后其实是别的模型时正是这个用途），否则
   显示模型 id。`🧭` 的分母同样优先采用 provider 的 `context_window` 覆盖，
-  其次才回退到静态模型表。运行中的 live 行同样带有模式、子代理数量和上下文
-  百分比。
+  其次才回退到静态模型表。运行中的 live 行同样带有本轮已运行时长（`45s`，
+  满 60 秒 / 60 分钟 / 24 小时后依次显示为 `1m22s` / `1h22m` / `1d01h`）、
+  模式、子代理数量和上下文百分比。
 - 提示符：你输入提示词和斜杠命令的地方（`/help` 列出命令）。
 - 会话记录：对话、工具调用、命令输出摘要和模型回复，随发生流式输出。
 
