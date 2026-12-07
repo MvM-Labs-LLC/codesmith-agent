@@ -1345,8 +1345,8 @@ fn engine_posture_op(state: &ReplState) -> Op {
     }
 }
 
-/// The general-agent permission preset a mode currently represents. `plan` and
-/// `coordinator` are derived values outside the selectable table.
+/// The general-agent permission preset a mode currently represents.
+/// `coordinator` is a derived value outside the selectable table.
 fn permission_preset(mode: AppMode) -> &'static str {
     match mode {
         AppMode::Plan => "read-only",
@@ -1356,28 +1356,25 @@ fn permission_preset(mode: AppMode) -> &'static str {
     }
 }
 
-/// `/permission [workspace-write|danger-full-access]` — switch the sandbox +
-/// approval bundle without touching plan state. Plan is a separate control;
-/// switching the bundle while it is active would silently leave plan, so this
-/// asks the user to `/plan off` first. Legacy `agent`/`yolo` spellings keep
+/// `/permission [read-only|workspace-write|danger-full-access]` — switch the
+/// sandbox + approval bundle. `read-only` is plan's preset, so picking it
+/// enters plan; any other preset leaves plan if it was active (`set_mode`
+/// clears the plan-return stash). Legacy `agent`/`yolo`/`plan` spellings keep
 /// working.
 fn cmd_permission(state: &mut ReplState, arg: &str) {
     let name = arg.trim();
     if name.is_empty() {
         println!(
-            "permission: {} (workspace-write | danger-full-access; /plan is separate)",
+            "permission: {} (read-only | workspace-write | danger-full-access)",
             permission_preset(state.mode)
         );
         return;
     }
-    if state.mode == AppMode::Plan {
-        println!(
-            "{} plan mode is active; run /plan off before switching permission presets",
-            "✗".red()
-        );
-        return;
-    }
     match name.to_ascii_lowercase().as_str() {
+        "read-only" | "plan" => {
+            state.set_mode(AppMode::Plan);
+            println!("permission set to read-only");
+        }
         "workspace-write" | "agent" => {
             state.set_mode(AppMode::Agent);
             println!("permission set to workspace-write");
@@ -1387,7 +1384,7 @@ fn cmd_permission(state: &mut ReplState, arg: &str) {
             println!("permission set to danger-full-access");
         }
         other => println!(
-            "{} unknown permission preset {other:?} (workspace-write | danger-full-access)",
+            "{} unknown permission preset {other:?} (read-only | workspace-write | danger-full-access)",
             "✗".red()
         ),
     }
@@ -1935,12 +1932,11 @@ mod tests {
         );
     }
 
-    /// Plan is a separate state from the permission preset: entering plan
-    /// reports the derived read-only preset, `/plan off` restores the mode it
-    /// came from, and a permission switch during plan is refused instead of
-    /// silently leaving plan.
+    /// Permission presets include plan's read-only value: picking it enters
+    /// plan, another preset leaves plan explicitly, and `/plan off` still
+    /// restores the mode plan was entered from.
     #[tokio::test]
-    async fn permission_presets_stay_separate_from_plan() {
+    async fn permission_presets_include_plan_read_only() {
         let config = crate::config::Config::default();
         let mut state = ReplState::new(test_options(), &config);
 
@@ -1950,9 +1946,6 @@ mod tests {
         assert_eq!(permission_preset(state.mode), "read-only");
         assert_eq!(state.plan_restore_mode, Some(AppMode::Yolo));
 
-        dispatch(&mut state, "/permission workspace-write").await;
-        assert_eq!(state.mode, AppMode::Plan, "plan is not a permission");
-
         dispatch(&mut state, "/plan off").await;
         assert_eq!(
             state.mode,
@@ -1960,8 +1953,16 @@ mod tests {
             "leaving plan restores the permission it came from"
         );
 
+        dispatch(&mut state, "/permission read-only").await;
+        assert_eq!(state.mode, AppMode::Plan);
+        assert_eq!(permission_preset(state.mode), "read-only");
+
         dispatch(&mut state, "/permission workspace-write").await;
-        assert_eq!(state.mode, AppMode::Agent);
+        assert_eq!(
+            state.mode,
+            AppMode::Agent,
+            "a preset pick is an explicit way out of plan"
+        );
         assert_eq!(permission_preset(state.mode), "workspace-write");
 
         dispatch(&mut state, "/permission danger-full-access").await;

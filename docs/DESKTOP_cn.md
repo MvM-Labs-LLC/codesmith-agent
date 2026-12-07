@@ -232,12 +232,12 @@ fail-loud 并附构建指引；`[desktop] enabled = false` 显式退出。被拉
   时把运行时的冲突文案作为命令错误通知呈现）与逐会话的模式开关：
   `/mode <agent|plan|yolo|coordinator>`（必须带参数，拼错时以合法取值
   响亮失败）、`/plan [off|message]` 与 `/yolo` 快捷方式，以及 `/permission
-  <workspace-write|danger-full-access>`（同样必须带参数）——各自
+  <read-only|workspace-write|danger-full-access>`（同样必须带参数）——各自
   `PATCH /v1/threads/{id}` 的 `mode` 字段，下一 turn 起生效该模式的工具
   面与审批策略。`/plan <message>` 进入计划模式，并把消息（连同输入框附件）
   作为 steer 交给运行中的 turn；会话空闲时则直接开启一个 turn——与上游
-  plan-mode 自己的 handler 一致。线程处于 `plan` 时 `/permission` 切换会被
-  拒绝并提示先用 `/plan off`，因此预设选择器不会悄悄退出计划。目录还收 `/goal
+  plan-mode 自己的 handler 一致。`read-only` 就是 plan 的预设：选它进入
+  计划，选其他预设则是显式退出计划。目录还收 `/goal
   <objective> [budget: N]` 与 `/feedback <text>`，且 `/goal`、`/plan`、
   `/permission`、`/feedback` 行携带 vendored 客户端的内建 definition id
   （`@codesmith/command-goal`、`@codesmith/plan-mode`、
@@ -344,15 +344,16 @@ fail-loud 并附构建指引；`[desktop] enabled = false` 显式退出。被拉
   chip 切换。不会自动提交实现 kickoff。已知限制：没有“请求修改”评
   审语义——审批卡仍是允许/拒绝；从未写过计划文件的 plan-mode turn 不出卡
   片。
-- 权限面（`client-ui-permission-presets`）按通用 Agent 的两档预设表把 vendored
-  预设选择器映射到线程 mode：`workspace-write`（线程 mode `agent`）与
-  `danger-full-access`（即 CodeSmith 的 `yolo`，保留选择器的显式风险确
-  认）。plan 不是预设：线程处于 `plan` 时投影为派生值 `read-only`，
-  `coordinator` 投影为 `custom`；两者都不进目录、也不可选择。
-  `/permission <workspace-write|danger-full-access>` 与 `/mode` 并列进入
-  宿主命令目录；一次选择解析成该预设对应的 mode，并落定为同一次线程
-  mode 的 `PATCH`（`permissions` 投影随后跟上），而线程处于 `plan` 时的
-  选择会被拒绝并提示 `/plan off`，而不是悄悄退出计划。同一个 PATCH 携带
+- 权限面（`client-ui-permission-presets`）按通用 Agent 的三档预设表把 vendored
+  预设选择器映射到线程 mode：`read-only`（线程 mode `plan`）、
+  `workspace-write`（`agent`）与 `danger-full-access`（即 CodeSmith 的
+  `yolo`，保留选择器的显式风险确认）；`coordinator` 投影为派生值
+  `custom`，不进目录、也不可选择。
+  `/permission <read-only|workspace-write|danger-full-access>` 与 `/mode`
+  并列进入宿主命令目录；一次选择解析成该预设对应的 mode，并落定为同一次
+  线程 mode 的 `PATCH`（`permissions` 投影随后跟上）。选择 `read-only`
+  进入计划；选择其他预设是显式离开计划的模式切换，同时丢弃 plan 的回归
+  记录。同一个 PATCH 携带
   `auto_approve`（`yolo`/`coordinator` 为开，其余为关）：运行时的 prompt
   组装要求这一配对，且从完全权限切到计划模式后退出计划仍须询问用户。旧
   版本遗留的“完全权限但未开 auto_approve”线程在首次 follow 或首次
@@ -361,8 +362,8 @@ fail-loud 并附构建指引；`[desktop] enabled = false` 显式退出。被拉
   `locale.preference` 往返，切换语言在下一次 catalog 拉取/重载时生效。
   通用设置行的 `permission.defaultPreset` 存在 `desktop/settings.json`，
   默认 `workspace-write`；`session/create` 会把它应用到新线程（旧版的
-  `agent`/`plan`/`yolo`/`coordinator` 值在读取时归一化，其他未知值回落
-  到 `workspace-write`）。
+  `agent`/`yolo`/`plan` 值归一化到各自预设，`coordinator` 与其他未知值
+  回落到 `workspace-write`）。
 - `@` 菜单（`client-ui-reference`）经 `fileReferences/list` 列出工作区文
   件与目录：空 query 列根目录，带路径的 query 列该目录，裸片段在 5 万条上
   限的工作区索引里按上游打分搜索。隐藏项与版本控制/依赖/构建目录被跳过，

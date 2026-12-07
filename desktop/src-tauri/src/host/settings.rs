@@ -691,6 +691,21 @@ mod tests {
             default_permission_preset(&home),
             permissions::DEFAULT_PRESET
         );
+        // The retired mode-shaped `plan` default returns as its preset.
+        let plan = fold(
+            &home,
+            "settings/mutate",
+            &json!({ "ns": "permission", "ops": [ { "op": "set", "path": ["defaultPreset"], "value": "plan" } ] }),
+        )
+        .expect("legacy plan mutate");
+        assert_eq!(
+            plan["value"]["defaultPreset"],
+            permissions::READ_ONLY_PRESET
+        );
+        assert_eq!(
+            default_permission_preset(&home),
+            permissions::READ_ONLY_PRESET
+        );
         fold(
             &home,
             "settings/mutate",

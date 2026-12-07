@@ -99,7 +99,7 @@ pub fn catalog() -> Value {
             "definitionId": "@codesmith/permission-presets",
             "name": "permission",
             "description": "Switch this session's permission preset (sandbox + approval)",
-            "input": { "hint": "workspace-write | danger-full-access" },
+            "input": { "hint": "read-only | workspace-write | danger-full-access" },
         },
         {
             "definitionId": "@codesmith/command-goal",
@@ -401,15 +401,9 @@ pub async fn execute(host: &super::SharedHost, args: &Value) -> Result<Outcome, 
                 settle_mode_switch(host, &session_id, mode, text).await
             }
             Admitted::Permission(mode) => {
-                // Plan is a separate state, not a permission: switching the
-                // sandbox/approval bundle would silently leave it. Make the
-                // user leave plan explicitly, matching the general-agent model where
-                // the two controls are independent.
-                if sessions::current_mode(host, &session_id).await.as_deref() == Some("plan") {
-                    return Ok(Outcome::Executed(command_error(
-                        "Plan mode is active; run /plan off before switching permission presets.",
-                    )));
-                }
+                // A pick is an explicit mode switch: `read-only` enters plan,
+                // any other preset leaves it (`set_mode` drops the plan-return
+                // stash with the write, so no stale handoff survives).
                 let preset = permissions::preset_of_mode(mode);
                 settle_mode_switch(
                     host,
@@ -680,11 +674,11 @@ mod tests {
             list[1]["input"]["hint"],
             "agent | plan | yolo | coordinator"
         );
-        // The permission row advertises the two sandbox+approval bundles; the
-        // vendored picker decorates this exact command name.
+        // The permission row advertises the three sandbox+approval bundles;
+        // the vendored picker decorates this exact command name.
         assert_eq!(
             list[3]["input"]["hint"],
-            "workspace-write | danger-full-access"
+            "read-only | workspace-write | danger-full-access"
         );
         assert_eq!(list[2]["input"]["hint"], "[off|message]");
         assert_eq!(list[2]["input"]["attachments"], true);
@@ -836,10 +830,12 @@ mod tests {
             Admission::Admitted(Admitted::PlanOff)
         ));
         for (line, mode) in [
+            ("/permission read-only", "plan"),
             ("/permission workspace-write", "agent"),
             ("/permission danger-full-access", "yolo"),
             // Legacy spellings keep working for muscle memory from the
             // mode-shaped picker.
+            ("/permission plan", "plan"),
             ("/permission agent", "agent"),
             ("/permission yolo", "yolo"),
         ] {
@@ -864,20 +860,16 @@ mod tests {
         };
         assert_eq!(
             text,
-            "Usage: /permission <workspace-write|danger-full-access>"
+            "Usage: /permission <read-only|workspace-write|danger-full-access>"
         );
-        // Plan and coordinator are not permissions.
-        for line in [
-            "/permission plan",
-            "/permission coordinator",
-            "/permission read-only",
-        ] {
+        // Coordinator is a mode, not a permission.
+        for line in ["/permission coordinator", "/permission custom"] {
             let Admission::Error(text) = admit(line, &[]) else {
                 panic!("{line} must refuse a non-permission state");
             };
             assert_eq!(
                 text,
-                "Usage: /permission <workspace-write|danger-full-access>"
+                "Usage: /permission <read-only|workspace-write|danger-full-access>"
             );
         }
         // `/plan <message>` is upstream's steer-into-plan gesture; it admits
