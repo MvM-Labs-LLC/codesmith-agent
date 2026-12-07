@@ -4,10 +4,10 @@
   "version": "0.1.0",
   "type": "module",
   "scripts": {
-    "vendor": "python3 ../scripts/vendor_client.py && pnpm stage",
+    "vendor": "python3 ../scripts/vendor_client.py && pnpm run stage",
     "stage": "node ../scripts/gen_boot_graph.mjs",
-    "dev": "pnpm stage && vite",
-    "build": "pnpm stage && vite build"
+    "dev": "pnpm run stage && vite",
+    "build": "pnpm run stage && vite build"
   },
   "devDependencies": {
     "typescript": "^5.6.0",

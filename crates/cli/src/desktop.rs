@@ -236,8 +236,8 @@ pub async fn run_dev_ui(config: &Config) -> Result<()> {
     Ok(())
 }
 
-/// Run the two halves of `desktop/ui`'s `dev` script — `pnpm stage`, then
-/// vite — (installing first when node_modules is absent) and wait until
+/// Run the two halves of `desktop/ui`'s `dev` script — `pnpm run stage`,
+/// then vite — (installing first when node_modules is absent) and wait until
 /// :1420 answers or the child dies.
 ///
 /// vite is this command's own child, not a grandchild behind `pnpm dev`: the
@@ -268,13 +268,14 @@ async fn start_vite(ui_dir: &Path) -> Result<tokio::process::Child> {
     let stage = tokio::process::Command::new("pnpm")
         .arg("--dir")
         .arg(ui_dir)
+        .arg("run")
         .arg("stage")
         .stdin(Stdio::null())
         .status()
         .await
-        .with_context(|| format!("pnpm stage in {}", ui_dir.display()))?;
+        .with_context(|| format!("pnpm run stage in {}", ui_dir.display()))?;
     if !stage.success() {
-        bail!("pnpm stage failed with {stage} — see docs/DESKTOP.md");
+        bail!("pnpm run stage failed with {stage} — see docs/DESKTOP.md");
     }
     // kill_on_drop is the secondary cleanup for unusual exit paths; the
     // normal one is the explicit start_kill after the shell exits.
