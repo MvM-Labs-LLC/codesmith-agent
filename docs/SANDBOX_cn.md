@@ -271,7 +271,7 @@ sandbox_mode = "workspace-write"  # read-only | workspace-write | danger-full-ac
 # prefer_bwrap = false
 
 # Structured runtime policy. These keys are optional and layer on top of
-# the legacy flat keys above. `enabled` 按档位定基线：自 `middle`/`experiment`
+# the legacy flat keys above. `enabled` 按档位定基线：自 `full`/`experiment`
 # 起开启，`simple` 档关闭——显式取值（本键，或 CODESMITH_SANDBOX_ENABLED）
 # 永远生效（填充式）。
 [sandbox]

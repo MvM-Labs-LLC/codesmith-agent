@@ -13,7 +13,7 @@
 //! ```
 //!
 //! - state dot: idle / working / waiting-approval / compacting
-//! - preset: the active runtime profile tier (simple | middle | experiment | ...)
+//! - preset: the active runtime profile tier (simple | full | experiment | ...)
 //! - ctx: session context-window occupancy (estimate-first, see
 //!   [`context_usage`])
 //! - mode: `AppMode`

@@ -35,7 +35,7 @@ use std::path::Path;
 
 use codesmith_config::config_edit::{doc_set, doc_unset};
 use codesmith_config::presets::{
-    MemoryLevel, PresetCatalog, PresetDefinitionToml, canonicalize_preset_name,
+    MemoryLevel, PresetCatalog, PresetDefinitionToml, canonicalize_preset_name, former_name_notice,
 };
 use codesmith_config::write_config_file_private;
 use serde::{Deserialize, Serialize};
@@ -935,7 +935,7 @@ fn snapshot_with(
         // The preset the last `/preset` persisted: the REPL folds it at
         // startup, and the page presents the same tier.
         .or_else(|| persisted.clone())
-        .unwrap_or_else(|| "middle".to_string());
+        .unwrap_or_else(|| "full".to_string());
     // What the name could not be resolved to is said here, never dropped:
     // the page highlights whatever `selected` ends up being.
     let mut warnings = Vec::new();
@@ -947,23 +947,26 @@ fn snapshot_with(
         }
         Err(err) => {
             warnings.push(format!(
-                "preset selection {selection_raw:?} was rejected ({err}); showing the default tier 'middle'"
+                "preset selection {selection_raw:?} was rejected ({err}); showing the default tier 'full'"
             ));
-            "middle".to_string()
+            "full".to_string()
         }
     };
     let loaded = match preset_catalog.get_ci(&selection).cloned() {
         Some(loaded) => loaded,
         None => {
             warnings.push(format!(
-                "preset {selection:?} is not in the catalog; showing the default tier 'middle'"
+                "preset {selection:?} is not in the catalog; showing the default tier 'full'"
             ));
             preset_catalog
-                .get_ci("middle")
+                .get_ci("full")
                 .cloned()
-                .expect("middle is compiled in")
+                .expect("full is compiled in")
         }
     };
+    // A selection naming the tier by a former name (`middle`) follows the
+    // tier: said here, never dropped.
+    warnings.extend(former_name_notice(&selection, &loaded.name));
 
     // Present the launch-equivalent view: `codesmith serve` does not fold
     // the preset layer at startup (the REPL path does), so fold the
@@ -999,11 +1002,18 @@ fn snapshot_with(
         .preset_selection()
         .map(str::to_string)
         .or_else(|| persisted.clone())
-        .unwrap_or_else(|| "middle".to_string());
+        .unwrap_or_else(|| "full".to_string());
     let startup_tier = canonicalize_preset_name(&startup_selection)
         .map(|(name, _)| name)
-        .unwrap_or_else(|_| "middle".to_string());
-    let mut restart_pending = selection != startup_tier;
+        .unwrap_or_else(|_| "full".to_string());
+    // A former tier name follows its tier (`middle` → `full`), so it is
+    // compared by what it resolves to: `middle` in the file is not pending
+    // against a process already on `full`. Anything else compares as written.
+    let resolved = |name: &str| match preset_catalog.get_ci(name) {
+        Some(loaded) if loaded.name != name => loaded.name.clone(),
+        _ => name.to_string(),
+    };
+    let mut restart_pending = resolved(&selection) != resolved(&startup_tier);
     for entry in catalog() {
         // File value stays unmasked for comparisons (source, deviation,
         // restart); display masking happens per-path in `file_tree` and via
@@ -1036,6 +1046,13 @@ fn snapshot_with(
         {
             deviated.push(entry.path.to_string());
         }
+        // The `preset` key compares by what each name resolves to: `middle`
+        // in the file is the running `full` — nothing to pick up on restart.
+        let same_preset = entry.path == "preset"
+            && match (file_value.as_ref(), value.as_str()) {
+                (Some(Json::String(file)), Some(running)) => resolved(file) == resolved(running),
+                _ => false,
+            };
         // Secrets compare as "always pending" against their masked value —
         // skip them; a secret change needs a restart either way and the
         // notice is already up after any edit batch. Whole-table rows are
@@ -1043,6 +1060,7 @@ fn snapshot_with(
         // pending change.
         if file_raw_present
             && file_value.as_ref() != Some(&value)
+            && !same_preset
             && !matches!(entry.kind, KeyKind::Secret | KeyKind::Table)
         {
             restart_pending = true;
@@ -1213,7 +1231,7 @@ pub fn apply(
                 let canonical = canonicalize_preset_name(name)
                     .map_err(|err| ApplyError::new("bad_preset", format!("{err}")))?
                     .0;
-                if preset_catalog.get_ci(&canonical).is_none() {
+                let Some(loaded) = preset_catalog.get_ci(&canonical).cloned() else {
                     return Err(ApplyError::new(
                         "bad_preset",
                         format!(
@@ -1221,8 +1239,10 @@ pub fn apply(
                             preset_catalog.names()
                         ),
                     ));
-                }
-                doc_set(&mut doc, "preset", toml::Value::String(canonical))
+                };
+                // The resolved name is what gets written: a former tier
+                // name (`middle`) follows its tier.
+                doc_set(&mut doc, "preset", toml::Value::String(loaded.name.clone()))
                     .map_err(|err| ApplyError::new("bad_value", err))?;
                 // The deprecated alias would keep outranking nothing but
                 // dirties the file; consume it like the startup fold does.
@@ -1320,13 +1340,13 @@ mod tests {
     }
 
     fn folded_startup() -> Config {
-        let middle = builtin_catalog()
-            .get_ci("middle")
+        let full = builtin_catalog()
+            .get_ci("full")
             .cloned()
-            .expect("middle builtin");
+            .expect("full builtin");
         let mut config = Config::default();
-        apply_to_config(&mut config, &middle.definition);
-        config.preset = Some(middle.name.clone());
+        apply_to_config(&mut config, &full.definition);
+        config.preset = Some(full.name.clone());
         config
     }
 
@@ -1454,8 +1474,28 @@ mod tests {
         let index = key_state(&snap, "index.enabled");
         assert_eq!(index.value, Json::Bool(true));
         assert_eq!(index.source, KeySource::Baseline);
-        assert_eq!(snap.selection.effective, "middle");
+        assert_eq!(snap.selection.effective, "full");
         assert!(!snap.restart_pending, "the startup tier is what runs");
+    }
+
+    #[test]
+    fn former_name_middle_presents_full_and_is_not_restart_pending() {
+        // A config written before the 2026-12-07 rename still names
+        // `middle`: the page presents `full` under its own name, says why,
+        // and does not flag a restart against a process already on `full`.
+        let (_dir, path) = temp_config("preset = \"middle\"\n");
+        let startup = folded_startup();
+        let snap = snapshot_with(&startup, &path, &builtin_catalog(), None).expect("snapshot");
+        assert_eq!(snap.selection.selected, "full");
+        assert_eq!(snap.selection.effective, "full");
+        assert!(!snap.restart_pending);
+        assert!(
+            snap.warnings
+                .iter()
+                .any(|warning| warning.contains("'middle'") && warning.contains("'full'")),
+            "{:?}",
+            snap.warnings
+        );
     }
 
     #[test]
@@ -1467,8 +1507,8 @@ mod tests {
         let (_dir, path) = temp_config("preset = \"all\"\n");
         let snap =
             snapshot_with(&Config::default(), &path, &builtin_catalog(), None).expect("snapshot");
-        assert!(snap.restart_pending, "all selected while running middle");
-        std::fs::write(&path, "preset = \"middle\"\n").expect("rewrite fixture");
+        assert!(snap.restart_pending, "all selected while running full");
+        std::fs::write(&path, "preset = \"full\"\n").expect("rewrite fixture");
         let snap =
             snapshot_with(&Config::default(), &path, &builtin_catalog(), None).expect("snapshot");
         assert!(!snap.restart_pending, "the startup tier re-selected");
@@ -1481,7 +1521,7 @@ mod tests {
         let startup = folded_startup();
         let snap = snapshot_with(&startup, &path, &builtin_catalog(), None).expect("snapshot");
 
-        // File-present governed key that disagrees with middle's baseline:
+        // File-present governed key that disagrees with full's baseline:
         // explicit-file, resettable, and reports diy.
         let strict = key_state(&snap, "strict_tool_mode");
         assert_eq!(strict.source, KeySource::ExplicitFile);
@@ -1513,18 +1553,18 @@ mod tests {
         // provide (env / CLI flag shaped): explicit-other, not resettable,
         // and the effective tier reports diy via preset_deviated.
         let (_dir, path) = temp_config("");
-        let middle = builtin_catalog()
-            .get_ci("middle")
+        let full = builtin_catalog()
+            .get_ci("full")
             .cloned()
-            .expect("middle builtin");
+            .expect("full builtin");
         let mut startup = Config {
             max_subagents: Some(42),
             ..Config::default()
         };
         // `fold()` (apply_config_preset) is what ORs preset_deviated; emulate
         // it here since the test folds the definition directly.
-        startup.preset_deviated |= apply_to_config(&mut startup, &middle.definition);
-        startup.preset = Some(middle.name.clone());
+        startup.preset_deviated |= apply_to_config(&mut startup, &full.definition);
+        startup.preset = Some(full.name.clone());
         let snap = snapshot_with(&startup, &path, &builtin_catalog(), None).expect("snapshot");
         let dial = key_state(&snap, "max_subagents");
         assert_eq!(dial.source, KeySource::ExplicitOther);
@@ -1622,16 +1662,24 @@ mod tests {
     }
 
     /// A `preset` the catalog cannot resolve is said, not silently shown as
-    /// `middle`; a deprecated alias keeps its warning.
+    /// `full`; a deprecated alias keeps its warning.
     #[test]
     fn unresolved_preset_selection_is_warned_about() {
         let (_dir, path) = temp_config("preset = \"nope\"\n");
         let snap =
             snapshot_with(&Config::default(), &path, &builtin_catalog(), None).expect("snapshot");
-        assert_eq!(snap.selection.selected, "middle");
+        assert_eq!(snap.selection.selected, "full");
         assert!(
             snap.warnings.iter().any(|warning| warning.contains("nope")),
             "{:?}",
+            snap.warnings
+        );
+        assert!(
+            !snap
+                .warnings
+                .iter()
+                .any(|warning| warning.contains("former name")),
+            "an unknown selection is not a former name: {:?}",
             snap.warnings
         );
 
@@ -1881,6 +1929,34 @@ mod tests {
         assert!(text.contains("preset = \"all\""));
         assert!(!text.contains("mode ="));
         assert_eq!(snap.selection.selected, "all");
+    }
+
+    #[test]
+    fn apply_select_preset_writes_a_former_name_under_its_tier() {
+        // `selectPreset: "middle"` names the tier by its former name: the
+        // key gets the tier's own name, so the next launch has nothing to
+        // resolve. The home is pinned because `apply` loads the user layer.
+        let _lock = codesmith_agent_runtime::test_support::lock_test_env();
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let _home = codesmith_agent_runtime::test_support::EnvVarGuard::set(
+            "CODESMITH_HOME",
+            tmp.path().join("home"),
+        );
+        let (_dir, path) = temp_config("");
+        let startup = folded_startup();
+        let snap = apply(
+            &[PresetOp::SelectPreset {
+                name: "middle".to_string(),
+            }],
+            &startup,
+            Path::new("/nonexistent-workspace"),
+            &path,
+        )
+        .expect("apply");
+        let text = std::fs::read_to_string(&path).expect("read back");
+        assert!(text.contains("preset = \"full\""), "{text}");
+        assert!(!text.contains("middle"), "{text}");
+        assert_eq!(snap.selection.selected, "full");
     }
 
     #[test]

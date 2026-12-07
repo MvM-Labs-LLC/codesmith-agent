@@ -349,7 +349,7 @@ mod tests {
     fn launch_skips_when_preset_is_not_all() {
         let config = config_with(None);
         assert_eq!(
-            resolve_desktop_launch("middle", &config, |_| true),
+            resolve_desktop_launch("full", &config, |_| true),
             DesktopLaunch::Skip("resolved preset is not 'all'")
         );
     }

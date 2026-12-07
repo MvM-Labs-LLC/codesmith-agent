@@ -854,9 +854,10 @@ pub struct Config {
     pub approval_policy: Option<String>,
     pub sandbox_mode: Option<String>,
     pub yolo: Option<bool>,
-    /// Active configuration preset tier (`simple` | `middle` | `experiment`,
-    /// plus user/project preset files; `all` is `middle`'s former name). Preset
-    /// values are *baselines* applied fill-if-unset after profile and
+    /// Active configuration preset tier (`simple` | `full` | `experiment`,
+    /// plus user/project preset files; `all` is an alias of `full`, and
+    /// `middle` — the tier's name until 2026-12-07 — still resolves to it).
+    /// Preset values are *baselines* applied fill-if-unset after profile and
     /// project merging: explicit keys elsewhere in this file always win,
     /// and any explicit value that differs from the selected tier turns
     /// the effective preset into `diy` (a derived state — see
@@ -2002,7 +2003,7 @@ impl Config {
             {
                 anyhow::bail!(
                     "Invalid {key} '{value}': 'diy' is a derived state shown when your \
-                     explicit config deviates from a tier; pick simple | middle | \
+                     explicit config deviates from a tier; pick simple | full | \
                      experiment (or a custom preset name)"
                 );
             }
@@ -3483,7 +3484,7 @@ impl Config {
 
     /// The explicitly selected preset: the `preset` key, falling back to
     /// the deprecated `mode` alias. `None` means no selection was made
-    /// (the startup layer then applies the factory default `middle`, or
+    /// (the startup layer then applies the factory default `full`, or
     /// the preset persisted in settings).
     #[must_use]
     pub fn preset_selection(&self) -> Option<&str> {
@@ -3503,7 +3504,7 @@ impl Config {
         if self.preset_deviated {
             "diy"
         } else {
-            self.preset_selection().unwrap_or("middle")
+            self.preset_selection().unwrap_or("full")
         }
     }
 
@@ -11681,7 +11682,7 @@ context_window = 200000
     fn compaction_executor_mods_and_preset_accessors() {
         let config: Config = toml::from_str(
             r#"
-            preset = "middle"
+            preset = "full"
 
             [compaction]
             strategy = " custom "
@@ -11703,7 +11704,7 @@ context_window = 200000
             ["turn_rewriter".to_string()]
         );
         assert_eq!(config.turn_executor_id(), "builtin");
-        assert_eq!(config.preset_selection(), Some("middle"));
+        assert_eq!(config.preset_selection(), Some("full"));
 
         // Defaults: builtin strategy, session-model summary, no mods.
         let default = Config::default();

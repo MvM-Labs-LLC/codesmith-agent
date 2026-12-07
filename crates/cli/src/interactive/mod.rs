@@ -103,7 +103,7 @@ pub async fn run_repl(
         .map_err(|message| anyhow::anyhow!(message))?;
 
     // Named preset layer (mirrors the retired run_tui startup dial).
-    state.apply_preset_at_startup(config.preset.as_deref().unwrap_or("middle"));
+    state.apply_preset_at_startup(config.preset.as_deref().unwrap_or("full"));
 
     // This session's row in `codesmith dashboard`: the turn pump and every
     // prompt refresh keep it current from here on.

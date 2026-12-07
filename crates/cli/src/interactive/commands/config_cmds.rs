@@ -972,7 +972,7 @@ mod tests {
         config_command(&mut state, "effort high");
         assert_eq!(state.reasoning_effort, ReasoningEffort::High);
         config_command(&mut state, "model gpt-x"); // routed to /model
-        config_command(&mut state, "preset middle"); // routed to /preset
+        config_command(&mut state, "preset full"); // routed to /preset
         config_command(&mut state, "bogus_key value"); // unknown key
         config_command(&mut state, "log_level debug"); // persistable, not live
     }

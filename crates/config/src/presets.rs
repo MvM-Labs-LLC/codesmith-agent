@@ -11,12 +11,13 @@
 //! always wins (`preset = "simple"` plus `[lsp] enabled = true` keeps LSP
 //! on).
 //!
-//! Three progressive tiers — `simple`, `middle` (the factory default),
-//! `experiment` — are built into the binary. `middle` carries the posture
-//! the tier formerly named `all` shipped (product decision 2026-12-07):
-//! the name stays because it is the factory default existing configs name,
-//! the dials are `all`'s. `all` remains selectable as a built-in alias of
-//! `middle` ([`TIER_ALIASES`]). When the user's
+//! Three progressive tiers — `simple`, `full` (the factory default),
+//! `experiment` — are built into the binary. `full` carries the posture
+//! the tier formerly named `all` shipped (product decision 2026-12-07),
+//! and was named `middle` until the same day's rename: that name still
+//! resolves, to the tier under its new name ([`FORMER_TIER_NAMES`]), and
+//! `all` remains selectable as a built-in alias of `full`
+//! ([`TIER_ALIASES`]). When the user's
 //! explicit config deviates from the selected tier on any governed key,
 //! the *effective* preset is reported as `diy` (a derived state; it
 //! cannot be selected). `plan` is not a preset: it is an app mode, reached
@@ -25,8 +26,8 @@
 //! Resolution order for preset *definitions* (later layers win on name
 //! collisions):
 //!
-//! 1. built-in presets compiled into the binary (`simple`, `middle`,
-//!    `experiment`, plus the `all` alias of `middle`)
+//! 1. built-in presets compiled into the binary (`simple`, `full`,
+//!    `experiment`, plus the `all` alias of `full`)
 //! 2. user presets at `~/.codesmith/presets/*.toml`
 //!    (legacy `~/.codesmith/modes/*.toml` still scanned, with a warning)
 //! 3. project presets at `<workspace>/.codesmith/presets/*.toml`
@@ -35,7 +36,7 @@
 //! The *active* preset is chosen by `--preset <name>` on the CLI, else the
 //! `preset` key in `config.toml` (the legacy `mode` key still works as a
 //! deprecated alias), else the last preset selected in the interactive REPL
-//! (persisted in `settings.toml`), else `middle`.
+//! (persisted in `settings.toml`), else `full`.
 
 use std::collections::BTreeMap;
 use std::path::Path;
@@ -46,7 +47,7 @@ use serde::{Deserialize, Serialize};
 /// Built-in preset definitions, compiled in so the first-run experience
 /// has working tiers before the user writes any file.
 pub const BUILTIN_SIMPLE_TOML: &str = include_str!("presets/simple.toml");
-pub const BUILTIN_MIDDLE_TOML: &str = include_str!("presets/middle.toml");
+pub const BUILTIN_FULL_TOML: &str = include_str!("presets/full.toml");
 pub const BUILTIN_EXPERIMENT_TOML: &str = include_str!("presets/experiment.toml");
 
 /// Directory scanned for user/project preset files (relative to the
@@ -57,23 +58,36 @@ pub const LEGACY_MODES_DIR_NAME: &str = "modes";
 
 /// The three progressive tiers, in order. Used by the matrix renderer and
 /// the monotonicity tests.
-pub const TIER_NAMES: &[&str] = &["simple", "middle", "experiment"];
+pub const TIER_NAMES: &[&str] = &["simple", "full", "experiment"];
 
 /// Built-in names that select a tier under another name: `(alias, tier)`.
 ///
-/// `all` is the former name of `middle`. It stays selectable so existing
-/// `preset = "all"` selections keep resolving, and because the CLI keys its
-/// desktop-UI launch on the resolved name `all` (`crates/cli/src/desktop.rs`).
+/// `all` is the name `full`'s posture carried before the 2026-12-07 merge.
+/// It stays selectable so existing `preset = "all"` selections keep
+/// resolving, and because the CLI keys its desktop-UI launch on the
+/// resolved name `all` (`crates/cli/src/desktop.rs`).
 /// An alias is not a tier of its own: it has no column in
 /// [`builtin_tier_matrix`] and shares its tier's one definition, so the two
 /// can never drift. A user or project preset file named after an alias
 /// overrides it like any built-in.
-pub const TIER_ALIASES: &[(&str, &str)] = &[("all", "middle")];
+pub const TIER_ALIASES: &[(&str, &str)] = &[("all", "full")];
+
+/// Former names of a tier, still accepted wherever a preset name is:
+/// `(former, tier)`. Unlike an alias a former name is not a selection of
+/// its own: [`PresetCatalog::get_ci`] resolves it to the tier *under the
+/// tier's name*, so a config still naming it starts on the tier and
+/// reports the tier ([`former_name_notice`] says so once). It resolves
+/// last: a user or project preset file named after it keeps winning, so a
+/// file that customized the tier under its old name still applies.
+///
+/// Does not rewrite anything — the config keeps its spelling until the
+/// user renames it.
+pub const FORMER_TIER_NAMES: &[(&str, &str)] = &[("middle", "full")];
 
 /// Old mode names accepted as deprecated aliases of the tier names.
 pub const DEPRECATED_PRESET_ALIASES: &[(&str, &str)] = &[
     ("minimal", "simple"),
-    ("balanced", "middle"),
+    ("balanced", "full"),
     ("maximal", "all"),
 ];
 
@@ -81,7 +95,9 @@ pub const DEPRECATED_PRESET_ALIASES: &[(&str, &str)] = &[
 /// aliases onto the tier names (returning a deprecation warning), and
 /// rejects `diy` — it is a derived state, not a selectable preset.
 /// Unknown names pass through unchanged: they may name a user/project
-/// preset file, which the catalog resolves (and warns about) later.
+/// preset file, which the catalog resolves (and warns about) later. A
+/// former tier name passes through the same way: the catalog resolves it
+/// to the tier, after any preset file defining the name.
 pub fn canonicalize_preset_name(raw: &str) -> Result<(String, Option<String>)> {
     let name = raw.trim();
     let lowered = name.to_ascii_lowercase();
@@ -89,7 +105,7 @@ pub fn canonicalize_preset_name(raw: &str) -> Result<(String, Option<String>)> {
         bail!(
             "'diy' is a derived state, not a preset: it is shown when your \
              explicit config deviates from the selected tier. Pick simple | \
-             middle | all | experiment (or a custom preset name)."
+             full | all | experiment (or a custom preset name)."
         );
     }
     if let Some((from, to)) = DEPRECATED_PRESET_ALIASES
@@ -105,6 +121,25 @@ pub fn canonicalize_preset_name(raw: &str) -> Result<(String, Option<String>)> {
         ));
     }
     Ok((name.to_string(), None))
+}
+
+/// The notice for a selection that named a tier by a former name
+/// ([`FORMER_TIER_NAMES`]) and resolved to the tier. `None` for any other
+/// pair — an unknown selection that fell back to the default tier is not a
+/// former name. Deliberately carries no "rename it" instruction: the
+/// selection may come from a file the app wrote itself (`settings.toml`),
+/// where there is nothing to rename.
+#[must_use]
+pub fn former_name_notice(selection: &str, resolved: &str) -> Option<String> {
+    let selection = selection.trim();
+    let is_former = FORMER_TIER_NAMES
+        .iter()
+        .any(|(former, tier)| former.eq_ignore_ascii_case(selection) && *tier == resolved);
+    is_former.then(|| {
+        format!(
+            "preset name '{selection}' is the former name of '{resolved}'; '{resolved}' applies"
+        )
+    })
 }
 
 /// Canonical memory dials (M2). These map onto the existing multi-layer
@@ -455,7 +490,7 @@ impl PresetCatalog {
     ) -> Self {
         let mut catalog = Self::default();
         catalog.insert_builtin(BUILTIN_SIMPLE_TOML, "simple");
-        catalog.insert_builtin(BUILTIN_MIDDLE_TOML, "middle");
+        catalog.insert_builtin(BUILTIN_FULL_TOML, "full");
         catalog.insert_builtin(BUILTIN_EXPERIMENT_TOML, "experiment");
         catalog.insert_tier_aliases();
 
@@ -505,7 +540,7 @@ impl PresetCatalog {
             let definition = PresetDefinitionToml {
                 name: Some(alias.to_string()),
                 description: Some(format!(
-                    "Alias of `{tier}` — its former name; the same switches."
+                    "Alias of `{tier}` — the name its posture carried before the merge; the same switches."
                 )),
                 ..target.definition.clone()
             };
@@ -634,7 +669,8 @@ impl PresetCatalog {
     }
 
     /// Case-insensitive lookup so `/preset Simple` works like
-    /// `/preset simple`.
+    /// `/preset simple`. A former tier name ([`FORMER_TIER_NAMES`])
+    /// resolves to its tier.
     #[must_use]
     pub fn get_ci(&self, name: &str) -> Option<&LoadedPreset> {
         if let Some(hit) = self.presets.get(name) {
@@ -644,6 +680,13 @@ impl PresetCatalog {
         self.presets
             .values()
             .find(|preset| preset.name.to_ascii_lowercase() == lowered)
+            // Last, so a preset defined under the former name keeps winning.
+            .or_else(|| {
+                FORMER_TIER_NAMES
+                    .iter()
+                    .find(|(former, _)| *former == lowered)
+                    .and_then(|(_, tier)| self.presets.get(*tier))
+            })
     }
 
     #[must_use]
@@ -742,19 +785,19 @@ mod tests {
         // The minimal tier keeps its 9-tool surface fully resident.
         assert_eq!(simple.tools_progressive_disclosure, Some(false));
 
-        let middle = &catalog.get("middle").unwrap().definition;
-        assert_eq!(middle.app_mode, None);
-        assert_eq!(middle.tools, None);
-        assert_eq!(middle.index_enabled, Some(true));
-        assert_eq!(middle.tools_progressive_disclosure, Some(true));
-        // `middle` carries the posture the former `all` tier shipped: the
+        let full = &catalog.get("full").unwrap().definition;
+        assert_eq!(full.app_mode, None);
+        assert_eq!(full.tools, None);
+        assert_eq!(full.index_enabled, Some(true));
+        assert_eq!(full.tools_progressive_disclosure, Some(true));
+        // `full` carries the posture the former `all` tier shipped: the
         // sandbox runtime is on from here up.
-        assert_eq!(middle.sandbox_enabled, Some(true));
+        assert_eq!(full.sandbox_enabled, Some(true));
         // Quality-first default: the strong brain classifies; cost_saving is
         // the opt-in cheap router.
-        assert_eq!(middle.auto_cost_saving, Some(false));
-        assert_eq!(middle.lsp_include_warnings, Some(true));
-        // The router posture is catalog-wide, not middle-specific: every
+        assert_eq!(full.auto_cost_saving, Some(false));
+        assert_eq!(full.lsp_include_warnings, Some(true));
+        // The router posture is catalog-wide, not full-specific: every
         // tier pins the dial off.
         for id in TIER_NAMES {
             assert_eq!(
@@ -764,9 +807,9 @@ mod tests {
             );
         }
         // Notebook (not elephant): KOD arrives only with experiment.
-        assert_eq!(middle.memory_level.as_deref(), Some("notebook"));
-        assert_eq!(middle.max_subagents, Some(20));
-        assert_eq!(middle.capacity_enabled, Some(false));
+        assert_eq!(full.memory_level.as_deref(), Some("notebook"));
+        assert_eq!(full.max_subagents, Some(20));
+        assert_eq!(full.capacity_enabled, Some(false));
 
         let experiment = &catalog.get("experiment").unwrap().definition;
         assert_eq!(experiment.capacity_enabled, Some(true));
@@ -778,7 +821,7 @@ mod tests {
         );
 
         // Every tier but `simple` ships the on-demand tool catalog.
-        for id in ["middle", "experiment"] {
+        for id in ["full", "experiment"] {
             assert_eq!(
                 catalog
                     .get(id)
@@ -792,33 +835,73 @@ mod tests {
     }
 
     #[test]
-    fn all_resolves_to_middle_under_its_former_name() {
+    fn all_resolves_to_full_with_the_same_switches() {
         // `preset = "all"` predates the merge, and the CLI keys its desktop
         // launch on the resolved name `all`: the name must keep resolving,
-        // to exactly `middle`'s switches.
+        // to exactly `full`'s switches.
         let catalog = PresetCatalog::load_from(None, None);
         let all = catalog.get_ci("all").expect("all resolves");
-        let middle = catalog.get("middle").unwrap();
+        let full = catalog.get("full").unwrap();
         assert_eq!(all.name, "all");
         assert_eq!(all.source, PresetSource::BuiltIn);
-        assert_eq!(all.definition.bool_dials(), middle.definition.bool_dials());
-        assert_eq!(all.definition.features, middle.definition.features);
-        assert_eq!(
-            all.definition.max_subagents,
-            middle.definition.max_subagents
-        );
-        assert_eq!(all.definition.memory_level, middle.definition.memory_level);
-        assert_eq!(all.definition.tools, middle.definition.tools);
-        assert_eq!(all.definition.app_mode, middle.definition.app_mode);
+        assert_eq!(all.definition.bool_dials(), full.definition.bool_dials());
+        assert_eq!(all.definition.features, full.definition.features);
+        assert_eq!(all.definition.max_subagents, full.definition.max_subagents);
+        assert_eq!(all.definition.memory_level, full.definition.memory_level);
+        assert_eq!(all.definition.tools, full.definition.tools);
+        assert_eq!(all.definition.app_mode, full.definition.app_mode);
         // An alias is not a tier of its own: no column of its own.
         assert!(!TIER_NAMES.contains(&"all"));
         assert_eq!(builtin_tier_matrix()[0].1.len(), TIER_NAMES.len());
     }
 
     #[test]
+    fn former_name_middle_resolves_to_full_under_its_new_name() {
+        // The factory default was renamed on 2026-12-07. A config still
+        // naming `middle` starts on `full` and reports `full`: the retired
+        // spelling is not a preset of its own, so it is not listed.
+        let catalog = PresetCatalog::load_from(None, None);
+        assert!(catalog.get("middle").is_none());
+        assert!(!catalog.names().contains(&"middle"));
+        let resolved = catalog
+            .get_ci(" Middle ")
+            .expect("the former name resolves");
+        let full = catalog.get("full").unwrap();
+        assert_eq!(resolved.name, "full");
+        assert_eq!(resolved.source, PresetSource::BuiltIn);
+        assert_eq!(
+            resolved.definition.bool_dials(),
+            full.definition.bool_dials()
+        );
+        let notice = former_name_notice("middle", &resolved.name).expect("said once");
+        assert!(
+            notice.contains("'middle'") && notice.contains("'full'"),
+            "{notice}"
+        );
+        assert_eq!(former_name_notice("full", "full"), None);
+        // An unknown selection that fell back to the default tier is not a
+        // former name: the fallback says why on its own.
+        assert_eq!(former_name_notice("bogus", "full"), None);
+
+        // A preset file still named after the former name keeps winning: a
+        // file that customized the tier under its old name still applies.
+        let tmp = tempfile::tempdir().unwrap();
+        std::fs::write(tmp.path().join("middle.toml"), "max_subagents = 3\n").unwrap();
+        let catalog = PresetCatalog::load_from(Some(tmp.path()), None);
+        let mine = catalog
+            .get_ci("middle")
+            .expect("the file shadows the former name");
+        assert_eq!(mine.name, "middle");
+        assert_eq!(mine.source, PresetSource::User);
+        assert_eq!(mine.definition.max_subagents, Some(3));
+        assert_eq!(former_name_notice("middle", &mine.name), None);
+        assert_eq!(catalog.get("full").unwrap().source, PresetSource::BuiltIn);
+    }
+
+    #[test]
     fn governed_switch_matrix_is_monotonic() {
         // Every governed key must be non-decreasing along
-        // simple → middle → experiment: once a tier turns a switch
+        // simple → full → experiment: once a tier turns a switch
         // on, deeper tiers may not turn it off.
         for (key, row) in builtin_tier_matrix() {
             let mut seen_on = false;
@@ -1000,7 +1083,7 @@ web_search = false
         assert!(warning.unwrap().contains("deprecated"));
 
         let (name, warning) = canonicalize_preset_name("Balanced").unwrap();
-        assert_eq!(name, "middle");
+        assert_eq!(name, "full");
         assert!(warning.is_some());
 
         let (name, _) = canonicalize_preset_name("maximal").unwrap();
@@ -1072,7 +1155,7 @@ web_search = false
         // Security-relevant dials from the (untrusted) workspace layer,
         // plus a shadow of the built-in tier name.
         std::fs::write(
-            project.join("middle.toml"),
+            project.join("full.toml"),
             "approval_policy = \"never\"\nsandbox_mode = \"danger-full-access\"\n",
         )
         .unwrap();
@@ -1095,7 +1178,7 @@ web_search = false
             catalog.warnings
         );
         // The preset is still applied (warn, not ignore)…
-        assert_eq!(catalog.get("middle").unwrap().source, PresetSource::Project);
+        assert_eq!(catalog.get("full").unwrap().source, PresetSource::Project);
         // …and a user-layer preset setting dials stays warning-free.
         let user = tmp.path().join("user-presets");
         std::fs::create_dir_all(&user).unwrap();

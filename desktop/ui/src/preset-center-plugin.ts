@@ -135,7 +135,7 @@ const EN: Record<string, string> = {
   tierSourceBuiltin: 'built-in',
   tierSourceUser: 'user',
   tierSourceProject: 'project',
-  layering: 'Baselines fill only unset keys; explicit config always wins. Tiers: simple < middle (default) < all < experiment.',
+  layering: 'Baselines fill only unset keys; explicit config always wins. Tiers: simple < full (default) < experiment.',
 }
 
 const ZH: Record<string, string> = {
@@ -175,7 +175,7 @@ const ZH: Record<string, string> = {
   tierSourceBuiltin: '内置',
   tierSourceUser: '用户',
   tierSourceProject: '项目',
-  layering: '基线只填充未设置的键；显式配置永远优先。档位：simple < middle（默认）< all < experiment。',
+  layering: '基线只填充未设置的键；显式配置永远优先。档位：simple < full（默认）< experiment。',
 }
 
 const CSS = `

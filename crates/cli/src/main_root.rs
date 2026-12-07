@@ -85,12 +85,12 @@ pub(crate) struct Cli {
     #[arg(long)]
     pub(crate) profile: Option<String>,
 
-    /// Configuration preset tier (simple | middle | experiment | <custom>;
-    /// `all` is middle's former name). Preset values are baselines: explicit
-    /// config.toml keys always win, and deviations report the effective
-    /// preset as `diy`. Presets are defined in ~/.codesmith/presets/ or
-    /// .codesmith/presets/; see /preset list. Overrides `preset` (and the
-    /// legacy `mode`) in config.toml.
+    /// Configuration preset tier (simple | full | experiment | <custom>;
+    /// `all` is an alias of full, `middle` its former name). Preset values
+    /// are baselines: explicit config.toml keys always win, and deviations
+    /// report the effective preset as `diy`. Presets are defined in
+    /// ~/.codesmith/presets/ or .codesmith/presets/; see /preset list.
+    /// Overrides `preset` (and the legacy `mode`) in config.toml.
     #[arg(long)]
     pub(crate) preset: Option<String>,
 
@@ -4004,12 +4004,12 @@ pub(crate) fn run_preset_command(config: &Config, command: PresetCli) -> Result<
                 "selected: {}",
                 config
                     .preset_selection()
-                    .unwrap_or("middle (factory default)")
+                    .unwrap_or("full (factory default)")
             );
             println!();
             println!("governed switches per tier (explicit config keys always win):");
             println!();
-            println!("{:<28} {:<8} {:<8} {:<8}", "key", "simple", "middle", "exp");
+            println!("{:<28} {:<8} {:<8} {:<8}", "key", "simple", "full", "exp");
             for (key, row) in codesmith_config::presets::builtin_tier_matrix() {
                 let cells: Vec<String> = row
                     .iter()
@@ -5854,7 +5854,7 @@ pub(crate) async fn run_interactive(
     // Configuration preset: CLI --preset (or the deprecated --mode) wins
     // over `preset = "..."` in config.toml, which wins over the preset
     // persisted by the last /preset command; with no selection anywhere
-    // the factory default (middle) applies. The tier's baselines are
+    // the factory default (full) applies. The tier's baselines are
     // folded in fill-if-unset, so explicit config keys always win and any
     // deviation reports the effective preset as `diy`.
     if cli.preset.is_some() || cli.mode.is_some() {
@@ -8150,7 +8150,7 @@ mod project_config_tests {
             // the refused fold leaves the tier's value on the one it refused).
             let mut fresh = Config::default();
             fresh.requirements_path = Some(requirements.display().to_string());
-            fresh.preset = Some("middle".to_string());
+            fresh.preset = Some("full".to_string());
             crate::presets::apply_config_preset(&mut fresh, Some(tmp.path()))
                 .expect("a tier without a posture passes");
         });

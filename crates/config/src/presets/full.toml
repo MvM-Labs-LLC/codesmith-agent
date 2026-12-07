@@ -1,7 +1,8 @@
-# Middle — the factory default. It carries the posture the tier formerly
+# Full — the factory default. It carries the posture the tier formerly
 # named `all` shipped (product decision 2026-12-07): everything except the
-# experimental/controversial switches. The name stays — it is the factory
-# default, the one existing configs name — while the dials are `all`'s:
+# experimental/controversial switches. It was named `middle` until the same
+# day's rename; that name still resolves here (`FORMER_TIER_NAMES` in
+# presets.rs). The dials are `all`'s:
 # 20 sub-agents, LSP warnings, the sandbox runtime, cross-session memory at
 # notebook level (explicit saves, no Knowledge On Demand — that arrives with
 # experiment's elephant level), the lazy code index, workspace snapshots,
@@ -20,10 +21,10 @@
 # — and reports the effective preset as `diy`, like any other deviation.
 #
 # Known limitations: `all` still selects this definition (see `TIER_ALIASES`
-# in presets.rs) and is the name the CLI opens the desktop UI with; and the
-# name `middle` no longer says where the posture sits — it is the second of
-# three tiers. Keep `description` below in sync with this posture.
-name = "middle"
+# in presets.rs) and is the name the CLI opens the desktop UI with; the
+# former name `middle` is resolved, never rewritten in the user's config.
+# Keep `description` below in sync with this posture.
+name = "full"
 description = "Factory default, everything stable on: 20 sub-agents, LSP warnings, sandbox runtime, tool-search-on-demand; auto cost-saving, strict tool mode, and preview flags off."
 memory_level = "notebook"
 max_subagents = 20
@@ -39,7 +40,7 @@ capacity_enabled = false
 auto_cost_saving = false
 network_audit = true
 # The sandbox runtime (OS confinement and replaced-world backends) is on:
-# every tier from `middle` up enters it; an explicit [sandbox] enabled =
+# every tier from `full` up enters it; an explicit [sandbox] enabled =
 # false opts out.
 sandbox_enabled = true
 strict_tool_mode = false

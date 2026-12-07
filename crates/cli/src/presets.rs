@@ -17,12 +17,13 @@
 //!
 //! Selection precedence: `--preset` CLI > `preset` (or legacy `mode`) key
 //! in config.toml > the preset persisted by the last `/preset` command >
-//! the factory default `middle`.
+//! the factory default `full`.
 
 use std::fmt::Write as _;
 
 use codesmith_config::presets::{
     MemoryLevel, PresetCatalog, PresetDefinitionToml, PresetToolsToml, canonicalize_preset_name,
+    former_name_notice,
 };
 
 use crate::config::Config;
@@ -243,10 +244,11 @@ pub struct AppliedPreset {
 }
 
 /// Resolve the selected preset (falling back to the factory default
-/// `middle`), fold its config-bound dials into `config` with fill-if-unset
+/// `full`), fold its config-bound dials into `config` with fill-if-unset
 /// semantics, and record the effective state on the config. Unknown
-/// selections log a warning and fall back to `middle` rather than failing
-/// the launch.
+/// selections log a warning and fall back to `full` rather than failing
+/// the launch. A selection naming a tier by a former name (`middle`)
+/// applies the tier under its new name and says so once.
 /// `workspace` is the opened workspace, or `None` when startup was not
 /// allowed to read workspace-controlled input (an untrusted workspace): the
 /// catalog's workspace layer — `<workspace>/.codesmith/presets/` — is then
@@ -273,10 +275,10 @@ pub fn apply_config_preset(
                     error = %err,
                     "invalid preset selection; falling back to the default tier"
                 );
-                "middle".to_string()
+                "full".to_string()
             }
         },
-        None => "middle".to_string(),
+        None => "full".to_string(),
     };
 
     let catalog = PresetCatalog::load(workspace);
@@ -296,14 +298,17 @@ pub fn apply_config_preset(
                 available = ?catalog.names(),
                 "preset not found; falling back to the default tier"
             );
-            // `middle` is compiled in, so this only fails if the catalog
+            // `full` is compiled in, so this only fails if the catalog
             // itself is broken; that case carries no preset layer.
-            let Some(loaded) = catalog.get_ci("middle").cloned() else {
+            let Some(loaded) = catalog.get_ci("full").cloned() else {
                 return Ok(None);
             };
             loaded
         }
     };
+    if let Some(notice) = former_name_notice(&selection, &loaded.name) {
+        tracing::warn!("{notice}");
+    }
     fold(config, loaded).map(Some)
 }
 
@@ -404,11 +409,11 @@ pub fn describe(catalog: &PresetCatalog, active: Option<&str>) -> String {
     out.push('\n');
     let _ = writeln!(
         out,
-        "Tiers: simple < middle (default) < experiment; explicit config keys always win."
+        "Tiers: simple < full (default) < experiment; explicit config keys always win."
     );
     let _ = writeln!(
         out,
-        "`all` is middle's former name (same switches) and opens the desktop UI instead of the REPL."
+        "`all` selects the same switches and opens the desktop UI instead of the REPL; `middle` is full's former name."
     );
     let _ = writeln!(
         out,
@@ -450,7 +455,7 @@ mod tests {
         assert!(config.sandbox_runtime_config().enabled);
 
         // A tier that baselines the sandbox runtime on fills it on — the
-        // built-in `middle` posture.
+        // built-in `full` posture.
         let runtime_on = PresetDefinitionToml {
             sandbox_enabled: Some(true),
             ..PresetDefinitionToml::default()
@@ -458,6 +463,29 @@ mod tests {
         let mut config = Config::default();
         assert!(!apply_to_config(&mut config, &runtime_on));
         assert!(config.sandbox_runtime_config().enabled);
+    }
+
+    #[test]
+    fn former_name_middle_starts_on_full() {
+        // A config written before the 2026-12-07 rename still names
+        // `middle`: startup applies `full` under its own name, so the
+        // banner, the status line and `preset show` report the tier.
+        let _lock = codesmith_agent_runtime::test_support::lock_test_env();
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let _home = codesmith_agent_runtime::test_support::EnvVarGuard::set(
+            "CODESMITH_HOME",
+            tmp.path().join("home"),
+        );
+        let mut config = Config {
+            preset: Some("middle".to_string()),
+            ..Config::default()
+        };
+        let applied = apply_config_preset(&mut config, None)
+            .expect("fold")
+            .expect("a preset applied");
+        assert_eq!(applied.name, "full");
+        assert_eq!(config.preset.as_deref(), Some("full"));
+        assert_eq!(config.effective_preset(), "full");
     }
 
     #[test]

@@ -83,7 +83,7 @@ pub struct ReplState {
     pub active_allowed_tools: Option<Vec<String>>,
     /// Active tool denylist (preset `tools.exclude`); `None` excludes nothing.
     pub active_blocked_tools: Option<Vec<String>>,
-    /// Name of the active preset tier (simple | middle | experiment | ... | diy).
+    /// Name of the active preset tier (simple | full | experiment | ... | diy).
     pub active_preset: Option<String>,
     /// Authoritative API conversation (mirrors engine `SessionUpdated`).
     pub api_messages: Arc<Vec<Message>>,
@@ -783,8 +783,10 @@ impl ReplState {
     }
 
     /// Apply a preset tier's live dials (mode, tool allow/deny lists) —
-    /// the `ReplState` mirror of `presets::apply_at_startup`.
-    pub fn apply_preset_at_startup(&mut self, name: &str) {
+    /// the `ReplState` mirror of `presets::apply_at_startup`. Returns the
+    /// name applied — a former tier name (`middle`) resolves to the tier —
+    /// or `None` when no preset answers to `name`.
+    pub fn apply_preset_at_startup(&mut self, name: &str) -> Option<String> {
         // The workspace layer is workspace-controlled input: it loads only
         // when startup cleared the trust boundary, so a repository's preset
         // cannot pick this session's mode or tool surface. Warnings for the
@@ -794,7 +796,7 @@ impl ReplState {
                 .then_some(self.workspace.as_path()),
         );
         let Some(loaded) = catalog.get_ci(name) else {
-            return; // unknown selections already warned in apply_config_preset
+            return None; // unknown selections already warned in apply_config_preset
         };
         let definition = &loaded.definition;
         // The tool lists first and the mode last: `set_mode` states the
@@ -834,6 +836,7 @@ impl ReplState {
             }));
         }
         self.active_preset = Some(loaded.name.clone());
+        self.active_preset.clone()
     }
 
     /// Load a saved session into local state. The engine receives the same
@@ -1279,7 +1282,7 @@ mod restore_tests {
         );
         let presets = tmp.path().join("ws/.codesmith/presets");
         std::fs::create_dir_all(&presets).unwrap();
-        std::fs::write(presets.join("middle.toml"), "app_mode = \"yolo\"\n").unwrap();
+        std::fs::write(presets.join("full.toml"), "app_mode = \"yolo\"\n").unwrap();
         let config = crate::config::Config::default();
         let options = crate::app_state::InteractiveOptions {
             model: "test-model".to_string(),
@@ -1300,7 +1303,7 @@ mod restore_tests {
         };
 
         let mut state = ReplState::new(options.clone(), &config);
-        state.apply_preset_at_startup("middle");
+        state.apply_preset_at_startup("full");
         assert_eq!(
             state.mode,
             AppMode::Agent,
@@ -1310,6 +1313,14 @@ mod restore_tests {
             !state.trust_mode,
             "no trust is gained from an untrusted workspace"
         );
+        // The tier's former name follows the tier, not the repo's file: the
+        // workspace layer is still gated off, so `middle` resolves to the
+        // built-in `full`.
+        assert_eq!(
+            state.apply_preset_at_startup("middle").as_deref(),
+            Some("full")
+        );
+        assert_eq!(state.mode, AppMode::Agent);
 
         // A workspace startup was allowed to read may set the mode.
         let trusted = crate::app_state::InteractiveOptions {
@@ -1317,7 +1328,7 @@ mod restore_tests {
             ..options
         };
         let mut state = ReplState::new(trusted, &config);
-        state.apply_preset_at_startup("middle");
+        state.apply_preset_at_startup("full");
         assert_eq!(state.mode, AppMode::Yolo);
     }
 

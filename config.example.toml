@@ -15,19 +15,22 @@
 #
 #   simple      Pi-style minimal: 9 core tools, no index/LSP/memory/snapshots,
 #               no background work
-#   middle      factory default: high-value low-cost features on
-#               (memory, index, LSP, snapshots, cost-saving router)
-#   all         everything stable on: 20 sub-agents, LSP warnings (notebook memory)
+#   full        factory default: everything stable on — 20 sub-agents, LSP
+#               warnings, sandbox runtime, notebook memory, lazy code index,
+#               workspace snapshots
+#   all         the same switches as `full`; the selection that opens the
+#               desktop UI instead of the terminal REPL
 #   experiment  everything on, including preview flags and invasive seams
 #               (vision, knowledge-on-demand, agent teams, coordinator,
 #               context manager, capacity controller, strict tool mode)
 #
-# Also accepted: `plan` (read-only workflow) and custom presets from
-# ~/.codesmith/presets/ or .codesmith/presets/. See `codesmith preset show`
-# for the full tier matrix and docs/PRESETS.md for semantics.
+# `middle` is `full`'s former name (renamed 2026-12-07) and still resolves
+# to it. Also accepted: custom presets from ~/.codesmith/presets/ or
+# .codesmith/presets/. See `codesmith preset show` for the full tier matrix
+# and docs/PRESETS.md for semantics.
 # The pre-rename spellings (`mode` key, minimal/balanced/maximal) still work
 # as deprecated aliases.
-preset = "middle"
+preset = "full"
 
 # ─────────────────────────────────────────────────────────────────────────────────
 # Active provider + DeepSeek defaults
@@ -205,7 +208,7 @@ max_subagents = 10
 # surface minus a preset's `tools.include`/`exclude` mask; a tool is withheld
 # only when its own definition declares deferral. Progressive disclosure —
 # withholding that declared-deferred tail and offering it through `tool_search`
-# — is a preset dial: the factory tiers set it on for middle/all/experiment
+# — is a preset dial: the factory tiers set it on for full/all/experiment
 # and off for simple. Uncomment to override the tier. `always_load` wins over
 # both, so a name here is resident either way.
 # [tools]

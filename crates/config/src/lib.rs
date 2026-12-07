@@ -579,10 +579,10 @@ pub struct ConfigToml {
     pub auth_mode: Option<String>,
     pub output_mode: Option<String>,
     pub log_level: Option<String>,
-    /// Configuration preset tier (simple | middle | experiment | `<custom>`;
-    /// `all` is `middle`'s former name). Accepted for schema parity with the
-    /// CLI config so the key is recognized here too; the tier itself is
-    /// applied by the CLI at startup.
+    /// Configuration preset tier (simple | full | experiment | `<custom>`;
+    /// `all` is an alias of `full`, `middle` its former name). Accepted for
+    /// schema parity with the CLI config so the key is recognized here too;
+    /// the tier itself is applied by the CLI at startup.
     pub preset: Option<String>,
     pub telemetry: Option<bool>,
     pub approval_policy: Option<String>,

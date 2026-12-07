@@ -5,9 +5,9 @@
 
 ````bash
 ➜  CodeSmith git:(main) ✗ codesmith
-CodeSmith 0.10.0 (4fe017cfcc60) —  GLM5.3 · AGENT mode · preset middle
+CodeSmith 0.10.0 (4fe017cfcc60) —  GLM5.3 · AGENT mode · preset full
 workspace /Users/camile/Work/Rust/CodeSmith · /help lists commands (Tab completes, Shift+Tab cycles the mode) · ? shows the keyboard shortcuts · Ctrl+C cancels a turn
-● idle │ middle │ 🧭 0% (48/200k) │ 🚥agent │ 🤖0 │ GLM5.3 │ 🧠high
+● idle │ full │ 🧭 0% (48/200k) │ 🚥agent │ 🤖0 │ GLM5.3 │ 🧠high
 ❯ What the project?
 CodeSmith is a terminal coding agent for open-weight models — DeepSeek, Moonshot, OpenAI
 -compatible gateways, vLLM, Ollama,
@@ -57,7 +57,7 @@ works, `ARCHITECTURE.md` for crate boundaries
 . Note the install channels (npm/Home
 brew/Docker) aren't live yet; build
 from source with `cargo install --path crates/cli --locked`.
-● idle │ middle │ 🧭 8% (15k/200k) │ 🚥agent │ 🤖0 │ claude-sonnet-4-5 │ 🧠high │ v0.10.0 (4fe017cfcc60)
+● idle │ full │ 🧭 8% (15k/200k) │ 🚥agent │ 🤖0 │ claude-sonnet-4-5 │ 🧠high │ v0.10.0 (4fe017cfcc60)
 ````
 
 ## Install
@@ -93,11 +93,11 @@ Don't read a hundred config keys to get the tool you want — pick a tier. `pres
 
 ```bash
 codesmith --preset simple    # Pi-style minimal: 9 tools, no index/LSP/memory
-codesmith --preset middle    # everything stable on, 20 sub-agents (the factory default)
+codesmith --preset full       # everything stable on, 20 sub-agents (the factory default)
 codesmith preset show        # the tier matrix + your effective preset
 ```
 
-Three progressive tiers ship built-in — `simple` / `middle` *(factory default)* / `experiment` (`all` is `middle`'s former name and the selection that opens the desktop UI). Yours live in `~/.codesmith/presets/` and per-project `.codesmith/presets/` — commit the project ones, that's the sharing story. Memory is a dial like everything else: `goldfish` (no cross-session memory) / `notebook` (only what you explicitly save) / `elephant` (auto memory with budget + decay). Full schema and semantics: [docs/PRESETS.md](docs/PRESETS.md).
+Three progressive tiers ship built-in — `simple` / `full` *(factory default)* / `experiment` (`all` selects the same switches and is the selection that opens the desktop UI; `middle` is `full`'s former name). Yours live in `~/.codesmith/presets/` and per-project `.codesmith/presets/` — commit the project ones, that's the sharing story. Memory is a dial like everything else: `goldfish` (no cross-session memory) / `notebook` (only what you explicitly save) / `elephant` (auto memory with budget + decay). Full schema and semantics: [docs/PRESETS.md](docs/PRESETS.md).
 
 ## Documentation
 

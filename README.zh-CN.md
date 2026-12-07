@@ -5,9 +5,9 @@
 
 ````bash
 ➜  CodeSmith git:(main) ✗ codesmith
-CodeSmith 0.10.0 (4fe017cfcc60) — GLM5.3 · AGENT mode · preset middle
+CodeSmith 0.10.0 (4fe017cfcc60) — GLM5.3 · AGENT mode · preset full
 workspace /Users/camile/Work/Rust/CodeSmith · /help lists commands (Tab completes, Shift+Tab cycles the mode) · ? shows the keyboard shortcuts · Ctrl+C cancels a turn
-● idle │ middle │ 🧭 0% (48/200k) │ 🚥agent │ 🤖0 │ GLM5.3 │ 🧠high
+● idle │ full │ 🧭 0% (48/200k) │ 🚥agent │ 🤖0 │ GLM5.3 │ 🧠high
 ❯ 这是什么项目？
 这是 **CodeSmith** —— 一个面向开源权重模型的终端编码代理（terminal coding agent）。
 
@@ -55,7 +55,7 @@ codesmith                                # 交互式 REPL
 ，目前需从源码构建（`cargo install --path crates/cli --locked`）。文档在 `docs/` 下 —— 入
 门看 `GUIDE.md`，机制看 `HARNESS.md`
 ，crate 边界看 `ARCHITECTURE.md`。
-● idle │ middle │ 🧭 8% (16k/200k) │ 🚥agent │ 🤖0 │ claude-sonnet-4-5 │ 🧠high │ v0.10.0 (4fe017cfcc60)
+● idle │ full │ 🧭 8% (16k/200k) │ 🚥agent │ 🤖0 │ claude-sonnet-4-5 │ 🧠high │ v0.10.0 (4fe017cfcc60)
 ❯
 ````
 
@@ -96,11 +96,11 @@ codesmith                                # 交互式 REPL
 
 ```bash
 codesmith --preset simple    # Pi 式极简：9 个工具，无索引/LSP/记忆
-codesmith --preset middle    # 稳定特性全开，20 个子代理（出厂默认）
+codesmith --preset full       # 稳定特性全开，20 个子代理（出厂默认）
 codesmith preset show        # 档位矩阵 + 你当前生效的预设
 ```
 
-内置三档渐进预设——`simple` / `middle`（*出厂默认*）/ `experiment`（`all` 是 `middle` 的旧名，也是拉起桌面 UI 的那个选择）。你自己的预设放在 `~/.codesmith/presets/`，项目级预设放在 `.codesmith/presets/`——把项目级的提交进仓库，这就是分享方式。记忆也和其他旋钮一样可调：`goldfish`（无跨会话记忆）/ `notebook`（只保留你显式保存的）/ `elephant`（自动记忆，带预算与衰减）。完整 schema 与语义：[docs/PRESETS_cn.md](docs/PRESETS_cn.md)。
+内置三档渐进预设——`simple` / `full`（*出厂默认*）/ `experiment`（`all` 选中的开关与 `full` 相同，也是拉起桌面 UI 的那个选择；`middle` 是 `full` 的旧名）。你自己的预设放在 `~/.codesmith/presets/`，项目级预设放在 `.codesmith/presets/`——把项目级的提交进仓库，这就是分享方式。记忆也和其他旋钮一样可调：`goldfish`（无跨会话记忆）/ `notebook`（只保留你显式保存的）/ `elephant`（自动记忆，带预算与衰减）。完整 schema 与语义：[docs/PRESETS_cn.md](docs/PRESETS_cn.md)。
 
 ## 文档
 

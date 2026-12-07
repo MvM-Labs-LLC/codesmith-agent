@@ -300,10 +300,10 @@ fn fake_runtime_router() -> Router<FakeRuntime> {
             "/v1/presets",
             get(|| async move {
                 Json(json!({
-                    "tiers": [{ "name": "middle", "description": "", "source": "builtin" }],
+                    "tiers": [{ "name": "full", "description": "", "source": "builtin" }],
                     "selection": {
-                        "selected": "middle", "selectedSource": "default",
-                        "effective": "middle", "deviated": []
+                        "selected": "full", "selectedSource": "default",
+                        "effective": "full", "deviated": []
                     },
                     "keys": [], "fileTree": {}, "restartPending": false, "warnings": []
                 }))
@@ -1919,7 +1919,7 @@ async fn agent_presets_describe_forwards_to_runtime() {
     let (home, client, base, _fake, _host, _ws) = spawn_stack("presets-describe").await;
     let envelope = rpc(&client, &base, "agentPresets/describe", json!({})).await;
     assert_eq!(envelope["ok"], json!(true), "{envelope}");
-    assert_eq!(envelope["value"]["selection"]["selected"], json!("middle"));
+    assert_eq!(envelope["value"]["selection"]["selected"], json!("full"));
     drop(home);
 }
 

@@ -1417,19 +1417,20 @@ fn cmd_preset(state: &mut ReplState, arg: &str) {
         return;
     }
     let name = arg.to_string();
-    state.apply_preset_at_startup(&name);
-    // Compare case-insensitively — the catalog resolves `/preset Simple`
-    // like `/preset simple` — and persist the canonical name. Compared to
-    // the typed one, the command reported "not found" and never saved.
-    match state.active_preset.as_deref() {
-        Some(applied) if applied.eq_ignore_ascii_case(&name) => {
+    // `applied` is the name the catalog resolved — a former tier name
+    // (`middle`) follows its tier, and the catalog resolves `/preset Simple`
+    // like `/preset simple` — so "found" cannot be read off the typed name,
+    // and the resolved name is the one persisted. Compared to the typed
+    // one, the command reported "not found" and never saved.
+    match state.apply_preset_at_startup(&name) {
+        Some(applied) => {
             println!("preset: {applied} (live dials applied)");
             // Persist the selection so the next start picks it up (mirrors
             // the retired /preset command, which wrote
             // `settings.active_preset`).
             match crate::settings::Settings::load() {
                 Ok(mut settings) => {
-                    settings.active_preset = Some(applied.to_string());
+                    settings.active_preset = Some(applied);
                     if let Err(err) = settings.save() {
                         println!(
                             "{}",
@@ -1443,12 +1444,14 @@ fn cmd_preset(state: &mut ReplState, arg: &str) {
                 ),
             }
         }
-        Some(applied) => {
-            println!(
-                "{}",
-                format!("preset {name:?} not found; active preset is {applied:?} (diy deviations report as diy)").yellow()
-            );
-        }
+        None if state.active_preset.is_some() => println!(
+            "{}",
+            format!(
+                "preset {name:?} not found; active preset is {:?} (diy deviations report as diy)",
+                state.active_preset.as_deref()
+            )
+            .yellow()
+        ),
         None => println!(
             "{} preset {name:?} not found; no preset is active",
             "✗".red()
@@ -1515,7 +1518,7 @@ fn export_preset(state: &mut ReplState, name: &str) {
 
 /// `/preset off` — drop the preset layer, keep the current dials: clears
 /// the session's preset state and the persisted selection. The next start
-/// uses the default tier (`middle`) unless config.toml / `--preset` picks
+/// uses the default tier (`full`) unless config.toml / `--preset` picks
 /// one.
 fn preset_off(state: &mut ReplState) {
     state.active_preset = None;
@@ -1538,7 +1541,7 @@ fn preset_off(state: &mut ReplState) {
     }
     println!(
         "{}",
-        "preset layer off — current dials kept; next start uses the default tier (middle) unless config.toml picks one".dimmed()
+        "preset layer off — current dials kept; next start uses the default tier (full) unless config.toml picks one".dimmed()
     );
 }
 
@@ -1857,6 +1860,27 @@ mod tests {
                 .as_deref(),
             Some("exporter"),
             "the canonical name is what gets persisted"
+        );
+    }
+
+    /// `/preset middle` names the factory tier by its former name: the
+    /// tier applies under its new name, and that is what gets persisted —
+    /// the next launch has nothing left to resolve.
+    #[test]
+    fn preset_former_name_applies_the_tier_and_persists_its_new_name() {
+        let _lock = codesmith_agent_runtime::test_support::lock_test_env();
+        let mut scratch = PresetScratch::with_exported_preset();
+
+        cmd_preset(&mut scratch.state, "middle");
+
+        assert_eq!(scratch.state.active_preset.as_deref(), Some("full"));
+        assert_eq!(
+            crate::settings::Settings::load()
+                .expect("settings")
+                .active_preset
+                .as_deref(),
+            Some("full"),
+            "the resolved name is what gets persisted"
         );
     }
 

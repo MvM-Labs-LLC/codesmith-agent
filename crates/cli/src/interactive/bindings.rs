@@ -1066,7 +1066,7 @@ mod tests {
     fn status_row(mode: AppMode) -> String {
         status::render_status_line(
             status::RunState::Idle,
-            Some("middle"),
+            Some("full"),
             None,
             mode,
             0,

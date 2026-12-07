@@ -5,12 +5,12 @@ codesmith has two related concepts:
 - **App mode**: what kind of visible interaction you're in (Plan/Agent/YOLO).
 - **Approval mode**: how aggressively the runtime asks before executing tools.
 
-On top of both sits the **preset layer**: one key (`preset = "middle"`, one
+On top of both sits the **preset layer**: one key (`preset = "full"`, one
 command `/preset <name>`) that bundles every dial below — tools, thinking,
 memory, approvals, sub-agents, model, and a set of resource switches (code
 index, LSP diagnostics, snapshots, background checks) — into a shareable
 TOML file. Three progressive tiers ship built-in; the factory default is
-`middle`.
+`full`.
 
 Model selection is separate. `--model auto` and `/model auto` route each turn to
 a concrete model and thinking level; they are not app modes and are not part of
@@ -27,7 +27,7 @@ select it) so the label never lies about what is running.
 
 ```bash
 codesmith --preset simple    # Pi-style minimal: 9 tools, no index/LSP/memory
-codesmith --preset middle     # everything stable on (the factory default)
+codesmith --preset full       # everything stable on (the factory default)
 /preset list                 # see every preset visible to this workspace
 /preset experiment           # switch mid-session (live dials; restart notes for the rest)
 codesmith preset show         # tier matrix + your effective preset
@@ -38,26 +38,33 @@ Built-in tiers, progressive from lightest to heaviest:
 | Tier | Thinking | Tools | Memory | Sub-agents | Resource switches |
 |---|---|---|---|---|---|
 | `simple` | medium | core file + shell only (`tools.include`), all resident | goldfish (none) | off | index/LSP/snapshots/memory/audit off |
-| `middle` *(default)* | inherits | full surface − declared-deferred tail (`tool_search`) | notebook (memory on, KOD off) | 20 | everything stable on (index, LSP + warnings, snapshots, sandbox runtime, strong-brain auto router); preview flags still off |
+| `full` *(default)* | inherits | full surface − declared-deferred tail (`tool_search`) | notebook (memory on, KOD off) | 20 | everything stable on (index, LSP + warnings, snapshots, sandbox runtime, strong-brain auto router); preview flags still off |
 | `experiment` | inherits | full surface − declared-deferred tail (`tool_search`) | elephant + Knowledge On Demand | 20 | everything on (vision, agent teams, coordinator, context manager, capacity controller, strict tool mode) |
 
 Plan is an app mode, not a preset: reach it with `/plan` or `/mode plan`
 (see [App Modes](#app-modes)); `/preset plan` is not a selection.
 
-**`all` is `middle`'s former name.** It selects exactly `middle`'s switches
-and is not a tier of its own (it has no matrix column). It stays selectable
-because existing configs name it and because it is the name that opens the
-desktop UI in place of the terminal REPL (`--preset all`; see "Desktop UI"
-in [docs/CLI.md](CLI.md)). Until 2026-12-07 `all` was a heavier tier on top
-of a lighter `middle` (10 sub-agents, errors-only LSP, sandbox runtime off);
-that lighter posture is gone — an explicit config key restores any part of
-it, e.g. `[sandbox] enabled = false`, and reports `diy` like any other
-deviation.
+**`middle` is `full`'s former name.** The factory default was renamed on
+2026-12-07. A config that still names it — `preset = "middle"`,
+`--preset middle`, `/preset middle` — starts on `full` and reports `full`
+(the startup log says so once per launch). Nothing is rewritten for you:
+rename the key to stop the notice. A preset file still named `middle.toml`
+keeps resolving to that file, not to the tier.
+
+**`all` selects exactly `full`'s switches** and is not a tier of its own
+(it has no matrix column). It stays selectable because existing configs
+name it and because it is the name that opens the desktop UI in place of
+the terminal REPL (`--preset all`; see "Desktop UI" in
+[docs/CLI.md](CLI.md)). Until 2026-12-07 `all` was a heavier tier on top
+of a lighter default (10 sub-agents, errors-only LSP, sandbox runtime off),
+which was merged into `middle` — the tier then renamed `full`; that lighter
+posture is gone — an explicit config key restores any part of it, e.g.
+`[sandbox] enabled = false`, and reports `diy` like any other deviation.
 
 Governed switch matrix (`codesmith preset show` prints this with your
 effective values):
 
-| key | simple | middle | experiment |
+| key | simple | full | experiment |
 |---|---|---|---|
 | `[tools].progressive_disclosure` | off | on | on |
 | `[index].enabled` | off | on | on |
@@ -81,7 +88,7 @@ Never governed by any tier: safety keys (`yolo`, `approval_policy`,
 `personality`, `instructions`), provider credentials, and tool overrides.
 Safety-relevant keys stay yours. (`sandbox_mode` is the approval-posture
 policy; the sandbox *runtime* switch `[sandbox].enabled` above is governed
-— on from `middle` up, see [docs/SANDBOX.md](SANDBOX.md).)
+— on from `full` up, see [docs/SANDBOX.md](SANDBOX.md).)
 
 Preset files live in two scanned directories, later layers overriding
 built-ins by name (legacy `modes/` directories are still scanned, with a
@@ -117,7 +124,7 @@ context_project_pack = false
 capacity_enabled = false
 auto_cost_saving = false
 network_audit = false
-sandbox_enabled = false        # OS sandbox runtime + replaced-world backends (on from tier `middle`)
+sandbox_enabled = false        # OS sandbox runtime + replaced-world backends (on from tier `full`)
 strict_tool_mode = false
 
 [tools]
@@ -144,10 +151,10 @@ that sets them prints what will apply after restart.
 **Precedence for the active preset:** `--preset name` (CLI; the deprecated
 `--mode` spelling still works) > `preset = "name"` in config.toml (the legacy
 `mode` key still works as a deprecated alias) > the last preset picked in the REPL
-(persisted in settings.toml) > the factory default `middle`. To unset, stop
+(persisted in settings.toml) > the factory default `full`. To unset, stop
 passing `--preset`, remove `preset` from config.toml, and run `/preset off`
 (clears the persisted `active_preset` selection; current dials are kept) —
-with no selection anywhere, `middle` applies.
+with no selection anywhere, `full` applies.
 
 **Sharing:** `/preset export <name>` snapshots the current dials as a
 user-layer preset file (`~/.codesmith/presets/<name>.toml`) — the active
@@ -156,9 +163,9 @@ shows up in `/preset list` and can be committed or copied. `/preset <name>`
 then applies it like any other preset.
 
 **Deprecated names.** The pre-rename spellings still work and map with a
-warning: `minimal` → `simple`, `balanced` → `middle`, `maximal` → `all`
-(`all` itself is `middle`'s former name, not deprecated); `--mode` is an
-alias of `--preset`.
+warning: `minimal` → `simple`, `balanced` → `full`, `maximal` → `all`
+(`all` itself is not deprecated, and `middle` is `full`'s former name, not
+a deprecated spelling); `--mode` is an alias of `--preset`.
 
 ## App Modes
 
@@ -301,7 +308,7 @@ Run `codesmith --help` for the canonical list. Common flags:
 - `-c, --continue`: resume the most recent session in this workspace
 - `--max-subagents <N>`: clamp to `1..=20`
 - `--profile <NAME>`: select config profile
-- `--preset <NAME>`: select a configuration preset (simple | middle | experiment | custom; `all` is `middle`'s former name); see [Configuration Presets](#configuration-presets-preset-name). The pre-rename `--mode` spelling still works.
+- `--preset <NAME>`: select a configuration preset (simple | full | experiment | custom; `all` selects the same switches as `full`, `middle` is its former name); see [Configuration Presets](#configuration-presets-preset-name). The pre-rename `--mode` spelling still works.
 - `--config <PATH>`: config file path
 - `-v, --verbose`: verbose logging; `--verbose` also raises this run's file log (`~/.codesmith/logs/codesmith.log`) to `debug`
 

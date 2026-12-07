@@ -316,7 +316,7 @@ sandbox_mode = "workspace-write"  # read-only | workspace-write | danger-full-ac
 
 # Structured runtime policy. These keys are optional and layer on top of
 # the legacy flat keys above. `enabled` is tier-baselined: on from preset
-# `middle`/`experiment`, off for `simple` — an explicit value (this key, or
+# `full`/`experiment`, off for `simple` — an explicit value (this key, or
 # CODESMITH_SANDBOX_ENABLED) always wins (fill-if-unset).
 [sandbox]
 enabled = true

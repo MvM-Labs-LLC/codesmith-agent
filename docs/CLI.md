@@ -281,9 +281,10 @@ that launched it). Any other preset keeps the terminal REPL. If no app is
 found, startup fails loud with the build instructions (`cargo tauri build` in
 `desktop/`, see [DESKTOP.md](DESKTOP.md)).
 
-`all` is `middle`'s former name and selects the same switches (see
+`all` selects the same switches as `full` (see
 [PRESETS.md](PRESETS.md)); it is not a deprecated spelling — it stays the
-desktop entry, while `middle` itself keeps the terminal REPL.
+desktop entry, while `full` itself (and `middle`, its former name) keeps
+the terminal REPL.
 
 The `[desktop]` config table tunes this: `enabled = false` keeps the terminal
 REPL even at preset `all`; `app_path` points at the app bundle/binary to

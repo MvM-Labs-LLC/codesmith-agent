@@ -12,7 +12,7 @@ tier that baselines most of the switches documented in this file:
 
 ```toml
 preset = "simple"      # Pi-style minimal: 9 core tools, nothing in the background
-preset = "middle"      # factory default: everything stable on (20 sub-agents, LSP warnings, sandbox runtime, …)
+preset = "full"        # factory default: everything stable on (20 sub-agents, LSP warnings, sandbox runtime, …)
 preset = "experiment"  # everything on, including preview flags and invasive seams
 ```
 
@@ -22,11 +22,13 @@ preset = "experiment"  # everything on, including preview flags and invasive sea
 - **`diy`**: when any explicit key differs from the selected tier, the
   effective preset is reported as `diy` (shown in `doctor`, the startup
   log, and `/preset list`). `diy` cannot be selected — it is derived.
-- `all` is `middle`'s former name: the same switches, and the selection
-  that opens the desktop UI in place of the terminal REPL.
+- `all` selects the same switches as `full`, and is the selection that
+  opens the desktop UI in place of the terminal REPL. `middle` is `full`'s
+  former name (renamed 2026-12-07): a config still naming it starts on
+  `full`.
 - Selection precedence: `--preset` (or `CODESMITH_PRESET`) > the `preset`
   key in config.toml > the last `/preset` choice persisted in
-  settings.toml > `middle`.
+  settings.toml > `full`.
 - See the governed-switch matrix with `codesmith preset show`, and the
   full tier documentation (including custom preset files) in
   [PRESETS.md](PRESETS.md). The pre-rename spellings
@@ -1011,16 +1013,17 @@ and the capacity controller remains disabled unless configured.
   tool call for the session. Equivalent to `--yolo` on the CLI or
   `CODESMITH_YOLO=1` in the environment.
 - `preset` (string, optional): configuration preset tier activated at
-  startup (`simple`, `middle`, `experiment`, or a custom
-  preset from `~/.codesmith/presets/*.toml`; `all` is `middle`'s former
-  name). Defaults to `middle` when
+  startup (`simple`, `full`, `experiment`, or a custom
+  preset from `~/.codesmith/presets/*.toml`; `all` selects the same
+  switches as `full`, and `middle` — the tier's name until 2026-12-07 —
+  still resolves to it). Defaults to `full` when
   unset. Preset values are baselines — explicit keys always win; deviations
   report the effective preset as `diy`. The `--preset` CLI flag (or
   `CODESMITH_PRESET`) wins over this key. A preset bundles an app mode,
   reasoning effort, memory level, tool include/exclude lists, feature
   overrides, and resource-switch baselines — see [PRESETS.md](PRESETS.md).
   The legacy `mode` key is still accepted as a deprecated alias (and
-  `minimal`/`balanced`/`maximal` map to `simple`/`middle`/`all`).
+  `minimal`/`balanced`/`maximal` map to `simple`/`full`/`all`).
 - `sandbox_mode` (string, optional): `read-only`, `workspace-write`, `danger-full-access`, `external-sandbox`.
   Platform support is not identical. macOS uses Seatbelt for policy
   enforcement. Linux selects bubblewrap whenever the `bubblewrap`
