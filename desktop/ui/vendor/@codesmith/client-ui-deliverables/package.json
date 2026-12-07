@@ -55,7 +55,7 @@
     "@codesmith/client-ui-sidebar-right": "workspace:*",
     "@codesmith/client-ui-slots": "workspace:*",
     "@codesmith/cordis": "workspace:~",
-    "react": "^18.2.0",
+    "react": "^19.3.1",
     "@codesmith/client-ui-primitives": "workspace:*",
     "@codesmith/client-ui-tool": "workspace:*",
     "@codesmith/api-session-controller": "workspace:*",

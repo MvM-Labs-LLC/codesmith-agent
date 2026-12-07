@@ -46,8 +46,8 @@
     "@codesmith/client-ui-renderer": "workspace:*",
     "@codesmith/client-ui-layout": "workspace:*",
     "@codesmith/brand": "workspace:*",
-    "react": "^18.2.0",
-    "react-dom": "^18.2.0",
+    "react": "^19.3.1",
+    "react-dom": "^19.3.1",
     "@codesmith/client-ui-dockkit": "workspace:*",
     "@codesmith/client-shortcuts": "workspace:*"
   },

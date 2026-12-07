@@ -55,7 +55,7 @@
     "@codesmith/deque": "workspace:*",
     "@codesmith/timeout": "workspace:*",
     "@codesmith/schemastery": "workspace:~",
-    "ws": "^8.21.3",
+    "ws": "^8.23.1",
     "@codesmith/typert-protocol": "workspace:*"
   },
   "peerDependencies": {
@@ -69,6 +69,6 @@
     "@codesmith/util-crypto": "workspace:*",
     "@types/ws": "^8.18.1",
     "@codesmith/cordis": "workspace:~",
-    "zod": "4.4.3"
+    "zod": "4.6.7"
   }
 }

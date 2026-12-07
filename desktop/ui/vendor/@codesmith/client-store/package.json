@@ -19,8 +19,8 @@
   },
   "devDependencies": {
     "@codesmith/cordis": "workspace:~",
-    "zustand": "~4.5.7",
-    "immer": "^10.1.1"
+    "zustand": "~5.1.0",
+    "immer": "^11.2.14"
   },
   "files": [
     "lib/index.js",

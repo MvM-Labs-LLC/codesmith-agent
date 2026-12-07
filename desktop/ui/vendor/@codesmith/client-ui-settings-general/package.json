@@ -63,8 +63,8 @@
     "@codesmith/client-ui-sidebar": "workspace:*",
     "@codesmith/client-ui-slots": "workspace:*",
     "clsx": "^2.0.0",
-    "react": "^18.2.0",
-    "react-dom": "^18.2.0",
+    "react": "^19.3.1",
+    "react-dom": "^19.3.1",
     "@codesmith/client-shortcuts": "workspace:*"
   },
   "files": [

@@ -48,7 +48,7 @@
     "@codesmith/client-connection": "workspace:*",
     "@codesmith/client-locale": "workspace:*",
     "@codesmith/client-ui-conversation": "workspace:*",
-    "react": "^18.2.0",
+    "react": "^19.3.1",
     "@codesmith/client-ui-input-trigger": "workspace:*",
     "@codesmith/client-ui-primitives": "workspace:*",
     "@codesmith/client-ui-renderer": "workspace:*",

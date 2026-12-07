@@ -68,7 +68,7 @@
     "@codesmith/client-ui-sidebar-documentpreview": "workspace:*",
     "@codesmith/client-ui-sidebar-files": "workspace:*",
     "@codesmith/client-ui-slots": "workspace:*",
-    "react": "^18.2.0",
+    "react": "^19.3.1",
     "@codesmith/client-ui-deliverables": "workspace:*",
     "@codesmith/native-command": "workspace:*",
     "@codesmith/client-shortcuts": "workspace:*",

@@ -52,7 +52,7 @@
     "@codesmith/client-ui-renderer": "workspace:*",
     "@codesmith/client-ui-session": "workspace:*",
     "@codesmith/typert-protocol": "workspace:*",
-    "react": "^18.2.0",
+    "react": "^19.3.1",
     "@codesmith/client-ui-conversation": "workspace:*",
     "@codesmith/client-connection": "workspace:*",
     "clsx": "^2.0.0",

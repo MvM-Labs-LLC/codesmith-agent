@@ -39,7 +39,7 @@
     "@codesmith/api-remotes": "workspace:*",
     "@codesmith/client-store": "workspace:*",
     "@codesmith/client-ui-slots": "workspace:*",
-    "react": "^18.2.0",
+    "react": "^19.3.1",
     "@codesmith/util-values": "workspace:*"
   },
   "files": [

@@ -60,7 +60,7 @@
     "@codesmith/client-file-upload": "workspace:*",
     "@codesmith/typert-protocol": "workspace:*",
     "@codesmith/cordis": "workspace:~",
-    "zod": "4.4.3",
+    "zod": "4.6.7",
     "@codesmith/api-terminal-controller": "workspace:*",
     "@codesmith/client-ui-trajectory": "workspace:*"
   }

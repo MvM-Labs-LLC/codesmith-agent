@@ -29,7 +29,7 @@
   "license": "MIT",
   "dependencies": {
     "@codesmith/brand": "workspace:*",
-    "zod": "^4.4.3"
+    "zod": "^4.6.7"
   },
   "peerDependencies": {
     "@codesmith/cordis": "workspace:~"

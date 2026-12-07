@@ -30,7 +30,7 @@
   "license": "MIT",
   "dependencies": {
     "@codesmith/schemastery": "workspace:~",
-    "zod": "4.4.3"
+    "zod": "4.6.7"
   },
   "files": [
     "locale/*.json",

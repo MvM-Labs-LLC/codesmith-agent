@@ -49,7 +49,7 @@
     "@codesmith/client-ui-settings": "workspace:*",
     "@codesmith/brand": "workspace:*",
     "clsx": "^2.1.1",
-    "react": "^18.2.0"
+    "react": "^19.3.1"
   },
   "files": [
     "locale/*.json",

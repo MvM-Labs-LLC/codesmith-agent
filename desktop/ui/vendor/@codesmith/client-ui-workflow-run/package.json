@@ -58,6 +58,6 @@
     "@codesmith/client-ui-session": "workspace:*",
     "@codesmith/client-ui-workspace": "workspace:*",
     "@codesmith/cordis": "workspace:~",
-    "react": "^18.2.0"
+    "react": "^19.3.1"
   }
 }

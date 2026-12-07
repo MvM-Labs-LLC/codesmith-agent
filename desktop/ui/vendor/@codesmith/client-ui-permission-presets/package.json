@@ -54,7 +54,7 @@
     "@codesmith/client-ui-input-trigger": "workspace:*",
     "@codesmith/client-ui-slots": "workspace:*",
     "clsx": "^2.0.0",
-    "react": "^18.2.0",
+    "react": "^19.3.1",
     "@codesmith/client-ui-renderer": "workspace:*",
     "@codesmith/client-ui-session": "workspace:*"
   },
