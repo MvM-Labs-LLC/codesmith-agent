@@ -248,8 +248,8 @@ impl Command {
         CommandInfo {
             command: Command::Permission,
             name: "permission",
-            usage: "[workspace-write|danger-full-access]",
-            args: &["workspace-write", "danger-full-access"],
+            usage: "[read-only|workspace-write|danger-full-access]",
+            args: &["read-only", "workspace-write", "danger-full-access"],
             aliases: &[],
             group: Group::Model,
             help: "show or switch the sandbox + approval permission preset",

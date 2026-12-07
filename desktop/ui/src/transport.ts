@@ -163,18 +163,22 @@ function offlineSettingsMutate(payload: unknown): RpcResult {
 }
 
 function offlineCatalog(): RpcResult {
-  // The catalog carries only the general-agent permission presets — sandbox plus
-  // approval. Plan is a separate chip and coordinator is not a permission.
-  // Values double as names so the vendored locale dictionaries localize the
-  // conventional rows; legacy mode-shaped defaults normalize on read.
+  // The catalog carries the general-agent permission presets — sandbox plus
+  // approval: read-only (plan), workspace-write (agent) and full access (yolo).
+  // Coordinator is not a permission. Values double as names so the vendored
+  // locale dictionaries localize the conventional rows; legacy mode-shaped
+  // defaults normalize on read.
   const options = [
+    { value: 'read-only', name: 'read-only' },
     { value: 'workspace-write', name: 'workspace-write' },
     { value: 'danger-full-access', name: 'danger-full-access' },
   ]
   const stored = OFFLINE_SETTINGS.permission.value.defaultPreset
-  const defaultPreset = stored === 'danger-full-access' || stored === 'yolo'
-    ? 'danger-full-access'
-    : 'workspace-write'
+  const defaultPreset = stored === 'read-only' || stored === 'plan'
+    ? 'read-only'
+    : stored === 'danger-full-access' || stored === 'yolo'
+      ? 'danger-full-access'
+      : 'workspace-write'
   return ok({ options, defaultOptions: options, defaultPreset })
 }
 

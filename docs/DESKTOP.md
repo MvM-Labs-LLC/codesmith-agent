@@ -280,14 +280,14 @@ Known limitations of the current implementation:
   the per-thread mode switches: `/mode <agent|plan|yolo|coordinator>`
   (argument demanded, misspellings fail loud with the valid spellings),
   `/plan [off|message]` and the `/yolo` shortcut, and `/permission
-  <workspace-write|danger-full-access>` (argument demanded) — each a
+  <read-only|workspace-write|danger-full-access>` (argument demanded) — each a
   `PATCH /v1/threads/{id}` of the `mode` field whose next turn applies the
   mode's toolset and approval policy. `/plan <message>` enters plan and
   hands the message (and any composer attachments) to the running turn as a
   steer, or starts a turn when the session is idle — upstream plan-mode's
-  own handler. A `/permission` switch while the
-  thread is in `plan` is refused with text pointing at `/plan off`, so the
-  preset picker cannot silently drop plan. The catalog also carries `/goal
+  own handler. `read-only` is plan's preset, so picking it enters plan;
+  picking another preset is an explicit switch out of plan. The catalog also
+  carries `/goal
   <objective> [budget: N]` and `/feedback <text>`, and the `/goal`, `/plan`,
   `/permission` and `/feedback` rows carry the vendored client's builtin
   definition ids (`@codesmith/command-goal`, `@codesmith/plan-mode`,
@@ -431,17 +431,16 @@ Known limitations of the current implementation:
   approval card stays allow/deny — and a plan-mode turn that never wrote a
   plan file submits no card.
 - The permission surfaces (`client-ui-permission-presets`) map the vendored
-  preset picker onto the thread mode through the general agent's two-preset table:
-  `workspace-write` (thread mode `agent`) and `danger-full-access`
-  (CodeSmith's `yolo`, keeping the picker's explicit risk confirmation). Plan
-  is not a preset: while the thread is in `plan` the projection reports the
-  derived `read-only`, and `coordinator` reports `custom`; neither is
-  advertised in the catalog nor pickable. `/permission
-  <workspace-write|danger-full-access>` joins `/mode` in the host command
-  catalog; a pick resolves to the mode the preset names and settles as the
-  same thread-mode `PATCH` (the `permissions` projection follows it), and a
-  pick made while the thread is in `plan` is refused with text pointing at
-  `/plan off` rather than silently leaving plan. The same PATCH carries
+  preset picker onto the thread mode through the general agent's three-preset table:
+  `read-only` (thread mode `plan`), `workspace-write` (thread mode `agent`)
+  and `danger-full-access` (CodeSmith's `yolo`, keeping the picker's explicit
+  risk confirmation); `coordinator` reports `custom` and stays out of the
+  catalog. `/permission <read-only|workspace-write|danger-full-access>` joins
+  `/mode` in the host command catalog; a pick resolves to the mode the preset
+  names and settles as the same thread-mode `PATCH` (the `permissions`
+  projection follows it). Picking `read-only` enters plan; picking another
+  preset is an explicit mode switch that leaves plan and drops the
+  plan-return stash. The same PATCH carries
   `auto_approve` (on for `yolo`/`coordinator`, off otherwise): the runtime's
   prompt assembly requires that pairing, and leaving full access for plan
   mode must still ask before exiting it. A thread left by an older build in
@@ -452,8 +451,8 @@ Known limitations of the current implementation:
   language switch applies on the next catalog fetch/reload. The General
   settings row's `permission.defaultPreset` lives in `desktop/settings.json`
   and defaults to `workspace-write`; `session/create` applies it to the new
-  thread (a legacy `agent`/`plan`/`yolo`/`coordinator` value normalizes on
-  read, and any other unknown value falls back to `workspace-write`).
+  thread (legacy `agent`/`yolo`/`plan` values normalize to their preset,
+  `coordinator` and any other unknown value fall back to `workspace-write`).
 - The `@` menu (`client-ui-reference`) lists workspace files and directories
   over `fileReferences/list`: an empty query lists the root, a path query
   lists that directory, and a bare fragment searches a bounded (50k) workspace

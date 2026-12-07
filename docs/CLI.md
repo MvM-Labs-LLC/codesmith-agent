@@ -82,10 +82,10 @@ Inside the REPL, `/help` is the live list of slash commands — typing `/`
 reports how many exist, `Tab` completes the name (press it twice to list the
 matches), and the dim text after the cursor previews what the match does.
 `/mode` switches the run mode and `/permission` switches the sandbox + approval
-preset (`workspace-write` or `danger-full-access`); `/plan` is a separate state,
-and `/plan off` leaves it and restores the preset you came from. While plan is
-active the preset reports `read-only` and `/permission` asks for `/plan off`
-first instead of quietly leaving plan. `/agent` and `/yolo` stay shortcuts for
+preset (`read-only`, `workspace-write`, or `danger-full-access`); `read-only` is
+plan's preset, so picking it enters plan, while another preset leaves plan
+explicitly. `/plan off` still leaves plan and restores the preset you came
+from. `/agent` and `/yolo` stay shortcuts for
 `/mode agent` and `/mode yolo`; `Shift+Tab` cycles the modes (`agent → plan →
 yolo`, plus `coordinator` while the experimental `coordinator_mode` feature is
 enabled). Commands layer

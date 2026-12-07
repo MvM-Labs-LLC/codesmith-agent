@@ -219,7 +219,7 @@ Next: [CLI.md](CLI.md) is the command and subcommand reference.
 ## 5. Modes
 
 CodeSmith runs under a permission preset — the sandbox + approval bundle —
-and separately has three visible modes:
+and the presets correspond to the visible modes:
 
 | Mode | Use it for | Default posture |
 | --- | --- | --- |
@@ -228,9 +228,10 @@ and separately has three visible modes:
 | YOLO | Trusted repos where you want automatic execution | Auto-approval and trust |
 | Coordinator | Routing multi-worker work: you orchestrate, workers execute | Auto-approval for workers; a ticket board tracks each delegation (see [SUBAGENTS.md](SUBAGENTS.md)) |
 
-Only agent and yolo are permission presets (`workspace-write` and
-`danger-full-access`); plan is its own state, and coordinator an experimental
-fourth mode. Switch modes in the REPL directly:
+All three visible postures are permission presets: `read-only` (plan),
+`workspace-write` (agent), and `danger-full-access` (yolo); coordinator is an
+experimental fourth mode and not a permission. Switch modes in the REPL
+directly:
 
 ```text
 /mode plan
@@ -238,10 +239,11 @@ fourth mode. Switch modes in the REPL directly:
 /mode yolo
 ```
 
-Switch the permission preset the same way, and leave plan mode with `/plan
-off`:
+Switch the permission preset the same way (`read-only` enters plan), and leave
+plan mode with `/plan off`:
 
 ```text
+/permission read-only
 /permission workspace-write
 /permission danger-full-access
 /plan off
@@ -249,8 +251,8 @@ off`:
 
 (`/agent` and `/yolo` are shortcuts for the matching `/mode` value; a bare
 `/mode` prints the current mode. A bare `/permission` prints the current
-preset, and switching it while plan is active is refused — run `/plan off`
-first.) `Shift+Tab` at the prompt
+preset; picking another preset while plan is active leaves plan.) `Shift+Tab`
+at the prompt
 cycles the same modes without typing a command — `agent → plan → yolo`, with
 `coordinator` as a fourth stop while the experimental `coordinator_mode`
 feature is enabled. The switch applies to the next message you send, and the
@@ -309,9 +311,10 @@ YOLO mode is for trusted workspaces where you intentionally want the model to
 act without stopping for approvals. Do not use it in a repository you do not
 trust.
 
-Modes are separate from model routing and from the permission preset. `/mode`
+Model routing is separate from the mode and permission preset. `/mode`
 switches the visible mode, `/permission` switches the sandbox + approval
-bundle, while `/model auto` controls model and thinking selection for turns.
+bundle (`read-only` selects plan), while `/model auto` controls model and
+thinking selection for turns.
 
 You can also change approval behavior from `/config` by editing the approval
 mode. Use this only when you understand how it changes tool execution.
@@ -330,7 +333,7 @@ Common commands for first-time users:
 | Command | Use |
 | --- | --- |
 | `/mode` | Switch between agent, plan, yolo, and coordinator modes (`/agent`, `/yolo` are shortcuts) |
-| `/permission` | Show or switch the sandbox + approval preset (`workspace-write`, `danger-full-access`); `/plan` toggles plan mode, `/plan off` leaves it |
+| `/permission` | Show or switch the sandbox + approval preset (`read-only`, `workspace-write`, `danger-full-access`); `read-only` enters plan, `/plan off` leaves it |
 | `/preset` | Show, switch, export, or drop the preset tier (`/preset simple`, `/preset list`, `/preset export <name>`, `/preset off`) |
 | `/model` | Select a model or use `/model auto` |
 | `/models` | List live models from the active endpoint |

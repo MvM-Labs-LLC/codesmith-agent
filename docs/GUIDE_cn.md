@@ -181,7 +181,7 @@ files yet. Return the likely cause, evidence, and a proposed patch plan.
 
 ## 5. 模式
 
-CodeSmith 在一个**权限预设**（沙箱 + 审批组合）下运行，另外有三个可见模式：
+CodeSmith 在一个**权限预设**（沙箱 + 审批组合）下运行，预设与可见模式一一对应：
 
 | 模式 | 用途 | 默认姿态 |
 | --- | --- | --- |
@@ -190,8 +190,9 @@ CodeSmith 在一个**权限预设**（沙箱 + 审批组合）下运行，另外
 | YOLO | 你希望自动执行的受信任仓库 | 自动审批与信任 |
 | Coordinator | 多 worker 路由：会话编排、worker 执行 | worker 自动审批；ticket 看板跟踪每次委派（见 [SUBAGENTS_cn.md](SUBAGENTS_cn.md)） |
 
-只有 agent 与 yolo 是权限预设（`workspace-write` 与 `danger-full-access`）；
-plan 是独立状态，coordinator 是实验性的第四种模式。在 REPL 中直接切换模式：
+三个可见姿态都是权限预设：`read-only`（plan）、`workspace-write`（agent）
+与 `danger-full-access`（yolo）；coordinator 是实验性的第四种模式，不是权限。
+在 REPL 中直接切换模式：
 
 ```text
 /mode plan
@@ -199,16 +200,17 @@ plan 是独立状态，coordinator 是实验性的第四种模式。在 REPL 中
 /mode yolo
 ```
 
-权限预设同样直接切换，退出计划模式则用 `/plan off`：
+权限预设同样直接切换（`read-only` 会进入计划模式），退出计划模式则用 `/plan off`：
 
 ```text
+/permission read-only
 /permission workspace-write
 /permission danger-full-access
 /plan off
 ```
 
 （`/agent`、`/yolo` 分别是对应 `/mode` 取值的快捷方式；不带参数的 `/mode`
-打印当前模式。不带参数的 `/permission` 打印当前预设；计划态下切换预设会被拒绝 —— 请先 `/plan off`。）在提示符下按 `Shift+Tab` 不必输入命令即可循环同样的模式——依次经过 `agent → plan → yolo`，实验性 `coordinator_mode` 功能开启时 `coordinator` 是第四站。切换对下一条发送的消息生效，提示符上方状态行的 `🚥` 段显示当前所在模式——这一段是原地更新的：按键不打印任何东西，正在输入的草稿文字与光标都留在原处。
+打印当前模式。不带参数的 `/permission` 打印当前预设；计划态下选择其他预设会显式退出计划。）在提示符下按 `Shift+Tab` 不必输入命令即可循环同样的模式——依次经过 `agent → plan → yolo`，实验性 `coordinator_mode` 功能开启时 `coordinator` 是第四站。切换对下一条发送的消息生效，提示符上方状态行的 `🚥` 段显示当前所在模式——这一段是原地更新的：按键不打印任何东西，正在输入的草稿文字与光标都留在原处。
 
 在不熟悉的仓库中，Plan 模式是最安全的起点。它用于检查和决策，而不是文件编辑。它可以派发只读子代理并行调查多个区域——或多个仓库；每个子代理都被限制在只读工具内，工作区之外的目录需要先用 `/trust add <path>` 授权（见 `docs/SUBAGENTS.md` 的 "Working across repositories"）。
 
@@ -222,8 +224,8 @@ Agent 模式是大多数贡献工作的默认模式。在 REPL 里，CodeSmith �
 
 YOLO 模式适用于你有意让模型不停下来等待审批就行动的受信任工作区。不要在你不信任的仓库中使用它。
 
-模式与模型路由、权限预设都是分开的。`/mode` 切换可见模式，`/permission`
-切换沙箱 + 审批组合，而 `/model auto` 控制每轮的模型和思考级别选择。
+模型路由与模式、权限预设是分开的。`/mode` 切换可见模式，`/permission`
+切换沙箱 + 审批组合（`read-only` 会选中 plan），而 `/model auto` 控制每轮的模型和思考级别选择。
 
 你还可以在 `/config` 中通过编辑审批模式来更改审批行为。只有当你理解它如何改变工具执行时才使用。
 
@@ -238,7 +240,7 @@ YOLO 模式适用于你有意让模型不停下来等待审批就行动的受信
 | 命令 | 用途 |
 | --- | --- |
 | `/mode` | 在 agent、plan、yolo、coordinator 模式间切换（`/agent`、`/yolo` 为快捷方式） |
-| `/permission` | 查看或切换沙箱 + 审批预设（`workspace-write`、`danger-full-access`）；`/plan` 切换计划模式，`/plan off` 退出 |
+| `/permission` | 查看或切换沙箱 + 审批预设（`read-only`、`workspace-write`、`danger-full-access`）；`read-only` 进入计划模式，`/plan off` 退出 |
 | `/preset` | 查看、切换、导出或去掉配置档（`/preset simple`、`/preset list`、`/preset export <name>`、`/preset off`） |
 | `/model` | 选择模型，或使用 `/model auto` |
 | `/models` | 列出活动端点的实时模型 |

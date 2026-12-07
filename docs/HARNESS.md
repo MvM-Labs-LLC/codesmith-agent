@@ -115,19 +115,20 @@ Three modes control the action space: plan is read-only, agent gates
 destructive operations behind approval, and yolo auto-approves in trusted
 workspaces. The user-facing control surface follows the general agent's split: a
 **permission preset** names the sandbox + approval bundle a session runs
-under, and **plan** is a separate collaboration state rather than a third
-preset. Two presets are selectable — `workspace-write` (agent mode) and
-`danger-full-access` (yolo, keeping its trust + auto-approve posture) — and
-`/permission` switches them by switching the session mode, which stays the
-mechanism that picks the toolset and approval policy. Plan is enforced as
-before (read-only tools, no writes) and projects as `read-only`, a derived
-value outside the selectable table; a permission switch while plan is active
-is refused rather than silently leaving it, and `/plan off` (or an approved
-`exit_plan_mode`) restores the mode the session came from. `coordinator`
-remains an experimental orchestrator-only mode behind the `coordinator_mode`
-feature and projects as `custom` — it is not a permission either. A persisted
-preset value from an older build (`agent`/`plan`/`yolo`/`coordinator`)
-normalizes to the two presets on read.
+under. Three presets are selectable — `read-only` (plan mode),
+`workspace-write` (agent mode) and `danger-full-access` (yolo, keeping its
+trust + auto-approve posture) — and `/permission` switches them by switching
+the session mode, which stays the mechanism that picks the toolset and
+approval policy. Plan is enforced as before (read-only tools, no writes) and
+projects as `read-only`, the preset that selects it: picking `read-only`
+enters plan, while another preset is an explicit switch that leaves it, and
+`/plan off` (or an approved `exit_plan_mode`) restores the mode the session
+came from. `coordinator` remains an experimental orchestrator-only mode
+behind the `coordinator_mode` feature and projects as `custom` — it is not a
+permission. A persisted preset value from an older build
+(`agent`/`plan`/`yolo`/`coordinator`) normalizes to a selectable preset on
+read (`plan` is `read-only`; `coordinator` and unknown values are
+`workspace-write`).
 
 OS-level sandboxing is enforced on macOS (Seatbelt) and on
 Linux via bubblewrap when installed, with the Landlock ruleset as the
