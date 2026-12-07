@@ -221,6 +221,18 @@ pub struct ToolContext {
     /// Whether tools should auto-approve without safety checks (YOLO mode).
     /// When true, command safety analysis is skipped for shell execution.
     pub auto_approve: bool,
+    /// Whether this turn's posture lets a workspace-confined file write run
+    /// without a prompt: the host opted in
+    /// ([`crate::engine_config::EngineConfig::unprompted_workspace_writes`])
+    /// and the approval posture is `Suggest`. Decided per call by
+    /// [`Self::is_unprompted_workspace_write`], which also names what keeps
+    /// its prompt.
+    pub unprompted_workspace_writes: bool,
+    /// Root of the active worktree session (`enter_worktree`), `None` in the
+    /// main tree. A worktree's files sit under `<workspace>/.codesmith/worktrees/`,
+    /// which is agent control plane by name, so the project-content check
+    /// reads a path under this root relative to it.
+    pub worktree_root: Option<PathBuf>,
     /// Effective feature flag set for the running session.
     pub features: Features,
     /// Pre-write parse gate for file-editing tools (P0-1). When `true`
@@ -354,6 +366,8 @@ impl ToolContext {
             shell_network_denied_hint: None,
             mode: AppMode::Agent,
             auto_approve: false,
+            unprompted_workspace_writes: false,
+            worktree_root: None,
             features: Features::with_defaults(),
             parse_gate: true,
             state_namespace: "workspace".to_string(),
@@ -567,6 +581,54 @@ impl ToolContext {
             Err(ToolError::PathEscape { path }) => Some(path),
             _ => None,
         }
+    }
+
+    /// Whether `raw` names an ordinary project file this turn may write
+    /// without a prompt: the posture allows it
+    /// ([`Self::unprompted_workspace_writes`]), `resolve_path` accepts the
+    /// path and it lands inside the workspace — the active worktree included,
+    /// read relative to its own root — and nothing below that root is agent
+    /// control plane or `.git`
+    /// ([`codesmith_sandbox::runtime::is_agent_control_plane`]).
+    ///
+    /// Everything else answers `false` and keeps its prompt: a path outside
+    /// the workspace or under a trusted external root, a path `resolve_path`
+    /// refuses, `AGENTS.md`, `.claude/`, `.git/hooks/*`.
+    ///
+    /// Known limitation: the containment is resolved here and not re-checked
+    /// when the tool writes — the same TOCTOU window [`Self::resolve_path`]
+    /// documents for every workspace path.
+    #[must_use]
+    pub fn is_unprompted_workspace_write(&self, raw: &str) -> bool {
+        if !self.unprompted_workspace_writes {
+            return false;
+        }
+        let Ok(resolved) = self.resolve_path(raw) else {
+            return false;
+        };
+        let workspace = normalize_path(
+            &self
+                .workspace
+                .canonicalize()
+                .unwrap_or_else(|_| self.workspace.clone()),
+        );
+        if !resolved.starts_with(&workspace) {
+            return false;
+        }
+        // The worktree is the project root of a worktree session; a path
+        // outside it (the main tree's own files) reads relative to the
+        // workspace as usual.
+        let worktree = self.worktree_root.as_deref().map(|root| {
+            normalize_path(&root.canonicalize().unwrap_or_else(|_| root.to_path_buf()))
+        });
+        let root = worktree
+            .as_deref()
+            .filter(|root| resolved.starts_with(root))
+            .unwrap_or(&workspace);
+        resolved.strip_prefix(root).is_ok_and(|relative| {
+            !relative.as_os_str().is_empty()
+                && !codesmith_sandbox::runtime::is_agent_control_plane(relative)
+        })
     }
 
     /// Attach an LSP manager so that read-only navigation (`lsp_navigate`,

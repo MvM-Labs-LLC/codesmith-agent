@@ -3465,6 +3465,9 @@ impl RuntimeThreadManager {
             // monitor below: the monitor owns the engine's event channel
             // while no client turn is running.
             idle_wake: true,
+            // Runtime-API clients supervise approvals over the event stream;
+            // a workspace write still asks them.
+            unprompted_workspace_writes: false,
             turn_executor: self.config.turn_executor_id(),
             rhai_loop: self.config.rhai_loop_settings(),
             notes_path: self.config.notes_path(),

@@ -651,6 +651,31 @@ impl ToolSpec for FailClosedTool {
     }
 }
 
+/// Whether `name` is one of the tools whose whole effect is text written to
+/// a workspace-resolved file — the writers the read-before-edit gate tracks.
+fn is_workspace_file_write(name: &str) -> bool {
+    matches!(
+        name,
+        super::tool_catalog::APPLY_PATCH_NAME
+            | super::tool_catalog::EDIT_FILE_NAME
+            | "fim_edit"
+            | super::tool_catalog::WRITE_FILE_NAME
+    )
+}
+
+/// Whether every path `input` names is an ordinary project file the posture
+/// may write unprompted ([`ToolContext::is_unprompted_workspace_write`]). A
+/// call naming no path, or one path the rule refuses, keeps its prompt — the
+/// fail-closed reading the batch classifier gives a writer with no resolvable
+/// target.
+fn workspace_write_confined(context: &ToolContext, name: &str, input: &Value) -> bool {
+    let paths = super::freshness::target_paths(name, input);
+    !paths.is_empty()
+        && paths
+            .iter()
+            .all(|raw| context.is_unprompted_workspace_write(raw))
+}
+
 // === ToolDispatcher bridge ===
 //
 // `impl ToolDispatcher for ToolRegistry` delegates to the registry's
@@ -719,7 +744,19 @@ impl ToolDispatcher for ToolRegistry {
         if spec.escaped_path_for_input(input, self.context()).is_some() {
             return Some(ApprovalRequirement::Required);
         }
-        Some(spec.approval_requirement_for_input(input, self.context()))
+        let requirement = spec.approval_requirement_for_input(input, self.context());
+        // The Agent posture's standing rule: a workspace file write whose
+        // every target is an ordinary project file runs unprompted where the
+        // host opted in. The tool's own answer still wins — a per-input
+        // upgrade to `Required`, a replacement's rewrite — because only a
+        // plain `Suggest` is relaxed here.
+        if requirement == ApprovalRequirement::Suggest
+            && is_workspace_file_write(name)
+            && workspace_write_confined(self.context(), name, input)
+        {
+            return Some(ApprovalRequirement::Auto);
+        }
+        Some(requirement)
     }
 
     fn auto_approve(&self) -> bool {
@@ -1266,6 +1303,150 @@ mod tests {
         let mut suggested: Vec<&str> = suggested.iter().map(|t| t.name()).collect();
         suggested.sort_unstable();
         assert_eq!(suggested, vec!["needs_approval", "suggests_approval"]);
+    }
+
+    fn workspace_write_registry() -> (tempfile::TempDir, ToolRegistry) {
+        let workspace = tempfile::tempdir().expect("tempdir");
+        let mut registry = ToolRegistry::new(ToolContext::new(workspace.path().to_path_buf()));
+        for (name, requirement) in [
+            ("edit_file", ApprovalRequirement::Suggest),
+            ("write_file", ApprovalRequirement::Suggest),
+            ("apply_patch", ApprovalRequirement::Suggest),
+            ("fim_edit", ApprovalRequirement::Suggest),
+            ("pandoc", ApprovalRequirement::Suggest),
+            ("exec_shell", ApprovalRequirement::Required),
+        ] {
+            registry.register(Arc::new(ApprovalProbe { name, requirement }));
+        }
+        registry.context_mut().unprompted_workspace_writes = true;
+        (workspace, registry)
+    }
+
+    /// A workspace file write runs unprompted under the posture that allows
+    /// it — the standing rule of the REPL's Agent mode — and nothing else
+    /// moves: another `Suggest` tool and a `Required` one keep their level.
+    #[test]
+    fn workspace_file_writes_run_unprompted_under_the_posture() {
+        let (_workspace, registry) = workspace_write_registry();
+        let diff = |path: &str| {
+            serde_json::json!({
+                "patch": format!("--- a/{path}\n+++ b/{path}\n@@ -1 +1 @@\n-old\n+new\n")
+            })
+        };
+        for (name, input) in [
+            ("edit_file", serde_json::json!({"path": "src/lib.rs"})),
+            (
+                "write_file",
+                serde_json::json!({"path": "docs/new.md", "content": "x"}),
+            ),
+            ("fim_edit", serde_json::json!({"path": "src/lib.rs"})),
+            ("apply_patch", diff("src/lib.rs")),
+        ] {
+            assert_eq!(
+                registry.approval_requirement_for(name, &input),
+                Some(ApprovalRequirement::Auto),
+                "{name}"
+            );
+        }
+        assert_eq!(
+            registry.approval_requirement_for("pandoc", &serde_json::json!({"path": "docs/a.md"})),
+            Some(ApprovalRequirement::Suggest),
+            "the rule is the workspace writers'"
+        );
+        assert_eq!(
+            registry.approval_requirement_for("exec_shell", &serde_json::json!({"command": "ls"})),
+            Some(ApprovalRequirement::Required)
+        );
+    }
+
+    /// Without the posture every write still asks: the library default, and
+    /// what ACP, the runtime API and headless runs keep.
+    #[test]
+    fn workspace_file_writes_ask_unless_the_host_opted_in() {
+        let workspace = tempfile::tempdir().expect("tempdir");
+        let mut registry = ToolRegistry::new(ToolContext::new(workspace.path().to_path_buf()));
+        registry.register(Arc::new(ApprovalProbe {
+            name: "edit_file",
+            requirement: ApprovalRequirement::Suggest,
+        }));
+        assert!(
+            !registry.context().unprompted_workspace_writes,
+            "off by default"
+        );
+        assert_eq!(
+            registry
+                .approval_requirement_for("edit_file", &serde_json::json!({"path": "src/lib.rs"})),
+            Some(ApprovalRequirement::Suggest)
+        );
+    }
+
+    /// What keeps its prompt under the rule: agent control plane, `.git`, a
+    /// path outside the workspace or naming nothing, and a patch with one
+    /// gated target.
+    #[test]
+    fn control_plane_and_outside_paths_keep_their_prompt() {
+        let (workspace, registry) = workspace_write_registry();
+        let edit = |path: &str| {
+            registry.approval_requirement_for("edit_file", &serde_json::json!({"path": path}))
+        };
+        for path in [
+            "AGENTS.md",
+            "docs/CLAUDE.md",
+            ".claude/settings.json",
+            ".codesmith/config.toml",
+            "skills/release/SKILL.md",
+            ".git/hooks/pre-commit",
+            ".git/config",
+        ] {
+            assert_eq!(edit(path), Some(ApprovalRequirement::Suggest), "{path}");
+        }
+        // A case variant reaches the file on a case-folding filesystem: every
+        // spelling of a control-plane name keeps the prompt.
+        std::fs::write(workspace.path().join("AGENTS.md"), "guidance").expect("write");
+        assert_eq!(edit("agents.md"), Some(ApprovalRequirement::Suggest));
+        // Outside the workspace the tool's own path question stands; a path
+        // that names nothing is never unprompted.
+        assert_eq!(
+            edit("../../elsewhere.rs"),
+            Some(ApprovalRequirement::Suggest)
+        );
+        assert_eq!(edit(""), Some(ApprovalRequirement::Suggest));
+
+        let mixed = serde_json::json!({
+            "patch": "--- a/src/lib.rs\n+++ b/src/lib.rs\n@@ -1 +1 @@\n-old\n+new\n\
+                      --- a/.git/config\n+++ b/.git/config\n"
+        });
+        assert_eq!(
+            registry.approval_requirement_for("apply_patch", &mixed),
+            Some(ApprovalRequirement::Suggest),
+            "one gated target keeps the whole patch behind the gate"
+        );
+    }
+
+    /// A worktree session writes inside `<workspace>/.codesmith/worktrees/`,
+    /// which is control plane by name: under its own root those files are
+    /// project content, and its control plane is still read.
+    #[test]
+    fn an_active_worktree_is_project_content() {
+        let (workspace, mut registry) = workspace_write_registry();
+        let nested = serde_json::json!({"path": ".codesmith/worktrees/fix/src/lib.rs"});
+        assert_eq!(
+            registry.approval_requirement_for("edit_file", &nested),
+            Some(ApprovalRequirement::Suggest),
+            "outside a worktree session that is a write into `.codesmith/`"
+        );
+
+        let worktree = workspace.path().join(".codesmith/worktrees/fix");
+        std::fs::create_dir_all(&worktree).expect("worktree dir");
+        registry.context_mut().worktree_root = Some(worktree.clone());
+        registry.context_mut().cwd = worktree;
+        let edit = |path: &str| {
+            registry.approval_requirement_for("edit_file", &serde_json::json!({"path": path}))
+        };
+        assert_eq!(edit("src/lib.rs"), Some(ApprovalRequirement::Auto));
+        for path in [".git", ".claude/skills/release/SKILL.md", "AGENTS.md"] {
+            assert_eq!(edit(path), Some(ApprovalRequirement::Suggest), "{path}");
+        }
     }
 
     #[test]

@@ -54,6 +54,9 @@ prompt 都携带该选择，活动引擎还会收到 `Op::SetModel`，压缩窗�
 
 **模式。** 只提供 `agent` 与 `plan`。刻意不提供自动批准模式：需要监督审批的
 客户端必须能继续看到审批。`yolo` 与 `coordinator` 仍由 CodeSmith 配置控制。
+这里的 agent 模式对每次文件写入都会询问，这一点与 REPL 不同——REPL 里对工作区
+普通文件的写入直接执行（见 [GUIDE_cn.md](GUIDE_cn.md)“模式”一节）：该规则由宿主
+选择开启，只有 REPL 打开。
 
 **命令。** `available_commands_update` 广告 `compact`；把 `/compact` 作为
 prompt 发送会执行手动压缩而不是模型回合，压缩完成时 prompt 才应答。

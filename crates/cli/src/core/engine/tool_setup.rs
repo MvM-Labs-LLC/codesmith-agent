@@ -68,7 +68,7 @@ pub(super) fn build_tool_context_for(
     {
         trusted_external_paths.push(clipboard_images_dir);
     }
-    let ctx = ToolContext::with_auto_approve(
+    let mut ctx = ToolContext::with_auto_approve(
         session.workspace.clone(),
         session.trust_mode,
         session.notes_path.clone(),
@@ -79,6 +79,12 @@ pub(super) fn build_tool_context_for(
     .with_state_namespace(session.id.clone())
     .with_features(config.features.clone())
     .with_parse_gate(config.parse_gate);
+    // The Agent posture's standing rule on file writes rides the context only
+    // where the host opted in and the posture still asks: `never` keeps its
+    // prompt for writes, as it does today.
+    ctx.unprompted_workspace_writes = config.unprompted_workspace_writes
+        && mode == AppMode::Agent
+        && session.approval_mode == codesmith_agent::mode::ApprovalMode::Suggest;
     // A missing shell manager degrades to a runtime tool failure for
     // shell-backed tools instead of a panic in the per-turn request path —
     // `new_impl` seeds it, but any host/test path that skips `new_impl`
@@ -109,7 +115,9 @@ pub(super) fn build_tool_context_for(
     {
         let wt_state = config.worktree_state.lock().unwrap();
         if wt_state.active && wt_state.worktree_path.is_some() {
-            ctx = ctx.with_cwd(wt_state.worktree_path.clone().unwrap());
+            let worktree_path = wt_state.worktree_path.clone().unwrap();
+            ctx = ctx.with_cwd(worktree_path.clone());
+            ctx.worktree_root = Some(worktree_path);
         } else {
             ctx = ctx.with_cwd(session.cwd.clone());
         }

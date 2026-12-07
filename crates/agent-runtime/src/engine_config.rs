@@ -165,6 +165,15 @@ pub struct EngineConfig {
     /// event channel's intentional backpressure. The REPL and the runtime
     /// API threads turn it on.
     pub idle_wake: bool,
+    /// Host opt-in for the Agent posture's standing rule on file writes: a
+    /// workspace-confined write by `edit_file`, `write_file`, `apply_patch` or
+    /// `fim_edit` runs without a prompt while the approval posture is
+    /// `Suggest`. Off by default, and only the REPL turns it on — ACP and the
+    /// runtime API keep asking so a client that supervises approvals sees
+    /// every one (`docs/ACP.md`), and headless runs keep denying gated calls
+    /// without `--auto`. What keeps its prompt under the rule is
+    /// [`crate::tools::spec::ToolContext::is_unprompted_workspace_write`].
+    pub unprompted_workspace_writes: bool,
     /// Host-provided open-ticket digest for coordinator mode's first
     /// request of a turn (the Router's board). `None` outside hosts that
     /// run coordinator sessions with a ticket store (the REPL and runtime
@@ -450,6 +459,7 @@ impl Default for EngineConfig {
             plan_mode_state: new_shared_plan_mode_state(),
             goal_state: new_shared_goal_state(),
             idle_wake: false,
+            unprompted_workspace_writes: false,
             worktree_state: new_shared_worktree_session_state(),
             max_spawn_depth: DEFAULT_MAX_SPAWN_DEPTH,
             network_policy: None,

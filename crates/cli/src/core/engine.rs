@@ -2119,6 +2119,10 @@ pub(crate) fn headless_engine_config(
         // ACP turns it on per session (its pump pairs a prompt with its own
         // turn, skipping synthesized ones).
         idle_wake: false,
+        // Headless and ACP sessions keep asking for every write: a client
+        // that supervises approvals sees them all, and exec without `--auto`
+        // keeps denying gated calls.
+        unprompted_workspace_writes: false,
         turn_executor: config.turn_executor_id(),
         rhai_loop: config.rhai_loop_settings(),
         notes_path: config.notes_path(),

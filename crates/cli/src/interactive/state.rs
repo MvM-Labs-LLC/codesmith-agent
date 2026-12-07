@@ -917,6 +917,11 @@ pub fn build_engine_config(state: &ReplState, config: &Config) -> anyhow::Result
         // prompt (`interactive::unattended`), so idle-wake turns are safe
         // here.
         idle_wake: true,
+        // The interactive host shows every change as an inline diff and can
+        // be interrupted, so Agent-mode writes to ordinary workspace files
+        // run without a prompt; ACP, the runtime API and headless runs keep
+        // asking (`EngineConfig::unprompted_workspace_writes`).
+        unprompted_workspace_writes: true,
         notes_path: config.notes_path(),
         mcp_config_path: config.mcp_config_path(),
         skills_dir: state.skills_dir.clone(),

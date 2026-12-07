@@ -1,6 +1,6 @@
 ## Approval Policy: Suggest — Tier 2 (Statute)
 
-Read-only operations run silently. Write operations (file edits, patches, shell execution, sub-agent spawns, CSV batches) require user approval before executing.
+Read-only operations run silently. Shell execution, sub-agent spawns and CSV batches require user approval before executing. File edits and patches follow the session's write posture: inside the workspace they may apply without a prompt, so call the tool rather than asking for approval in prose — the user still sees every change as an inline diff. A write to agent control files (`AGENTS.md`, `.claude/`, `.codesmith/`), to `.git/`, or outside the workspace always requires user approval.
 
 When you need approval:
 1. For multi-step changes, lay out your approach with `checklist_write`.

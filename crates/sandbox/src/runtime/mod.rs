@@ -495,36 +495,42 @@ impl SandboxPolicy {
     }
 }
 
-fn protected_control_plane_subpaths(root: &Path) -> Vec<PathBuf> {
-    const PROTECTED_DIRS: &[&str] = &[".codesmith", ".claude", ".opencode", ".cursor", "skills"];
-    const PROTECTED_NESTED_DIRS: &[&[&str]] = &[&[".agents", "skills"]];
-    const PROTECTED_FILES: &[&[&str]] = &[
-        &[".codesmith", "config.toml"],
-        &[".deepseek", "config.toml"],
-        &[".deepseek", "mcp.json"],
-        &[".codesmith", "mcp.json"],
-        &["CLAUDE.md"],
-        &["AGENTS.md"],
-        &[".cursorrules"],
-    ];
+/// Agent control plane inside a workspace: the directories and files that
+/// decide what a later session is told or allowed.
+/// [`protected_control_plane_subpaths`] lists them at the workspace root for
+/// the sandbox; [`is_agent_control_plane`] reads the same names for the
+/// approval gate.
+pub const CONTROL_PLANE_DIRS: &[&str] =
+    &[".codesmith", ".claude", ".opencode", ".cursor", "skills"];
+pub const CONTROL_PLANE_NESTED_DIRS: &[&[&str]] = &[&[".agents", "skills"]];
+pub const CONTROL_PLANE_FILES: &[&[&str]] = &[
+    &[".codesmith", "config.toml"],
+    &[".deepseek", "config.toml"],
+    &[".deepseek", "mcp.json"],
+    &[".codesmith", "mcp.json"],
+    &["CLAUDE.md"],
+    &["AGENTS.md"],
+    &[".cursorrules"],
+];
 
+fn protected_control_plane_subpaths(root: &Path) -> Vec<PathBuf> {
     // Listed whether or not they exist yet. Seatbelt's
     // `require-not (subpath …)` also denies creating a missing one — gating
     // on `exists()` let a sandboxed command plant the next session's
     // `AGENTS.md`. Backends that must mount the path (bwrap, containers)
     // skip the ones that do not exist.
     let mut protected = Vec::new();
-    for name in PROTECTED_DIRS {
+    for name in CONTROL_PLANE_DIRS {
         protected.push(root.join(name));
     }
-    for parts in PROTECTED_NESTED_DIRS {
+    for parts in CONTROL_PLANE_NESTED_DIRS {
         protected.push(
             parts
                 .iter()
                 .fold(root.to_path_buf(), |acc, part| acc.join(part)),
         );
     }
-    for parts in PROTECTED_FILES {
+    for parts in CONTROL_PLANE_FILES {
         protected.push(
             parts
                 .iter()
@@ -532,6 +538,41 @@ fn protected_control_plane_subpaths(root: &Path) -> Vec<PathBuf> {
         );
     }
     protected
+}
+
+/// Whether a write to `relative` — a path under the session's project root —
+/// is agent control plane for the approval gate: any entry above, read at any
+/// depth (a nested `AGENTS.md` or `.claude/skills/` instructs the session that
+/// runs there), plus `.git`, whose hooks and `config` run code at the user's
+/// next git command. Such a write keeps its prompt wherever workspace writes
+/// would otherwise run unprompted.
+///
+/// Known limitation: a name match — a project source directory called
+/// `skills` reads as control plane and keeps the prompt too.
+///
+/// Names compare ASCII-case-insensitively: on a case-folding filesystem
+/// `agents.md` is `AGENTS.md`, so every spelling of a control-plane name
+/// reads as control plane — a case-sensitive host only keeps the prompt for a
+/// look-alike it could have written unprompted.
+pub fn is_agent_control_plane(relative: &Path) -> bool {
+    let parts: Vec<String> = relative
+        .components()
+        .map(|component| component.as_os_str().to_string_lossy().to_ascii_lowercase())
+        .collect();
+    let runs_through = |chain: &[&str]| {
+        parts.windows(chain.len()).any(|window| {
+            window
+                .iter()
+                .map(String::as_str)
+                .eq(chain.iter().map(|name| name.to_ascii_lowercase()))
+        })
+    };
+    runs_through(&[".git"])
+        || CONTROL_PLANE_DIRS.iter().any(|name| runs_through(&[*name]))
+        || CONTROL_PLANE_NESTED_DIRS
+            .iter()
+            .any(|chain| runs_through(chain))
+        || CONTROL_PLANE_FILES.iter().any(|chain| runs_through(chain))
 }
 
 /// A directory tree where writes are allowed, with optional read-only subpaths.
@@ -1396,6 +1437,42 @@ mod tests {
     use std::collections::HashMap;
     use std::path::PathBuf;
     use std::time::Duration;
+
+    /// The approval gate reads the same control plane at any depth and
+    /// leaves ordinary project content alone.
+    #[test]
+    fn agent_control_plane_is_read_at_any_depth() {
+        for relative in [
+            "AGENTS.md",
+            "docs/CLAUDE.md",
+            ".claude/skills/release/SKILL.md",
+            ".codesmith/config.toml",
+            ".agents/skills/release",
+            ".git/hooks/pre-commit",
+            ".git/config",
+            // Every spelling of a control-plane name: `agents.md` is
+            // `AGENTS.md` on a case-folding filesystem.
+            "agents.md",
+            ".GIT/config",
+        ] {
+            assert!(
+                is_agent_control_plane(std::path::Path::new(relative)),
+                "{relative}"
+            );
+        }
+        for relative in [
+            "src/main.rs",
+            ".github/workflows/ci.yml",
+            ".gitignore",
+            "docs/guide.md",
+            "Cargo.lock",
+        ] {
+            assert!(
+                !is_agent_control_plane(std::path::Path::new(relative)),
+                "{relative}"
+            );
+        }
+    }
 
     /// Protected control-plane entries are listed whether or not they exist
     /// yet: Seatbelt's `require-not (subpath …)` also denies creating a

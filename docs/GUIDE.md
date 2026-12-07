@@ -224,7 +224,7 @@ and separately has three visible modes:
 | Mode | Use it for | Default posture |
 | --- | --- | --- |
 | Plan | Exploration, design, and review before changes | Read-only investigation |
-| Agent | Normal multi-step coding work | Tool use with approval gates |
+| Agent | Normal multi-step coding work | Workspace file writes run unprompted; shell and everything else behind approval gates |
 | YOLO | Trusted repos where you want automatic execution | Auto-approval and trust |
 | Coordinator | Routing multi-worker work: you orchestrate, workers execute | Auto-approval for workers; a ticket board tracks each delegation (see [SUBAGENTS.md](SUBAGENTS.md)) |
 
@@ -293,8 +293,17 @@ switch from you: while it is open, writes and shell are refused call by call
 `exit_plan_mode` — which you approve like any plan — lifts the refusal
 immediately, so the same turn goes on to implement.
 
-Agent mode is the default for most contribution work. It lets CodeSmith read,
-run checks, and edit files while keeping risky actions behind approval gates.
+Agent mode is the default for most contribution work. In the REPL it lets
+CodeSmith read, run checks, and edit files in the workspace without a prompt:
+`edit_file`, `write_file`, `apply_patch` and `fim_edit` run unprompted while
+every path they name is an ordinary file inside the workspace — the active
+worktree included — and you follow each change as an inline diff. The prompt
+stays for everything else: shell commands, sub-agent spawns, a path outside the
+workspace, and the files that decide what later sessions are told or allowed
+(`AGENTS.md`, `CLAUDE.md`, `.claude/`, `.codesmith/`, `skills/`, and `.git/`,
+whose hooks and config run code at your next git command). ACP sessions, the
+runtime API and `codesmith exec` keep asking for every write — a client that
+supervises approvals has to see them.
 
 YOLO mode is for trusted workspaces where you intentionally want the model to
 act without stopping for approvals. Do not use it in a repository you do not
@@ -405,7 +414,9 @@ tool never silences a different tool's prompt; answer it once per tool you are
 happy to stop being asked about. `[e]` is always the exact call: that one
 invocation is denied and nothing else. `[a]` and `[e]` last until the process
 exits; `/permissions allow <command prefix>` is the form written to
-`~/.codesmith/approvals.toml` that survives a restart.
+`~/.codesmith/approvals.toml` that survives a restart. A workspace write that
+runs unprompted in Agent mode is not an approval decision and leaves no entry:
+the tool call and its diff are in the transcript.
 
 `[o] yolo` answers this one call *and* switches the session into the YOLO
 posture — the same `/yolo`: shell, trust, and auto-approve on, so no later gate

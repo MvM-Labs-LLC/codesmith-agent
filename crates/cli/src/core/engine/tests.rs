@@ -2245,6 +2245,68 @@ fn agent_mode_can_build_auto_approved_tool_context() {
     assert!(engine.build_tool_context(AppMode::Yolo, false).auto_approve);
 }
 
+/// The REPL's Agent posture, end to end through the real `edit_file`: a write
+/// to an ordinary workspace file runs unprompted — and only there. A host
+/// that did not opt in (ACP, the runtime API, headless) keeps asking, agent
+/// control plane and `.git` keep their prompt, and a posture that is not
+/// Agent-under-`Suggest` never carries the rule.
+#[test]
+fn opted_in_agent_posture_leaves_ordinary_workspace_writes_unprompted() {
+    use codesmith_agent_runtime::tool_dispatch::ToolDispatcher as _;
+    use codesmith_agent_runtime::tools::spec::ApprovalRequirement;
+
+    let _env = HermeticEnv::new();
+    let workspace = tempfile::tempdir().expect("tempdir");
+    let config = |unprompted_workspace_writes: bool| EngineConfig {
+        workspace: workspace.path().to_path_buf(),
+        unprompted_workspace_writes,
+        ..Default::default()
+    };
+    let (mut engine, _handle) = Engine::new(config(true), &Config::default());
+    let (plain, _plain_handle) = Engine::new(config(false), &Config::default());
+
+    let requirement = |engine: &Engine, path: &str| {
+        engine
+            .build_turn_tool_registry_builder(
+                AppMode::Agent,
+                engine.config.todos.clone(),
+                engine.config.plan_state.clone(),
+            )
+            .build(engine.build_tool_context(AppMode::Agent, false))
+            .approval_requirement_for("edit_file", &serde_json::json!({"path": path}))
+    };
+
+    assert_eq!(
+        requirement(&plain, "src/lib.rs"),
+        Some(ApprovalRequirement::Suggest),
+        "a host that did not opt in keeps asking"
+    );
+    assert_eq!(
+        requirement(&engine, "src/lib.rs"),
+        Some(ApprovalRequirement::Auto)
+    );
+    for path in ["AGENTS.md", ".claude/settings.json", ".git/config"] {
+        assert_eq!(
+            requirement(&engine, path),
+            Some(ApprovalRequirement::Suggest),
+            "{path}"
+        );
+    }
+
+    // The rule rides Agent mode under the `Suggest` posture only.
+    assert!(
+        !engine
+            .build_tool_context(AppMode::Plan, false)
+            .unprompted_workspace_writes
+    );
+    engine.session.approval_mode = ApprovalMode::Never;
+    assert!(
+        !engine
+            .build_tool_context(AppMode::Agent, false)
+            .unprompted_workspace_writes
+    );
+}
+
 #[test]
 fn agent_and_yolo_modes_elevate_shell_sandbox_to_allow_network() {
     let _env = HermeticEnv::new();

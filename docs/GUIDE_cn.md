@@ -186,7 +186,7 @@ CodeSmith 在一个**权限预设**（沙箱 + 审批组合）下运行，另外
 | 模式 | 用途 | 默认姿态 |
 | --- | --- | --- |
 | Plan | 变更前的探索、设计和审查 | 只读调查 |
-| Agent | 常规多步骤编码工作 | 带审批门控的工具使用 |
+| Agent | 常规多步骤编码工作 | 工作区内文件写入免审；shell 与其余操作仍过审批门控 |
 | YOLO | 你希望自动执行的受信任仓库 | 自动审批与信任 |
 | Coordinator | 多 worker 路由：会话编排、worker 执行 | worker 自动审批；ticket 看板跟踪每次委派（见 [SUBAGENTS_cn.md](SUBAGENTS_cn.md)） |
 
@@ -218,7 +218,7 @@ Plan 模式以自己的审批提示收尾：`exit_plan_mode` 先打印计划正�
 
 模型也可以**自己**在任务中途开一个计划会话（`enter_plan_mode`）：你让它先规划一下，它可能就会这么做。这种形式不需要你切模式——会话开着的时候，写入和 shell 会被逐次调用拒绝（计划文件、清单、只读子代理会话仍然可用）；而 `exit_plan_mode`——和任何计划一样由你批准——立刻解除该限制，于是同一个回合就能接着实现。
 
-Agent 模式是大多数贡献工作的默认模式。它允许 CodeSmith 读取、运行检查和编辑文件，同时将高风险操作保留在审批门控之后。
+Agent 模式是大多数贡献工作的默认模式。在 REPL 里，CodeSmith 可以不经提示直接读取、运行检查和编辑工作区内的文件：只要一次调用写到的每个路径都是工作区内的普通文件（含当前 worktree），`edit_file`、`write_file`、`apply_patch` 和 `fim_edit` 就直接执行，你通过内联 diff 跟踪每处改动。其余情况仍然会问：shell 命令、子代理 spawn、工作区之外的路径，以及决定后续会话“被告知什么、被允许什么”的文件（`AGENTS.md`、`CLAUDE.md`、`.claude/`、`.codesmith/`、`skills/`，以及 `.git/`——它的 hooks 和 config 会在你下一次执行 git 命令时运行代码）。ACP 会话、runtime API 和 `codesmith exec` 对每次写入仍然逐次询问——负责监督审批的客户端必须能看到它们。
 
 YOLO 模式适用于你有意让模型不停下来等待审批就行动的受信任工作区。不要在你不信任的仓库中使用它。
 
@@ -287,7 +287,7 @@ directories or global config.
 
 当命令需要网络、写入工作区之外或执行有风险的 shell 操作时，除非你配置了更宽松的行为，否则应预期出现审批提示。`task_gate_run` 里只读的命令（`git diff … | grep …`、`ls`）不会询问，除非 execpolicy 规则要求询问。每条审批提示都支持"带理由拒绝"：输入 `[r] <反馈>`——或者直接把你那句话打进去——它拒掉这一个调用，并把文字送到正在运行的回合，让模型知道该改什么，而不是猜你为什么说"不"。只有那四个键（`y`/`a`/`o`/`e`）才算回答问题本身。空行——或单独一个 `n`——会静默跳过这一次调用，不告诉模型任何内容。
 
-`[a]` 记住的是一个**分组键**，而这个键覆盖什么，提示语本身就写明了：shell 命令是 `this command family`（`git status` 覆盖 `git status -s`，但不覆盖 `git push`）、链式命令是 `each of these command families`（`cargo build && cargo clippy`——之后某条命令的**每条**子命令族都被批准过才算覆盖）、被安全分析判定为危险的命令（`… | sh`、多行脚本）是 `this exact call`、补丁是 `patches to the same paths`、抓取是 `requests to the same host`，而没有这类族的工具是 `every <tool> call`——答一次 `write_file` 就覆盖它之后的调用，答一次 `agent_open` 就覆盖本次运行里之后的每次 spawn。所以对某个工具按 `[a]` 不会静音另一个工具的提示：每个你不想再被问到的工具都要各答一次。`[e]` 始终是精确的那一次调用：只拒掉这一个调用，别的都不受影响。`[a]` 和 `[e]` 都只活到进程退出；会写进 `~/.codesmith/approvals.toml`、重启后仍然有效的是 `/permissions allow <命令前缀>`。
+`[a]` 记住的是一个**分组键**，而这个键覆盖什么，提示语本身就写明了：shell 命令是 `this command family`（`git status` 覆盖 `git status -s`，但不覆盖 `git push`）、链式命令是 `each of these command families`（`cargo build && cargo clippy`——之后某条命令的**每条**子命令族都被批准过才算覆盖）、被安全分析判定为危险的命令（`… | sh`、多行脚本）是 `this exact call`、补丁是 `patches to the same paths`、抓取是 `requests to the same host`，而没有这类族的工具是 `every <tool> call`——答一次 `write_file` 就覆盖它之后的调用，答一次 `agent_open` 就覆盖本次运行里之后的每次 spawn。所以对某个工具按 `[a]` 不会静音另一个工具的提示：每个你不想再被问到的工具都要各答一次。`[e]` 始终是精确的那一次调用：只拒掉这一个调用，别的都不受影响。`[a]` 和 `[e]` 都只活到进程退出；会写进 `~/.codesmith/approvals.toml`、重启后仍然有效的是 `/permissions allow <命令前缀>`。Agent 模式下直接执行的工作区写入不是一次审批决定，不会留下条目：工具调用和它的 diff 在对话记录里。
 
 `[o] yolo` 在批准这一次调用的同时，把整个会话切到 YOLO 姿态——等价于当场执行 `/yolo`：shell、信任与自动放行全部打开，本会话之后的门都不再询问。这次切换在记录里是一次 `yolo` 决定，其后的都记为 `auto-mode`；它只活到进程退出，不写 `approvals.toml`，`/mode agent`（或任何其他模式）即可把提问重新打开。即便在这个姿态下，灾难性命令（`rm -rf /` 之类）也仍然会被拒绝。
 
