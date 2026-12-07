@@ -9,7 +9,7 @@ On top of both sits the **preset layer**: one key (`preset = "middle"`, one
 command `/preset <name>`) that bundles every dial below — tools, thinking,
 memory, approvals, sub-agents, model, and a set of resource switches (code
 index, LSP diagnostics, snapshots, background checks) — into a shareable
-TOML file. Four progressive tiers ship built-in; the factory default is
+TOML file. Three progressive tiers ship built-in; the factory default is
 `middle`.
 
 Model selection is separate. `--model auto` and `/model auto` route each turn to
@@ -27,7 +27,7 @@ select it) so the label never lies about what is running.
 
 ```bash
 codesmith --preset simple    # Pi-style minimal: 9 tools, no index/LSP/memory
-codesmith --preset all       # everything stable on
+codesmith --preset middle     # everything stable on (the factory default)
 /preset list                 # see every preset visible to this workspace
 /preset experiment           # switch mid-session (live dials; restart notes for the rest)
 codesmith preset show         # tier matrix + your effective preset
@@ -38,41 +38,50 @@ Built-in tiers, progressive from lightest to heaviest:
 | Tier | Thinking | Tools | Memory | Sub-agents | Resource switches |
 |---|---|---|---|---|---|
 | `simple` | medium | core file + shell only (`tools.include`), all resident | goldfish (none) | off | index/LSP/snapshots/memory/audit off |
-| `middle` *(default)* | inherits | inherits; declared-deferred tail via `tool_search` | inherits | 10 | high-value low-cost set on (index, LSP, snapshots, memory, strong-brain auto router); experimental seams off |
-| `all` | inherits | full surface − declared-deferred tail (`tool_search`) | notebook (memory on, KOD off) | 20 | middle + LSP warnings + sandbox runtime; preview flags still off |
+| `middle` *(default)* | inherits | full surface − declared-deferred tail (`tool_search`) | notebook (memory on, KOD off) | 20 | everything stable on (index, LSP + warnings, snapshots, sandbox runtime, strong-brain auto router); preview flags still off |
 | `experiment` | inherits | full surface − declared-deferred tail (`tool_search`) | elephant + Knowledge On Demand | 20 | everything on (vision, agent teams, coordinator, context manager, capacity controller, strict tool mode) |
 
 Plan is an app mode, not a preset: reach it with `/plan` or `/mode plan`
 (see [App Modes](#app-modes)); `/preset plan` is not a selection.
 
+**`all` is `middle`'s former name.** It selects exactly `middle`'s switches
+and is not a tier of its own (it has no matrix column). It stays selectable
+because existing configs name it and because it is the name that opens the
+desktop UI in place of the terminal REPL (`--preset all`; see "Desktop UI"
+in [docs/CLI.md](CLI.md)). Until 2026-12-07 `all` was a heavier tier on top
+of a lighter `middle` (10 sub-agents, errors-only LSP, sandbox runtime off);
+that lighter posture is gone — an explicit config key restores any part of
+it, e.g. `[sandbox] enabled = false`, and reports `diy` like any other
+deviation.
+
 Governed switch matrix (`codesmith preset show` prints this with your
 effective values):
 
-| key | simple | middle | all | experiment |
-|---|---|---|---|---|
-| `[tools].progressive_disclosure` | off | on | on | on |
-| `[index].enabled` | off | on | on | on |
-| `[lsp].enabled` | off | on | on | on |
-| `[lsp].include_warnings` | off | off | on | on |
-| `[snapshots].enabled` | off | on | on | on |
-| `[memory].enabled` | off | on | on | on |
-| `[memory].kod_enabled` | off | off | off | on |
-| `[context].project_pack` | off | on | on | on |
-| `[context].enabled` | off | off | off | on |
-| `[capacity].enabled` | off | off | off | on |
-| `[auto].cost_saving` | off | off | off | off |
-| `[network].audit` | off | on | on | on |
-| `[sandbox].enabled` | off | off | on | on |
-| `strict_tool_mode` | off | off | off | on |
-| features: `subagents` / `web_search` / `mcp` | off | on | on | on |
-| features: `vision_model` / `knowledge_on_demand` / `agent_teams` / `coordinator_mode` | off | off | off | on |
+| key | simple | middle | experiment |
+|---|---|---|---|
+| `[tools].progressive_disclosure` | off | on | on |
+| `[index].enabled` | off | on | on |
+| `[lsp].enabled` | off | on | on |
+| `[lsp].include_warnings` | off | on | on |
+| `[snapshots].enabled` | off | on | on |
+| `[memory].enabled` | off | on | on |
+| `[memory].kod_enabled` | off | off | on |
+| `[context].project_pack` | off | on | on |
+| `[context].enabled` | off | off | on |
+| `[capacity].enabled` | off | off | on |
+| `[auto].cost_saving` | off | off | off |
+| `[network].audit` | off | on | on |
+| `[sandbox].enabled` | off | on | on |
+| `strict_tool_mode` | off | off | on |
+| features: `subagents` / `web_search` / `mcp` | off | on | on |
+| features: `vision_model` / `knowledge_on_demand` / `agent_teams` / `coordinator_mode` | off | off | on |
 
 Never governed by any tier: safety keys (`yolo`, `approval_policy`,
 `sandbox_mode`), privacy opt-ins (`telemetry`), user content (prompts,
 `personality`, `instructions`), provider credentials, and tool overrides.
 Safety-relevant keys stay yours. (`sandbox_mode` is the approval-posture
 policy; the sandbox *runtime* switch `[sandbox].enabled` above is governed
-— on from `all` up, see [docs/SANDBOX.md](SANDBOX.md).)
+— on from `middle` up, see [docs/SANDBOX.md](SANDBOX.md).)
 
 Preset files live in two scanned directories, later layers overriding
 built-ins by name (legacy `modes/` directories are still scanned, with a
@@ -108,7 +117,7 @@ context_project_pack = false
 capacity_enabled = false
 auto_cost_saving = false
 network_audit = false
-sandbox_enabled = false        # OS sandbox runtime + replaced-world backends (on from tier `all`)
+sandbox_enabled = false        # OS sandbox runtime + replaced-world backends (on from tier `middle`)
 strict_tool_mode = false
 
 [tools]
@@ -147,8 +156,9 @@ shows up in `/preset list` and can be committed or copied. `/preset <name>`
 then applies it like any other preset.
 
 **Deprecated names.** The pre-rename spellings still work and map with a
-warning: `minimal` → `simple`, `balanced` → `middle`, `maximal` → `all`;
-`--mode` is an alias of `--preset`.
+warning: `minimal` → `simple`, `balanced` → `middle`, `maximal` → `all`
+(`all` itself is `middle`'s former name, not deprecated); `--mode` is an
+alias of `--preset`.
 
 ## App Modes
 
@@ -291,7 +301,7 @@ Run `codesmith --help` for the canonical list. Common flags:
 - `-c, --continue`: resume the most recent session in this workspace
 - `--max-subagents <N>`: clamp to `1..=20`
 - `--profile <NAME>`: select config profile
-- `--preset <NAME>`: select a configuration preset (simple | middle | all | experiment | custom); see [Configuration Presets](#configuration-presets-preset-name). The pre-rename `--mode` spelling still works.
+- `--preset <NAME>`: select a configuration preset (simple | middle | experiment | custom; `all` is `middle`'s former name); see [Configuration Presets](#configuration-presets-preset-name). The pre-rename `--mode` spelling still works.
 - `--config <PATH>`: config file path
 - `-v, --verbose`: verbose logging; `--verbose` also raises this run's file log (`~/.codesmith/logs/codesmith.log`) to `debug`
 

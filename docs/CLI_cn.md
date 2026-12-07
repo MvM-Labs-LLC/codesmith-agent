@@ -224,6 +224,10 @@ CodeSmith 用 `/provider` 与 `codesmith login` 配置 provider）、
 REPL。找不到应用时启动 fail-loud，错误信息带构建指引（在 `desktop/`
 下 `cargo tauri build`，详见 [DESKTOP_cn.md](DESKTOP_cn.md)）。
 
+`all` 是 `middle` 的旧名，选中的开关与 `middle` 完全相同（见
+[PRESETS_cn.md](PRESETS_cn.md)）；它不是弃用写法——它继续作为桌面入口，
+而 `middle` 本身保持终端 REPL。
+
 `[desktop]` 配置节可调：`enabled = false` 即使 preset 为 `all` 也保持
 终端 REPL；`app_path` 指向要拉起的应用（也可用 `CODESMITH_DESKTOP_APP`
 环境变量按次覆盖）；`codesmith_path` 覆盖应用拉起的 `codesmith` 二进制。

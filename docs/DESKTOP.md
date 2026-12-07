@@ -391,7 +391,8 @@ Known limitations of the current implementation:
   backends.
 - The Presets settings section (`desktop/ui/src/preset-center-plugin.ts`,
   the fourth first-party plugin row) is the config center: tier cards for
-  `simple`/`middle`/`all`/`experiment` plus user/project presets, the
+  `simple`/`middle`/`experiment` (and `all`, `middle`'s former name) plus
+  user/project presets, the
   diy deviation banner with per-key reset, grouped dials with source badges
   (baseline / explicit / default), the feature-flag matrix, and a read-only
   view of the remaining config.toml tree (unknown keys included, secrets

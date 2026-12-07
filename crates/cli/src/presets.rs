@@ -404,7 +404,11 @@ pub fn describe(catalog: &PresetCatalog, active: Option<&str>) -> String {
     out.push('\n');
     let _ = writeln!(
         out,
-        "Tiers: simple < middle (default) < all < experiment; explicit config keys always win."
+        "Tiers: simple < middle (default) < experiment; explicit config keys always win."
+    );
+    let _ = writeln!(
+        out,
+        "`all` is middle's former name (same switches) and opens the desktop UI instead of the REPL."
     );
     let _ = writeln!(
         out,
@@ -422,8 +426,8 @@ mod tests {
     use super::*;
 
     #[test]
-    fn sandbox_enabled_baselines_off_below_all_and_explicit_config_wins() {
-        let middle = PresetDefinitionToml {
+    fn sandbox_enabled_baseline_fills_and_explicit_config_wins() {
+        let runtime_off = PresetDefinitionToml {
             sandbox_enabled: Some(false),
             ..PresetDefinitionToml::default()
         };
@@ -431,7 +435,7 @@ mod tests {
         // User left [sandbox] unset: the tier baseline applies, and the
         // runtime config every engine consumes reflects it.
         let mut config = Config::default();
-        assert!(!apply_to_config(&mut config, &middle));
+        assert!(!apply_to_config(&mut config, &runtime_off));
         assert_eq!(
             config.sandbox.as_ref().and_then(|sandbox| sandbox.enabled),
             Some(false)
@@ -442,16 +446,17 @@ mod tests {
         // effective preset as `diy`.
         let mut config: Config =
             toml::from_str("[sandbox]\nenabled = true\n").expect("test config");
-        assert!(apply_to_config(&mut config, &middle));
+        assert!(apply_to_config(&mut config, &runtime_off));
         assert!(config.sandbox_runtime_config().enabled);
 
-        // Tier `all` baselines the sandbox runtime on.
-        let all = PresetDefinitionToml {
+        // A tier that baselines the sandbox runtime on fills it on — the
+        // built-in `middle` posture.
+        let runtime_on = PresetDefinitionToml {
             sandbox_enabled: Some(true),
             ..PresetDefinitionToml::default()
         };
         let mut config = Config::default();
-        assert!(!apply_to_config(&mut config, &all));
+        assert!(!apply_to_config(&mut config, &runtime_on));
         assert!(config.sandbox_runtime_config().enabled);
     }
 

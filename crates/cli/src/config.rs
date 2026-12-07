@@ -854,8 +854,8 @@ pub struct Config {
     pub approval_policy: Option<String>,
     pub sandbox_mode: Option<String>,
     pub yolo: Option<bool>,
-    /// Active configuration preset tier (`simple` | `middle` | `all` |
-    /// `experiment`, plus user/project preset files). Preset
+    /// Active configuration preset tier (`simple` | `middle` | `experiment`,
+    /// plus user/project preset files; `all` is `middle`'s former name). Preset
     /// values are *baselines* applied fill-if-unset after profile and
     /// project merging: explicit keys elsewhere in this file always win,
     /// and any explicit value that differs from the selected tier turns
@@ -2002,7 +2002,7 @@ impl Config {
             {
                 anyhow::bail!(
                     "Invalid {key} '{value}': 'diy' is a derived state shown when your \
-                     explicit config deviates from a tier; pick simple | middle | all | \
+                     explicit config deviates from a tier; pick simple | middle | \
                      experiment (or a custom preset name)"
                 );
             }

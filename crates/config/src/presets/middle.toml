@@ -1,20 +1,35 @@
-# Middle — the factory default. Simple plus the high-value, low-cost
-# features: cross-session memory, lazy code index, LSP diagnostics,
-# workspace snapshots, sub-agents, web search, MCP, tool search on demand
-# (the request carries the resident core; the declared-deferred long tail
-# is discoverable through `tool_search`), and the strong-brain
-# auto router (heavy tier classifies, quality-first). Experimental
-# seams (context manager, capacity, KOD, vision, agent teams,
-# coordinator) stay off. Set [auto] cost_saving = true in your config.toml
-# to restore the cheap-model cost-saving router (in a copied preset file
-# the key is the top-level auto_cost_saving). Keep `description` below in
-# sync with this posture.
+# Middle — the factory default. It carries the posture the tier formerly
+# named `all` shipped (product decision 2026-12-07): everything except the
+# experimental/controversial switches. The name stays — it is the factory
+# default, the one existing configs name — while the dials are `all`'s:
+# 20 sub-agents, LSP warnings, the sandbox runtime, cross-session memory at
+# notebook level (explicit saves, no Knowledge On Demand — that arrives with
+# experiment's elephant level), the lazy code index, workspace snapshots,
+# sub-agents, web search, MCP, tool search on demand (the request carries
+# the resident core; the declared-deferred long tail is discoverable through
+# `tool_search`), and the strong-brain auto router (heavy tier classifies,
+# quality-first). The four preview feature flags (vision, knowledge-on-demand,
+# agent teams, coordinator) and the invasive context/capacity seams stay off.
+# Set [auto] cost_saving = true in your config.toml to restore the
+# cheap-model cost-saving router (in a copied preset file the key is the
+# top-level auto_cost_saving).
+#
+# Retired with the merge: the lighter posture this file used to ship (10
+# sub-agents, errors-only LSP diagnostics, sandbox runtime off). An explicit
+# config key restores any part of it — `[sandbox] enabled = false`, for one
+# — and reports the effective preset as `diy`, like any other deviation.
+#
+# Known limitations: `all` still selects this definition (see `TIER_ALIASES`
+# in presets.rs) and is the name the CLI opens the desktop UI with; and the
+# name `middle` no longer says where the posture sits — it is the second of
+# three tiers. Keep `description` below in sync with this posture.
 name = "middle"
-description = "Factory default: high-value features on (memory, index, LSP, snapshots, sub-agents, web search, MCP, project context pack) with the quality-first strong-brain auto router and tool-search-on-demand; network audit on; sandbox runtime off (arrives with all); context manager, capacity, KOD, vision, agent teams, and coordinator stay off."
-max_subagents = 10
+description = "Factory default, everything stable on: 20 sub-agents, LSP warnings, sandbox runtime, tool-search-on-demand; auto cost-saving, strict tool mode, and preview flags off."
+memory_level = "notebook"
+max_subagents = 20
 index_enabled = true
 lsp_enabled = true
-lsp_include_warnings = false
+lsp_include_warnings = true
 snapshots_enabled = true
 memory_enabled = true
 memory_kod_enabled = false
@@ -23,9 +38,10 @@ context_project_pack = true
 capacity_enabled = false
 auto_cost_saving = false
 network_audit = true
-# The sandbox runtime (OS confinement and replaced-world backends) arrives
-# with tier `all`; an explicit [sandbox] enabled = true opts back in.
-sandbox_enabled = false
+# The sandbox runtime (OS confinement and replaced-world backends) is on:
+# every tier from `middle` up enters it; an explicit [sandbox] enabled =
+# false opts out.
+sandbox_enabled = true
 strict_tool_mode = false
 tools_progressive_disclosure = true
 

@@ -87,17 +87,17 @@ codesmith                                # interactive REPL
 
 Modes — **Plan** (read-only) / **Agent** (default, gated) / **YOLO** (auto-approve): [docs/PRESETS.md](docs/PRESETS.md) · other providers: [docs/PROVIDERS.md](docs/PROVIDERS.md)
 
-## One Key, Four Tiers
+## One Key, Three Tiers
 
 Don't read a hundred config keys to get the tool you want — pick a tier. `preset` is one config.toml key that baselines tool surface, thinking depth, memory persistence, sub-agent cap, and a set of resource switches (code index, LSP diagnostics, snapshots). Explicit keys always win; deviations show as `diy`:
 
 ```bash
 codesmith --preset simple    # Pi-style minimal: 9 tools, no index/LSP/memory
-codesmith --preset all       # everything stable on, 20 sub-agents
+codesmith --preset middle    # everything stable on, 20 sub-agents (the factory default)
 codesmith preset show        # the tier matrix + your effective preset
 ```
 
-Four progressive tiers ship built-in — `simple` / `middle` *(factory default)* / `all` / `experiment`. Yours live in `~/.codesmith/presets/` and per-project `.codesmith/presets/` — commit the project ones, that's the sharing story. Memory is a dial like everything else: `goldfish` (no cross-session memory) / `notebook` (only what you explicitly save) / `elephant` (auto memory with budget + decay). Full schema and semantics: [docs/PRESETS.md](docs/PRESETS.md).
+Three progressive tiers ship built-in — `simple` / `middle` *(factory default)* / `experiment` (`all` is `middle`'s former name and the selection that opens the desktop UI). Yours live in `~/.codesmith/presets/` and per-project `.codesmith/presets/` — commit the project ones, that's the sharing story. Memory is a dial like everything else: `goldfish` (no cross-session memory) / `notebook` (only what you explicitly save) / `elephant` (auto memory with budget + decay). Full schema and semantics: [docs/PRESETS.md](docs/PRESETS.md).
 
 ## Documentation
 

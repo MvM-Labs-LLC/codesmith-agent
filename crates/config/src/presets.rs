@@ -11,8 +11,12 @@
 //! always wins (`preset = "simple"` plus `[lsp] enabled = true` keeps LSP
 //! on).
 //!
-//! The four progressive tiers — `simple`, `middle` (the factory default),
-//! `all`, `experiment` — are built into the binary. When the user's
+//! Three progressive tiers — `simple`, `middle` (the factory default),
+//! `experiment` — are built into the binary. `middle` carries the posture
+//! the tier formerly named `all` shipped (product decision 2026-12-07):
+//! the name stays because it is the factory default existing configs name,
+//! the dials are `all`'s. `all` remains selectable as a built-in alias of
+//! `middle` ([`TIER_ALIASES`]). When the user's
 //! explicit config deviates from the selected tier on any governed key,
 //! the *effective* preset is reported as `diy` (a derived state; it
 //! cannot be selected). `plan` is not a preset: it is an app mode, reached
@@ -22,7 +26,7 @@
 //! collisions):
 //!
 //! 1. built-in presets compiled into the binary (`simple`, `middle`,
-//!    `all`, `experiment`)
+//!    `experiment`, plus the `all` alias of `middle`)
 //! 2. user presets at `~/.codesmith/presets/*.toml`
 //!    (legacy `~/.codesmith/modes/*.toml` still scanned, with a warning)
 //! 3. project presets at `<workspace>/.codesmith/presets/*.toml`
@@ -43,7 +47,6 @@ use serde::{Deserialize, Serialize};
 /// has working tiers before the user writes any file.
 pub const BUILTIN_SIMPLE_TOML: &str = include_str!("presets/simple.toml");
 pub const BUILTIN_MIDDLE_TOML: &str = include_str!("presets/middle.toml");
-pub const BUILTIN_ALL_TOML: &str = include_str!("presets/all.toml");
 pub const BUILTIN_EXPERIMENT_TOML: &str = include_str!("presets/experiment.toml");
 
 /// Directory scanned for user/project preset files (relative to the
@@ -52,9 +55,20 @@ pub const PRESETS_DIR_NAME: &str = "presets";
 /// Pre-rename directory still scanned for compatibility, with a warning.
 pub const LEGACY_MODES_DIR_NAME: &str = "modes";
 
-/// The four progressive tiers, in order. Used by the matrix renderer and
+/// The three progressive tiers, in order. Used by the matrix renderer and
 /// the monotonicity tests.
-pub const TIER_NAMES: &[&str] = &["simple", "middle", "all", "experiment"];
+pub const TIER_NAMES: &[&str] = &["simple", "middle", "experiment"];
+
+/// Built-in names that select a tier under another name: `(alias, tier)`.
+///
+/// `all` is the former name of `middle`. It stays selectable so existing
+/// `preset = "all"` selections keep resolving, and because the CLI keys its
+/// desktop-UI launch on the resolved name `all` (`crates/cli/src/desktop.rs`).
+/// An alias is not a tier of its own: it has no column in
+/// [`builtin_tier_matrix`] and shares its tier's one definition, so the two
+/// can never drift. A user or project preset file named after an alias
+/// overrides it like any built-in.
+pub const TIER_ALIASES: &[(&str, &str)] = &[("all", "middle")];
 
 /// Old mode names accepted as deprecated aliases of the tier names.
 pub const DEPRECATED_PRESET_ALIASES: &[(&str, &str)] = &[
@@ -442,8 +456,8 @@ impl PresetCatalog {
         let mut catalog = Self::default();
         catalog.insert_builtin(BUILTIN_SIMPLE_TOML, "simple");
         catalog.insert_builtin(BUILTIN_MIDDLE_TOML, "middle");
-        catalog.insert_builtin(BUILTIN_ALL_TOML, "all");
         catalog.insert_builtin(BUILTIN_EXPERIMENT_TOML, "experiment");
+        catalog.insert_tier_aliases();
 
         if let Some(dir) = legacy_user_dir {
             catalog.insert_dir(dir, PresetSource::User, Some("user"));
@@ -477,6 +491,32 @@ impl PresetCatalog {
                 );
             }
             Err(err) => self.warnings.push(format!("built-in preset: {err}")),
+        }
+    }
+
+    /// Register every [`TIER_ALIASES`] entry as its tier's definition under
+    /// the alias name — a copy of one definition, never a second file.
+    fn insert_tier_aliases(&mut self) {
+        for &(alias, tier) in TIER_ALIASES {
+            // A tier that failed to parse is already recorded in `warnings`.
+            let Some(target) = self.presets.get(tier) else {
+                continue;
+            };
+            let definition = PresetDefinitionToml {
+                name: Some(alias.to_string()),
+                description: Some(format!(
+                    "Alias of `{tier}` — its former name; the same switches."
+                )),
+                ..target.definition.clone()
+            };
+            self.presets.insert(
+                alias.to_string(),
+                LoadedPreset {
+                    name: alias.to_string(),
+                    definition,
+                    source: PresetSource::BuiltIn,
+                },
+            );
         }
     }
 
@@ -621,12 +661,12 @@ impl PresetCatalog {
     }
 }
 
-/// The governed-switch matrix across the four tiers: one row per
+/// The governed-switch matrix across the three tiers: one row per
 /// `bool_dials()` key, columns ordered as [`TIER_NAMES`]. `None` means
 /// the tier has no opinion (the key is not governed). Used by
 /// `preset show` and the monotonicity tests.
 #[must_use]
-pub fn builtin_tier_matrix() -> Vec<(&'static str, [Option<bool>; 4])> {
+pub fn builtin_tier_matrix() -> Vec<(&'static str, [Option<bool>; 3])> {
     let catalog = PresetCatalog::load_from(None, None);
     let tiers: Vec<Vec<Option<bool>>> = TIER_NAMES
         .iter()
@@ -661,10 +701,7 @@ pub fn builtin_tier_matrix() -> Vec<(&'static str, [Option<bool>; 4])> {
             // records a warning); indexing it directly would panic. A missing
             // tier column reads as "no opinion" instead.
             let at = |tier: &Vec<Option<bool>>| tier.get(i).copied().flatten();
-            (
-                key,
-                [at(&tiers[0]), at(&tiers[1]), at(&tiers[2]), at(&tiers[3])],
-            )
+            (key, [at(&tiers[0]), at(&tiers[1]), at(&tiers[2])])
         })
         .collect()
 }
@@ -677,8 +714,14 @@ mod tests {
     fn builtin_presets_parse_and_validate() {
         let catalog = PresetCatalog::load_from(None, None);
         assert!(catalog.warnings.is_empty(), "{:?}", catalog.warnings);
-        for name in ["simple", "middle", "all", "experiment"] {
+        for name in TIER_NAMES {
             assert!(catalog.get(name).is_some(), "missing built-in {name}");
+        }
+        for (alias, tier) in TIER_ALIASES {
+            assert!(
+                catalog.get(tier).is_some(),
+                "alias {alias} targets a missing tier {tier}"
+            );
         }
         // Plan is an app mode (`/plan`, `/mode plan`), not a preset.
         assert!(
@@ -704,29 +747,26 @@ mod tests {
         assert_eq!(middle.tools, None);
         assert_eq!(middle.index_enabled, Some(true));
         assert_eq!(middle.tools_progressive_disclosure, Some(true));
-        // The sandbox runtime is entered only from tier `all` up.
-        assert_eq!(middle.sandbox_enabled, Some(false));
+        // `middle` carries the posture the former `all` tier shipped: the
+        // sandbox runtime is on from here up.
+        assert_eq!(middle.sandbox_enabled, Some(true));
         // Quality-first default: the strong brain classifies; cost_saving is
         // the opt-in cheap router.
         assert_eq!(middle.auto_cost_saving, Some(false));
-        assert_eq!(middle.lsp_include_warnings, Some(false));
+        assert_eq!(middle.lsp_include_warnings, Some(true));
         // The router posture is catalog-wide, not middle-specific: every
         // tier pins the dial off.
-        for id in ["simple", "all", "experiment"] {
+        for id in TIER_NAMES {
             assert_eq!(
                 catalog.get(id).unwrap().definition.auto_cost_saving,
                 Some(false),
                 "preset {id} must keep the quality-first router default"
             );
         }
-
-        let all = &catalog.get("all").unwrap().definition;
         // Notebook (not elephant): KOD arrives only with experiment.
-        assert_eq!(all.memory_level.as_deref(), Some("notebook"));
-        assert_eq!(all.max_subagents, Some(20));
-        assert_eq!(all.lsp_include_warnings, Some(true));
-        assert_eq!(all.capacity_enabled, Some(false));
-        assert_eq!(all.sandbox_enabled, Some(true));
+        assert_eq!(middle.memory_level.as_deref(), Some("notebook"));
+        assert_eq!(middle.max_subagents, Some(20));
+        assert_eq!(middle.capacity_enabled, Some(false));
 
         let experiment = &catalog.get("experiment").unwrap().definition;
         assert_eq!(experiment.capacity_enabled, Some(true));
@@ -738,7 +778,7 @@ mod tests {
         );
 
         // Every tier but `simple` ships the on-demand tool catalog.
-        for id in ["all", "experiment"] {
+        for id in ["middle", "experiment"] {
             assert_eq!(
                 catalog
                     .get(id)
@@ -752,9 +792,33 @@ mod tests {
     }
 
     #[test]
+    fn all_resolves_to_middle_under_its_former_name() {
+        // `preset = "all"` predates the merge, and the CLI keys its desktop
+        // launch on the resolved name `all`: the name must keep resolving,
+        // to exactly `middle`'s switches.
+        let catalog = PresetCatalog::load_from(None, None);
+        let all = catalog.get_ci("all").expect("all resolves");
+        let middle = catalog.get("middle").unwrap();
+        assert_eq!(all.name, "all");
+        assert_eq!(all.source, PresetSource::BuiltIn);
+        assert_eq!(all.definition.bool_dials(), middle.definition.bool_dials());
+        assert_eq!(all.definition.features, middle.definition.features);
+        assert_eq!(
+            all.definition.max_subagents,
+            middle.definition.max_subagents
+        );
+        assert_eq!(all.definition.memory_level, middle.definition.memory_level);
+        assert_eq!(all.definition.tools, middle.definition.tools);
+        assert_eq!(all.definition.app_mode, middle.definition.app_mode);
+        // An alias is not a tier of its own: no column of its own.
+        assert!(!TIER_NAMES.contains(&"all"));
+        assert_eq!(builtin_tier_matrix()[0].1.len(), TIER_NAMES.len());
+    }
+
+    #[test]
     fn governed_switch_matrix_is_monotonic() {
         // Every governed key must be non-decreasing along
-        // simple → middle → all → experiment: once a tier turns a switch
+        // simple → middle → experiment: once a tier turns a switch
         // on, deeper tiers may not turn it off.
         for (key, row) in builtin_tier_matrix() {
             let mut seen_on = false;
@@ -781,8 +845,8 @@ mod tests {
             let mut seen_on = false;
             for tier in &tiers {
                 let value = tier.features.as_ref().unwrap().get(key).copied();
-                // Tiers either spell the key out (Some) or defer; all four
-                // built-ins spell every feature key out.
+                // Tiers either spell the key out (Some) or defer; every
+                // built-in spells every feature key out.
                 let Some(value) = value else {
                     panic!(
                         "tier {} does not govern feature {key}",

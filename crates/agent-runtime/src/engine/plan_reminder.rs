@@ -428,7 +428,7 @@ mod tests {
     }
 
     /// The cap a plan turn advertises in these tests — a stand-in for the
-    /// session's configured `max_subagents` (preset `middle` uses 10).
+    /// session's configured `max_subagents` (preset `middle` uses 20).
     const TEST_CAP: usize = 10;
 
     fn texts(reminder: PlanReminder, subagent_cap: Option<usize>) -> String {

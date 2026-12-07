@@ -83,7 +83,7 @@ pub struct ReplState {
     pub active_allowed_tools: Option<Vec<String>>,
     /// Active tool denylist (preset `tools.exclude`); `None` excludes nothing.
     pub active_blocked_tools: Option<Vec<String>>,
-    /// Name of the active preset tier (simple | middle | all | ... | diy).
+    /// Name of the active preset tier (simple | middle | experiment | ... | diy).
     pub active_preset: Option<String>,
     /// Authoritative API conversation (mirrors engine `SessionUpdated`).
     pub api_messages: Arc<Vec<Message>>,

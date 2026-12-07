@@ -8,7 +8,7 @@ codesmith 有两个相关概念：
 在这两者之上是**配置预设层**：一个键（`preset = "middle"`）、一条命令
 （`/preset <name>`）把下述所有旋钮——工具面、思考深度、记忆持久化、审批
 姿态、子代理上限、模型，以及一组资源开关（代码索引、LSP 诊断、快照、后台
-检查）——打包进一个可分享的 TOML 文件。内置四个层层递进的档位，出厂默认为
+检查）——打包进一个可分享的 TOML 文件。内置三个层层递进的档位，出厂默认为
 `middle`。
 
 模型选择是独立的。`--model auto` 和 `/model auto` 会把每个对话轮路由到具体的模型和思考级别；它们不是应用模式，也不属于 `/mode` 循环。
@@ -22,7 +22,7 @@ config.toml 中留空的键才会被档位填充，因此 `preset = "simple"` �
 
 ```bash
 codesmith --preset simple    # Pi 式极简：9 个工具，无索引/LSP/记忆
-codesmith --preset all       # 稳定功能全开
+codesmith --preset middle     # 稳定功能全开（出厂默认）
 /preset list                 # 查看当前工作区可见的所有预设
 /preset experiment           # 会话中热切换（现场旋钮即时生效，其余给出重启提示）
 codesmith preset show         # 档位矩阵 + 你的生效预设
@@ -33,38 +33,46 @@ codesmith preset show         # 档位矩阵 + 你的生效预设
 | 档位 | 思考 | 工具 | 记忆 | 子代理 | 资源开关 |
 |---|---|---|---|---|---|
 | `simple` | medium | 仅核心文件 + shell（`tools.include`），全部常驻 | goldfish（无） | 关闭 | 索引/LSP/快照/记忆/审计全关 |
-| `middle`（默认） | 继承 | 继承；声明延迟的长尾靠 `tool_search` | 继承 | 10 | 高价值低消耗组合开启（索引、LSP、快照、记忆、强脑自动路由）；实验性机制关闭 |
-| `all` | 继承 | 全量 − 声明延迟长尾（`tool_search`） | notebook（记忆开、KOD 关） | 20 | middle + LSP 警告 + 沙箱运行时；预览旗标仍关闭 |
+| `middle`（默认） | 继承 | 全量 − 声明延迟长尾（`tool_search`） | notebook（记忆开、KOD 关） | 20 | 稳定功能全开（索引、LSP 含警告、快照、沙箱运行时、强脑自动路由）；预览旗标仍关闭 |
 | `experiment` | 继承 | 全量 − 声明延迟长尾（`tool_search`） | elephant + Knowledge On Demand | 20 | 全部开启（视觉、agent teams、coordinator、上下文管理器、容量控制器、strict tool mode） |
 
 Plan 是应用模式而非预设：用 `/plan` 或 `/mode plan` 进入（见[应用模式](#应用模式)），`/preset plan` 不是可选项。
 
+**`all` 是 `middle` 的旧名。** 它选中的就是 `middle` 的那一套开关，本身
+不再是独立档位（矩阵里没有它的一列）。保留这个名字，一是因为已有配置在
+用它，二是因为它是把终端 REPL 换成桌面 UI 的那个名字（`--preset all`，见
+[docs/CLI_cn.md](CLI_cn.md) 的「桌面 UI」一节）。2026-12-07 之前 `all` 是
+比 `middle` 更重的一档（10 个子代理、LSP 只报 error、沙箱运行时关闭）叠在
+更轻的 `middle` 之上；那套更轻的姿态已退役——显式写一个配置键即可恢复
+其中任意一项（例如 `[sandbox] enabled = false`），并像其他偏离一样显示
+为 `diy`。
+
 治理开关矩阵（`codesmith preset show` 会打印带生效值的版本）：
 
-| 键 | simple | middle | all | experiment |
-|---|---|---|---|---|
-| `[tools].progressive_disclosure` | 关 | 开 | 开 | 开 |
-| `[index].enabled` | 关 | 开 | 开 | 开 |
-| `[lsp].enabled` | 关 | 开 | 开 | 开 |
-| `[lsp].include_warnings` | 关 | 关 | 开 | 开 |
-| `[snapshots].enabled` | 关 | 开 | 开 | 开 |
-| `[memory].enabled` | 关 | 开 | 开 | 开 |
-| `[memory].kod_enabled` | 关 | 关 | 关 | 开 |
-| `[context].project_pack` | 关 | 开 | 开 | 开 |
-| `[context].enabled` | 关 | 关 | 关 | 开 |
-| `[capacity].enabled` | 关 | 关 | 关 | 开 |
-| `[auto].cost_saving` | 关 | 关 | 关 | 关 |
-| `[network].audit` | 关 | 开 | 开 | 开 |
-| `[sandbox].enabled` | 关 | 关 | 开 | 开 |
-| `strict_tool_mode` | 关 | 关 | 关 | 开 |
-| 特性：`subagents` / `web_search` / `mcp` | 关 | 开 | 开 | 开 |
-| 特性：`vision_model` / `knowledge_on_demand` / `agent_teams` / `coordinator_mode` | 关 | 关 | 关 | 开 |
+| 键 | simple | middle | experiment |
+|---|---|---|---|
+| `[tools].progressive_disclosure` | 关 | 开 | 开 |
+| `[index].enabled` | 关 | 开 | 开 |
+| `[lsp].enabled` | 关 | 开 | 开 |
+| `[lsp].include_warnings` | 关 | 开 | 开 |
+| `[snapshots].enabled` | 关 | 开 | 开 |
+| `[memory].enabled` | 关 | 开 | 开 |
+| `[memory].kod_enabled` | 关 | 关 | 开 |
+| `[context].project_pack` | 关 | 开 | 开 |
+| `[context].enabled` | 关 | 关 | 开 |
+| `[capacity].enabled` | 关 | 关 | 开 |
+| `[auto].cost_saving` | 关 | 关 | 关 |
+| `[network].audit` | 关 | 开 | 开 |
+| `[sandbox].enabled` | 关 | 开 | 开 |
+| `strict_tool_mode` | 关 | 关 | 开 |
+| 特性：`subagents` / `web_search` / `mcp` | 关 | 开 | 开 |
+| 特性：`vision_model` / `knowledge_on_demand` / `agent_teams` / `coordinator_mode` | 关 | 关 | 开 |
 
 任何档位都不会治理：安全键（`yolo`、`approval_policy`、`sandbox_mode`）、
 隐私 opt-in（`telemetry`）、用户内容（提示词、`personality`、
 `instructions`）、provider 凭据和工具覆盖。安全相关的键永远由你掌控。
 （`sandbox_mode` 是审批姿态策略；上面的沙箱**运行时**开关
-`[sandbox].enabled` 受档位治理——自 `all` 起开启，见
+`[sandbox].enabled` 受档位治理——自 `middle` 起开启，见
 [docs/SANDBOX_cn.md](SANDBOX_cn.md)。）
 
 预设文件放在两个扫描目录，后层按名字覆盖内置（旧版 `modes/` 目录仍会被
@@ -100,7 +108,7 @@ context_project_pack = false
 capacity_enabled = false
 auto_cost_saving = false
 network_audit = false
-sandbox_enabled = false        # OS 沙箱运行时 + 换世界后端（自 `all` 档起开启）
+sandbox_enabled = false        # OS 沙箱运行时 + 换世界后端（自 `middle` 档起开启）
 strict_tool_mode = false
 
 [tools]
@@ -136,7 +144,8 @@ REPL 中最近一次选择的预设（持久化在 settings.toml）> 出厂默�
 `/preset <name>` 像其他预设一样应用它。
 
 **弃用名称。** 改名前的写法仍有效并映射（带警告）：`minimal` → `simple`、
-`balanced` → `middle`、`maximal` → `all`；`--mode` 是 `--preset` 的别名。
+`balanced` → `middle`、`maximal` → `all`（`all` 本身是 `middle` 的旧名，不算
+弃用）；`--mode` 是 `--preset` 的别名。
 
 ## 应用模式
 
@@ -286,7 +295,7 @@ MCP 工具以 `mcp__<server>__<tool>` 的形式暴露（双下划线；旧的单
 - `-c, --continue`：恢复该工作区最近的会话
 - `--max-subagents <N>`：限制为 `1..=20`
 - `--profile <NAME>`：选择配置 profile
-- `--preset <NAME>`：选择配置预设（simple | middle | all | experiment | 自定义名）；见上文[配置预设](#配置预设preset-name)一节。改名前的 `--mode` 写法仍有效。
+- `--preset <NAME>`：选择配置预设（simple | middle | experiment | 自定义名；`all` 是 `middle` 的旧名）；见上文[配置预设](#配置预设preset-name)一节。改名前的 `--mode` 写法仍有效。
 - `--config <PATH>`：配置文件路径
 - `-v, --verbose`：详细日志；`--verbose` 同时把本次运行的文件日志（`~/.codesmith/logs/codesmith.log`）提到 `debug` 级
 

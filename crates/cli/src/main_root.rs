@@ -85,10 +85,10 @@ pub(crate) struct Cli {
     #[arg(long)]
     pub(crate) profile: Option<String>,
 
-    /// Configuration preset tier (simple | middle | all | experiment
-    /// | <custom>). Preset values are baselines: explicit config.toml keys
-    /// always win, and deviations report the effective preset as `diy`.
-    /// Presets are defined in ~/.codesmith/presets/ or
+    /// Configuration preset tier (simple | middle | experiment | <custom>;
+    /// `all` is middle's former name). Preset values are baselines: explicit
+    /// config.toml keys always win, and deviations report the effective
+    /// preset as `diy`. Presets are defined in ~/.codesmith/presets/ or
     /// .codesmith/presets/; see /preset list. Overrides `preset` (and the
     /// legacy `mode`) in config.toml.
     #[arg(long)]
@@ -4009,10 +4009,7 @@ pub(crate) fn run_preset_command(config: &Config, command: PresetCli) -> Result<
             println!();
             println!("governed switches per tier (explicit config keys always win):");
             println!();
-            println!(
-                "{:<28} {:<8} {:<8} {:<8} {:<8}",
-                "key", "simple", "middle", "all", "exp"
-            );
+            println!("{:<28} {:<8} {:<8} {:<8}", "key", "simple", "middle", "exp");
             for (key, row) in codesmith_config::presets::builtin_tier_matrix() {
                 let cells: Vec<String> = row
                     .iter()
@@ -4023,8 +4020,8 @@ pub(crate) fn run_preset_command(config: &Config, command: PresetCli) -> Result<
                     })
                     .collect();
                 println!(
-                    "{:<28} {:<8} {:<8} {:<8} {:<8}",
-                    key, cells[0], cells[1], cells[2], cells[3]
+                    "{:<28} {:<8} {:<8} {:<8}",
+                    key, cells[0], cells[1], cells[2]
                 );
             }
             Ok(())

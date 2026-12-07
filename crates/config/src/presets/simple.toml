@@ -19,7 +19,7 @@ capacity_enabled = false
 auto_cost_saving = false
 network_audit = false
 # The sandbox runtime (OS confinement and replaced-world backends) runs
-# only from tier `all` up.
+# only from tier `middle` up.
 sandbox_enabled = false
 strict_tool_mode = false
 # The allowlist below is the whole surface, so it stays fully resident — the

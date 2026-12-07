@@ -1438,7 +1438,7 @@ mod tests {
         );
         assert_eq!(
             effective_value(&startup, "max_subagents"),
-            Some(Json::Number(10u64.into()))
+            Some(Json::Number(20u64.into()))
         );
         // A key the tier leaves unset resolves to None (default), not panic.
         assert_eq!(effective_value(&startup, "api_key"), None);

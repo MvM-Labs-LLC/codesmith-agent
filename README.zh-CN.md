@@ -90,17 +90,17 @@ codesmith                                # 交互式 REPL
 
 模式：**Plan**（只读）/ **Agent**（默认，带审批门控）/ **YOLO**（自动批准）——[docs/PRESETS_cn.md](docs/PRESETS_cn.md) · 其他提供商：[docs/PROVIDERS_cn.md](docs/PROVIDERS_cn.md)
 
-## 一个键，四档预设
+## 一个键，三档预设
 
 不必为了得到想要的工具面去读上百个配置键——选一档即可。`preset` 是 config.toml 里的一个键，为工具面、思考深度、记忆持久化、子代理上限以及一组资源开关（代码索引、LSP 诊断、快照）统一设定基线。显式配置的键永远优先；偏离预设的地方会显示为 `diy`：
 
 ```bash
 codesmith --preset simple    # Pi 式极简：9 个工具，无索引/LSP/记忆
-codesmith --preset all       # 稳定特性全开，20 个子代理
+codesmith --preset middle    # 稳定特性全开，20 个子代理（出厂默认）
 codesmith preset show        # 档位矩阵 + 你当前生效的预设
 ```
 
-内置四档渐进预设——`simple` / `middle`（*出厂默认*）/ `all` / `experiment`。你自己的预设放在 `~/.codesmith/presets/`，项目级预设放在 `.codesmith/presets/`——把项目级的提交进仓库，这就是分享方式。记忆也和其他旋钮一样可调：`goldfish`（无跨会话记忆）/ `notebook`（只保留你显式保存的）/ `elephant`（自动记忆，带预算与衰减）。完整 schema 与语义：[docs/PRESETS_cn.md](docs/PRESETS_cn.md)。
+内置三档渐进预设——`simple` / `middle`（*出厂默认*）/ `experiment`（`all` 是 `middle` 的旧名，也是拉起桌面 UI 的那个选择）。你自己的预设放在 `~/.codesmith/presets/`，项目级预设放在 `.codesmith/presets/`——把项目级的提交进仓库，这就是分享方式。记忆也和其他旋钮一样可调：`goldfish`（无跨会话记忆）/ `notebook`（只保留你显式保存的）/ `elephant`（自动记忆，带预算与衰减）。完整 schema 与语义：[docs/PRESETS_cn.md](docs/PRESETS_cn.md)。
 
 ## 文档
 

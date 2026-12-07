@@ -316,7 +316,7 @@ sandbox_mode = "workspace-write"  # read-only | workspace-write | danger-full-ac
 
 # Structured runtime policy. These keys are optional and layer on top of
 # the legacy flat keys above. `enabled` is tier-baselined: on from preset
-# `all`/`experiment`, off below — an explicit value (this key, or
+# `middle`/`experiment`, off for `simple` — an explicit value (this key, or
 # CODESMITH_SANDBOX_ENABLED) always wins (fill-if-unset).
 [sandbox]
 enabled = true
@@ -344,7 +344,7 @@ deny = []
 
 # Replaced-world sandbox backend — replaces local execution entirely.
 # Requires the sandbox runtime on: a configured backend under a disabled
-# runtime ([sandbox] enabled = false, or a tier below `all` without an
+# runtime ([sandbox] enabled = false, or the `simple` tier without an
 # explicit opt-in) fails startup loudly instead of building a
 # containerized-but-unconfined runtime.
 sandbox_backend = "none"          # none | docker | gvisor | firecracker (alias: kata-fc) | gondolin | opensandbox
